@@ -1,0 +1,47 @@
+[package]
+name = "coop-fuzz"
+version = "0.0.0"
+publish = false
+edition = "2021"
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+libfuzzer-sys = "0.4"
+coop-proto = { path = "../crates/coop-proto" }
+coop-ess = { path = "../crates/coop-ess" }
+prost = "0.13"
+
+# Not part of the main workspace (needs nightly + cargo-fuzz).
+[workspace]
+
+[[bin]]
+name = "datagram"
+path = "fuzz_targets/datagram.rs"
+test = false
+doc = false
+
+[[bin]]
+name = "envelope"
+path = "fuzz_targets/envelope.rs"
+test = false
+doc = false
+
+[[bin]]
+name = "framer"
+path = "fuzz_targets/framer.rs"
+test = false
+doc = false
+
+[[bin]]
+name = "character_record"
+path = "fuzz_targets/character_record.rs"
+test = false
+doc = false
+
+[[bin]]
+name = "ess_parser"
+path = "fuzz_targets/ess_parser.rs"
+test = false
+doc = false

@@ -1,0 +1,8 @@
+{
+  "upstream": "https://github.com/ucb-bar/berkeley-softfloat-3",
+  "commit": "497c81c1f5016dc6ef5b3219ece2f3c261d4d8f1",
+  "license": "COPYING.txt",
+  "selection": "unmodified source root C files, include/,8086-SSE/, upstream Linux-x86_64-GCC Makefile/platform header; latter uses only portable GNU/Clang integer intrinsics, HOST/ARM tested",
+  "local_changes": "Makefile wrapper only; THREAD_LOCAL=_Thread_local; source files unmodified",
+  "adoption_evidence": "artifacts/se64-softfloat-experiment-20261027.json"
+}

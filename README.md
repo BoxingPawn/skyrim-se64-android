@@ -1,0 +1,188 @@
+<p align="center">
+  <img src="docs/icon.png" alt="Skyrim SE64 Android App Icon" width="160" />
+</p>
+
+# Skyrim SE Native ARM64 Android Port (SE64)
+
+[Deutsch (README.de.md)](README.de.md)
+
+**SE64** is an open-source **static x86-64 -> ARM64 recompiler, native Android runtime, and dedicated Co-op server** for *The Elder Scrolls V: Skyrim Special Edition* (GOG `1.6.1179.0`).
+
+It translates your legally owned Windows `SkyrimSE.exe` directly into native ARM64 Android libraries—**no Wine, no Box64, no x86 emulator overhead**—paired with Vulkan rendering via DXVK-Native, an Android launcher UI (English & German), built-in Mod Manager / SKSE64 support, and an authoritative Rust Co-op server.
+
+> [!IMPORTANT]
+> **Legal / Bring Your Own Game (BYOG)**
+> This repository contains **zero copyrighted game files, Bethesda assets, DirectX redistributables, or precompiled APKs**.
+> You must supply your own legally purchased copy of **GOG Skyrim Special Edition `1.6.1179.0`** (`SkyrimSE.exe` SHA-256 `9b0fc7880c4b12d436bfb59bcae64868f176dbc04010adbd9bc2ecb64bc8ed3f`) to compile the APK locally on your machine.
+> **Do not upload or redistribute compiled APKs or `libse64body*.so` / `libse64native.so` libraries**, as they are derived from your `SkyrimSE.exe`.
+
+---
+
+## Screenshots (Captured Directly on Android)
+
+| Modded NPC Dialogue & Adaptive Touch Controls | First-Person Magic & Lighting (Vulkan / Adreno) |
+| :---: | :---: |
+| ![Modded NPC Dialogue & Touch Controls](docs/screenshots/01-riverwood-modded-npc.jpg) | ![First-Person Magic in Sleeping Giant Inn](docs/screenshots/02-first-person-magic-inn.jpg) |
+| **In-Game Co-op & 3D Proximity Voice Drawer** | **Live Co-op Peer-to-Peer Item Trading** |
+| ![In-Game Co-op & 3D Voice Drawer](docs/screenshots/03-coop-drawer-riverwood.jpg) | ![Live Co-op Item Trading](docs/screenshots/04-coop-item-trade.jpg) |
+| **Android Launcher — Graphics, FSR & Controls** | **Built-in Mod Manager (BodySlide, FNIS, SKSE64)** |
+| ![Android Launcher Options](docs/screenshots/05-launcher-options.jpg) | ![Built-in Android Mod Manager](docs/screenshots/06-launcher-mod-manager.jpg) |
+
+---
+
+## Features
+
+- **Native ARM64 Static Recompiler (`engine/`)**: AOT-lifts `SkyrimSE.exe` into ARM64 native code (`libse64bodybaseline.so` + `libse64native.so` + `libse64_driver_exec.so`) with 16 KiB ELF page alignment for modern Android devices.
+- **Vulkan Graphics (`DXVK-Native`)**: Direct3D 11 -> Vulkan translation with Adreno-specific stability fixes (`d3d11.floatControls = False`, BGRA vertex swizzle, AHB presenter).
+- **Audio & Video**: Native SDL2 + OpenSL/AAudio output, FFmpeg static subset for Bink video and xWMA audio, optional lifted XAudio2.7 reverb (or approximate reverb fallback).
+- **Android App UI (EN / DE)**: Automatically follows your Android system language (English or German) with resolution/aspect scaling, FPS controls, touch layout editor, gamepad support, Vortex-class Mod Manager, SKSE64 toggle, and BodySlide/FNIS integration.
+- **Dedicated Co-op Server (`coop-server/`)**: Self-hosted Rust server with `se64coop://` join links, live remote player synchronization, shared world state, peer-to-peer item trading, and BG3-style shared NPC dialogue.
+
+---
+
+## Requirements
+
+### Build Host (Linux / macOS / WSL2)
+- **Docker** (Docker Engine 24+ or Docker Desktop)
+- **RAM**: 16 GB minimum, **32 GB+ recommended** for the full AOT compile (`--jobs` can be lowered on 16 GB machines)
+- **Disk Space**: ~40 GB free (builder image + intermediate AOT build cache)
+- **Game Copy**: Legally owned **GOG Skyrim Special Edition `1.6.1179.0`** installed or extracted on your computer (directory containing `SkyrimSE.exe` and `Data/`)
+  - Optional: `XAudio2_7.dll` (`SHA-256: f8636ccc37bbfc84107992b60e4226eb7237417112267ed64b08f72983ac4314`) from DirectX redistributables placed next to `SkyrimSE.exe` for original lifted XAPO reverb. If omitted, the build succeeds cleanly using the approximate reverb profile.
+
+### Android Device
+- **ARM64 (`arm64-v8a`)** device running **Android 10 – 15** (API 29+)
+- **Vulkan 1.1+ GPU** (tested on Qualcomm Adreno 730 / 8xx; e.g., Galaxy Tab S8 Ultra, AYN Odin 3)
+- **8 GB+ RAM** (12 GB+ recommended for heavy mod lists)
+- **~18 GB free internal storage** for vanilla Skyrim SE data files
+
+---
+
+## Step 1: Build the APK from Your GOG Copy
+
+Clone this repository and run the single-command Docker build script:
+
+```bash
+git clone https://github.com/zwaetschge/skyrim-se64-android.git
+cd skyrim-se64-android
+
+./scripts/build-apk.sh --gog-dir /path/to/SkyrimSE-GOG
+```
+
+What this does:
+1. Builds the clean-room `skyrim-se64-builder:latest` Docker image (Android NDK r27c, SDK 34, OpenJDK 17, Rust, Python/Capstone/Unicorn, FFmpeg 6.1.2, patched DXVK-Native + SDL2).
+2. Verifies your `/path/to/SkyrimSE-GOG/SkyrimSE.exe` matches the pinned GOG `1.6.1179.0` SHA-256.
+3. Compiles all native dependencies, clean-room `SE64Coop.esp`, Rust Android Co-op sidecar, static AOT recompiled game libraries, driver, and Java UI.
+4. Packages, 16 KiB-aligns, and signs the APK at:
+   ```text
+   out/skyrim-se64-android.apk
+   out/SHA256SUMS.txt
+   ```
+
+### Useful Build Options
+```bash
+# Limit CPU threads on 16 GB RAM hosts
+./scripts/build-apk.sh --gog-dir /path/to/SkyrimSE-GOG --jobs 4
+
+# Use your own Android release keystore (default generates a local debug keystore in work/)
+./scripts/build-apk.sh --gog-dir /path/to/SkyrimSE-GOG \
+  --keystore /path/to/release.jks \
+  --key-alias mykey --ks-pass pass:secret --key-pass pass:secret
+
+# Run an individual build stage (deps | esp | sidecar | lift | java | apk | all)
+./scripts/build-apk.sh --gog-dir /path/to/SkyrimSE-GOG --stage deps
+```
+
+> [!NOTE]
+> The `lift` stage statically lifts and compiles all ~230,000 functions in `SkyrimSE.exe`. Expect **1–3 hours** on a modern multi-core CPU (cached in `work/` on subsequent runs).
+
+---
+
+## Step 2: Build SE Base Pack, AE Upgrade Pack & Community Modpack
+
+See the complete step-by-step guide with verified Nexus Mods download links in **[docs/PACKS-AND-MODS.md](docs/PACKS-AND-MODS.md)**:
+
+- **Skyrim SE Base Pack** (select only your voice language(s) to save ~12 GiB; works directly with the in-app Setup wizard):
+  ```bash
+  python3 scripts/build-packs.py se --gog-dir /path/to/SkyrimSE-GOG --lang en,de --out-dir ./packs/se64-se-base
+  ```
+- **Anniversary Edition (AE) Upgrade Pack** (packages all 70 AE creations / 140 files from GOG AE or Steam AE with atomic ON/OFF toggle in the Android launcher):
+  ```bash
+  python3 scripts/build-packs.py ae --ae-dir "/path/to/Skyrim Anniversary Edition" --out-dir ./packs/se64-ae-pack
+  ```
+- **Community Modpack** (download mods yourself from [docs/PACKS-AND-MODS.md](docs/PACKS-AND-MODS.md), verify & assemble for 1-tap Android import):
+  ```bash
+  python3 scripts/build-packs.py modpack --downloads-dir ~/skyrim-mod-downloads --out-dir ./packs/se64-modpack
+  ```
+
+### Direct ADB Transfer (Alternative)
+```bash
+adb install -r out/skyrim-se64-android.apk
+
+./scripts/prepare-game-files.sh \
+  --gog-dir /path/to/SkyrimSE-GOG \
+  --serial <ADB_DEVICE_SERIAL>
+```
+On first launch, grant **"All files access"** (`MANAGE_EXTERNAL_STORAGE`) when prompted so the engine can read `/sdcard/Android/obb/com.plum.se64/run/`.
+
+---
+
+## Step 3: In-App Configuration & Mods
+
+Open **Skyrim SE (SE64)** on your Android device:
+- **Language**: Automatically adapts to your Android system locale (`de` -> German, all others -> English).
+- **Graphics & Performance**: Choose render resolution, aspect ratio, FPS cap, and Adreno/Vulkan options right in the launcher.
+- **Mod Manager**: Import `.zip` / `.7z` mod archives, manage load order, enable SKSE64, or run BodySlide / FNIS workflows directly from the launcher menu.
+- **Controls**: Full Bluetooth/USB gamepad support plus a customizable on-screen touch layout editor.
+
+---
+
+## Step 4: Self-Hosting the Co-op Server (Optional)
+
+You can host a private Skyrim Co-op server on any Linux/Docker machine:
+
+```bash
+cd coop-server
+sh scripts/gen-secrets.sh
+COOP_BIND=0.0.0.0 COOP_PUBLIC_ADDR=<your-lan-or-tailscale-ip>:27500 \
+  docker compose -f ../docker/docker-compose.coop.yml up -d
+```
+
+- Default listening port: **`27500/udp`** (QUIC / TLS 1.3).
+- Forward or expose `27500/udp` (or connect via Tailscale/WireGuard), generate an invite link (`se64coop://...`), and paste it into the **Co-op** tab inside the Android launcher.
+- All players join the same world with synchronized positions/animations, peer-to-peer item trading, and shared NPC dialogue.
+
+---
+
+## Repository Structure
+
+```text
+.
+├── engine/                 # Static x86-64->ARM64 recompiler, runtime, D3D11/DXVK bridges, Android Java/NDK app
+├── coop-server/            # Authoritative Rust Co-op server + Android client sidecar crate
+├── docker/
+│   ├── Dockerfile.builder  # Clean-room reproducible Android APK builder image
+│   └── docker-compose.coop.yml # Dedicated Co-op server compose stack
+├── patches/
+│   └── dxvk-android-se64.patch # Minimal DXVK-Native Android patches on top of upstream
+├── scripts/
+│   ├── build-apk.sh        # Host wrapper to run the Docker APK build
+│   ├── build-inside-docker.sh  # 8-stage reproducible build pipeline inside Docker
+│   ├── prepare-game-files.sh   # Verify GOG files & stage/push to Android device
+│   └── audit-clean-tree.py # IP & privacy audit (verifies zero game assets or private paths)
+├── LICENSE                 # MIT License
+└── THIRD_PARTY_NOTICES.md  # Upstream component attributions & licenses
+```
+
+### Verify Repository Cleanliness
+Before publishing forks or PRs, run:
+```bash
+python3 scripts/audit-clean-tree.py
+```
+
+---
+
+## License & Credits
+
+- SE64 recompiler, runtime, Android app, and Co-op server are licensed under the **MIT License** (see [LICENSE](LICENSE)).
+- Third-party open-source components (DXVK-Native, SDL2, Berkeley SoftFloat-3e, FFmpeg 6.1.2, Rust crates) retain their respective licenses—see [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).
+- *The Elder Scrolls V: Skyrim* is a trademark of ZeniMax Media Inc. / Bethesda Softworks LLC. This project is an independent open-source clean-room compatibility & recompilation tool and is not affiliated with or endorsed by Bethesda, ZeniMax, or GOG.

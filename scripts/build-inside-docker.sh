@@ -1,0 +1,571 @@
+#!/usr/bin/env bash
+# Inside-container reproducible build pipeline for Skyrim SE (GOG 1.6.1179.0) ARM64 Android APK.
+# Expects mounts:
+#   /repo :ro   this repository
+#   /gog  :ro   user's legally owned GOG Skyrim SE 1.6.1179.0 directory
+#   /work :rw   build cache & intermediate generated C/O/SO artifacts
+#   /out  :rw   final signed APK + SHA256SUMS
+set -euo pipefail
+
+REPO=/repo
+ENG=/repo/engine
+COOP=/repo/coop-server
+GOG=/gog
+WORK=/work
+OUT=/out
+JOBS="${SE64_JOBS:-$(nproc)}"
+STAGE="${SE64_STAGE:-all}"
+VERSION_NAME="${SE64_VERSION_NAME:-0.1.0-se64}"
+VERSION_CODE="${SE64_VERSION_CODE:-11}"
+
+NDK="${ANDROID_NDK_HOME:-/opt/android-ndk}"
+SDK="${ANDROID_HOME:-/opt/android-sdk}"
+HOST_BIN="$NDK/toolchains/llvm/prebuilt/linux-x86_64/bin"
+CC="$HOST_BIN/aarch64-linux-android33-clang"
+CXX="$HOST_BIN/aarch64-linux-android33-clang++"
+AR="$HOST_BIN/llvm-ar"
+NM="$HOST_BIN/llvm-nm"
+READELF="$HOST_BIN/llvm-readelf"
+OBJDUMP="$HOST_BIN/llvm-objdump"
+STRIP="$HOST_BIN/llvm-strip"
+PY="${SE64_VENV:-/opt/se64-venv}/bin/python3"
+
+PINNED_EXE_SHA256="9b0fc7880c4b12d436bfb59bcae64868f176dbc04010adbd9bc2ecb64bc8ed3f"
+PINNED_XAUDIO_SHA256="f8636ccc37bbfc84107992b60e4226eb7237417112267ed64b08f72983ac4314"
+
+export PYTHONDONTWRITEBYTECODE=1
+export PYTHONPATH="$ENG"
+export CARGO_HOME="${CARGO_HOME:-/opt/cargo}"
+mkdir -p "$WORK/libs" "$WORK/jnilibs/arm64-v8a" "$OUT"
+
+fix_host_ownership() {
+  if [ -n "${SE64_HOST_UID:-}" ] && [ -n "${SE64_HOST_GID:-}" ]; then
+    chown -R "${SE64_HOST_UID}:${SE64_HOST_GID}" "$WORK" "$OUT" 2>/dev/null || true
+  fi
+}
+trap fix_host_ownership EXIT
+
+want_stage() {
+  [ "$STAGE" = "all" ] || [ "$STAGE" = "$1" ]
+}
+
+# ------------------------------------------------------------------------------
+# Stage 1: Verify GOG SkyrimSE.exe pin
+# ------------------------------------------------------------------------------
+echo "=== [1/8] Verifying /gog/SkyrimSE.exe (GOG 1.6.1179.0) ==="
+test -s "$GOG/SkyrimSE.exe"
+GOT_SHA="$(sha256sum "$GOG/SkyrimSE.exe" | awk '{print $1}')"
+if [ "$GOT_SHA" != "$PINNED_EXE_SHA256" ]; then
+  echo "ERROR: Expected GOG 1.6.1179.0 SHA-256 $PINNED_EXE_SHA256, got $GOT_SHA" >&2
+  exit 2
+fi
+echo "OK: SkyrimSE.exe verified ($GOT_SHA)"
+
+# ------------------------------------------------------------------------------
+# Stage 2: Berkeley SoftFloat-3e (PIC, ARM64)
+# ------------------------------------------------------------------------------
+if want_stage "deps" || [ "$STAGE" = "all" ]; then
+  echo "=== [2/8] Building Berkeley SoftFloat-3e (ARM64 PIC) ==="
+  if [ ! -s "$WORK/softfloat-arm64.a" ]; then
+    sh "$ENG/build_softfloat_pic64.sh" \
+      "$ENG/third_party/softfloat" \
+      "$WORK/softfloat-arm64.a" \
+      "$CC" "$AR"
+  fi
+  ls -lh "$WORK/softfloat-arm64.a"
+
+  # ----------------------------------------------------------------------------
+  # Stage 3: FFmpeg 6.1.2 static ARM64 subset (bink + wmav2/wmapro)
+  # ----------------------------------------------------------------------------
+  echo "=== [3/8] Building FFmpeg 6.1.2 ARM64 static subset ==="
+  mkdir -p "$WORK/ffmpeg-arm64/src"
+  ln -sf /opt/upstream/ffmpeg/ffmpeg-6.1.2.tar.xz "$WORK/ffmpeg-arm64/src/ffmpeg-6.1.2.tar.xz"
+  ln -sf /opt/upstream/ffmpeg/ffmpeg-6.1.2.tar.xz.sha256 "$WORK/ffmpeg-arm64/src/ffmpeg-6.1.2.tar.xz.sha256"
+  SE64_FFMPEG_ROOT="$WORK/ffmpeg-arm64" \
+  SE64_FFMPEG_ARM64="$WORK/ffmpeg-arm64/install" \
+  SE64_FFMPEG_JOBS="$JOBS" \
+  ANDROID_NDK_HOME="$NDK" \
+    sh "$ENG/armrun/build-ffmpeg-arm64.sh"
+
+  # ----------------------------------------------------------------------------
+  # Stage 4: SDL2 + DXVK-Native (libSDL2.so, libse64_d3d11.so, libse64_dxgi.so)
+  # ----------------------------------------------------------------------------
+  echo "=== [4/8] Building SDL2 + DXVK-Native (ARM64 Vulkan) ==="
+  DXVK_SRC=/opt/upstream/dxvk-android/android/app/jni/dxvk
+  SDL2_SRC=/opt/upstream/dxvk-android/android/app/jni/SDL2
+  if [ ! -s "$WORK/dxvk-arm64/libse64_d3d11.so" ] || [ ! -s "$WORK/dxvk-arm64/SDL2/libSDL2.so" ]; then
+    mkdir -p "$WORK/dxvk-arm64"
+    cmake -S "$ENG/d3d11" -B "$WORK/dxvk-arm64" -G Ninja \
+      -DCMAKE_TOOLCHAIN_FILE="$NDK/build/cmake/android.toolchain.cmake" \
+      -DANDROID_ABI=arm64-v8a \
+      -DANDROID_PLATFORM=android-33 \
+      -DANDROID_STL=c++_shared \
+      -DCMAKE_BUILD_TYPE=Release \
+      -DDXVK_SOURCE="$DXVK_SRC" \
+      -DSDL2_SOURCE="$SDL2_SRC" \
+      -DSE64_CPUFEATURES="$NDK/sources/android/cpufeatures" \
+      -DSHADER_COMPILER="$(command -v glslangValidator)" \
+      -DSE64_DXVK_BGRAVTX=ON \
+      -DCMAKE_SHARED_LINKER_FLAGS="-Wl,-z,max-page-size=16384"
+    cmake --build "$WORK/dxvk-arm64" --target se64_d3d11 se64_dxgi SDL2 -j"$JOBS"
+  fi
+  cp -L "$WORK/dxvk-arm64/libse64_d3d11.so" "$WORK/jnilibs/arm64-v8a/"
+  cp -L "$WORK/dxvk-arm64/libse64_dxgi.so"  "$WORK/jnilibs/arm64-v8a/"
+  cp -L "$WORK/dxvk-arm64/SDL2/libSDL2.so"  "$WORK/jnilibs/arm64-v8a/"
+  cp -L "$NDK/toolchains/llvm/prebuilt/linux-x86_64/sysroot/usr/lib/aarch64-linux-android/libc++_shared.so" \
+        "$WORK/jnilibs/arm64-v8a/"
+
+  # ----------------------------------------------------------------------------
+  # Stage 5: libse64_bink1.so + D3D11/DXGI Guest Bridges
+  # ----------------------------------------------------------------------------
+  echo "=== [5/8] Building libse64_bink1.so + D3D11/DXGI Guest Bridges ==="
+  FFMPEG="$WORK/ffmpeg-arm64/install"
+  "$CC" -std=gnu11 -O2 -ffp-contract=off -pthread -fPIC -march=armv8.2-a \
+    -I"$ENG" -I"$FFMPEG/include" -c "$ENG/bink1_native64.c" -o "$WORK/bink1.o"
+  "$CC" -shared -Wl,--no-undefined -Wl,-z,max-page-size=16384 -Wl,-soname,libse64_bink1.so \
+    -o "$WORK/jnilibs/arm64-v8a/libse64_bink1.so" "$WORK/bink1.o" \
+    -Wl,--start-group "$FFMPEG/lib/libavformat.a" "$FFMPEG/lib/libavcodec.a" \
+    "$FFMPEG/lib/libswscale.a" "$FFMPEG/lib/libswresample.a" "$FFMPEG/lib/libavutil.a" -Wl,--end-group \
+    -lm -ldl -llog -landroid
+
+  SE64_GUEST_BRIDGE_OUT="$WORK/bridges" \
+  SE64_D3D11_PROVIDER="$WORK/jnilibs/arm64-v8a/libse64_d3d11.so" \
+  SE64_DXGI_PROVIDER="$WORK/jnilibs/arm64-v8a/libse64_dxgi.so" \
+  SE64_DXVK_NATIVE_INCLUDE="$DXVK_SRC/include/native" \
+  CXX="$CXX" NM="$NM" \
+    sh "$ENG/d3d11/build-guest-bridges.sh" arm64
+  cp -L "$WORK/bridges/libse64_d3d11_guest_bridge.so" "$WORK/jnilibs/arm64-v8a/"
+  cp -L "$WORK/bridges/libse64_dxgi_guest_bridge.so"  "$WORK/jnilibs/arm64-v8a/"
+fi
+
+# ------------------------------------------------------------------------------
+# Stage 6: Clean-room SE64Coop.esp + Rust Android Co-op Client Sidecar
+# ------------------------------------------------------------------------------
+if want_stage "esp" || want_stage "sidecar" || [ "$STAGE" = "all" ]; then
+  echo "=== [6a/8] Generating clean-room 41-record SE64Coop.esp ==="
+  "$PY" "$ENG/gen_se64coop_esp.py" --out "$WORK/SE64Coop.esp"
+  ls -lh "$WORK/SE64Coop.esp"
+fi
+
+if want_stage "sidecar" || [ "$STAGE" = "all" ]; then
+  echo "=== [6b/8] Building Rust Android ARM64 Co-op Client Sidecar ==="
+  if [ ! -s "$WORK/libse64_coop_sidecar.so" ]; then
+    mkdir -p "$WORK/coop-build"
+    cp -a "$COOP/." "$WORK/coop-build/"
+    (
+      cd "$WORK/coop-build"
+      CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER="$CC" \
+      CC_aarch64_linux_android="$CC" \
+      AR_aarch64_linux_android="$AR" \
+      RUSTFLAGS="-C link-arg=-Wl,-z,max-page-size=16384" \
+        cargo build --release --locked --offline --target aarch64-linux-android -p coop-client-sidecar
+      cp target/aarch64-linux-android/release/coop-client-sidecar "$WORK/libse64_coop_sidecar.so"
+    )
+  fi
+  ls -lh "$WORK/libse64_coop_sidecar.so"
+fi
+
+# ------------------------------------------------------------------------------
+# Stage 7: Static Recompilation of SkyrimSE.exe (Prefix + Bundle + Native Tier + Driver + libmain)
+# ------------------------------------------------------------------------------
+if want_stage "lift" || want_stage "driver" || [ "$STAGE" = "all" ]; then
+  # Extract required DirectX redistributable DLLs from GOG __redist/DirectX/*.cab (or loose DLLs in /gog)
+  REDIST_DIR="$WORK/redist"
+  mkdir -p "$REDIST_DIR"
+  extract_dx_dll() {
+    local dll="$1" cab="$2"
+    if [ -s "$REDIST_DIR/$dll" ]; then return 0; fi
+    if [ -s "$GOG/$dll" ]; then
+      cp "$GOG/$dll" "$REDIST_DIR/$dll"
+      return 0
+    fi
+    for cand in "$GOG/__redist/DirectX/$cab" "$GOG/DirectX/$cab" "$GOG/$cab"; do
+      if [ -s "$cand" ]; then
+        cabextract -q -d "$REDIST_DIR" -F "$dll" "$cand"
+        # Normalize case if cabextract extracted lowercase
+        if [ ! -s "$REDIST_DIR/$dll" ]; then
+          found="$(find "$REDIST_DIR" -maxdepth 1 -iname "$dll" | head -1)"
+          [ -n "$found" ] && mv "$found" "$REDIST_DIR/$dll"
+        fi
+        return 0
+      fi
+    done
+    return 1
+  }
+  extract_dx_dll "d3dx9_42.dll" "Aug2009_d3dx9_42_x64.cab" || { echo "ERROR: d3dx9_42.dll / Aug2009_d3dx9_42_x64.cab not found in /gog" >&2; exit 2; }
+  extract_dx_dll "X3DAudio1_7.dll" "Feb2010_X3DAudio_x64.cab" || { echo "ERROR: X3DAudio1_7.dll / Feb2010_X3DAudio_x64.cab not found in /gog" >&2; exit 2; }
+  extract_dx_dll "XAudio2_7.dll" "Jun2010_XAudio_x64.cab" || true
+  export SE64_D3DX9_DLL="$REDIST_DIR/d3dx9_42.dll"
+  export SE64_X3DAUDIO_DLL="$REDIST_DIR/X3DAudio1_7.dll"
+
+  echo "=== [7a/8] Generating Cold Prefix + Driver Sources from SkyrimSE.exe ==="
+  PREFIX_DIR="$WORK/prefix"
+  mkdir -p "$PREFIX_DIR"
+  if [ ! -s "$PREFIX_DIR/baseline-driver.c" ] || [ ! -s "$PREFIX_DIR/translated-declarations.h" ]; then
+    "$PY" - "$GOG/SkyrimSE.exe" "$PREFIX_DIR" "$ENG" <<'PY'
+import json, re, sys
+from pathlib import Path
+import cpp_batch, crt_prefix, file_copy_prefix
+exe, out, eng = Path(sys.argv[1]), Path(sys.argv[2]), Path(sys.argv[3])
+default_ini = exe.parent / "Skyrim_Default.ini"
+if not default_ini.is_file():
+    raise FileNotFoundError(f"Missing {default_ini} in GOG directory")
+file_copy_prefix.SOURCE_BYTES = default_ini.read_bytes()
+# WinMain/module_a prefix requires the complete original C++ initializer table (11130 callbacks)
+cpp_batch.CPP_COUNT = 11130
+targets_file = eng / "module_a_prefix_targets.json"
+base_targets = list(cpp_batch.OBSERVED_TARGETS) + [0x140d02b90]
+if targets_file.is_file():
+    extra_targets = [int(t, 16) for t in json.loads(targets_file.read_text())["targets"]]
+else:
+    cpp_batch.OBSERVED_TARGETS = list(base_targets)
+    disc = out.parent / "prefix-disc"
+    crt_prefix.prepare(exe, disc, 1, initializers=True, synchronization=True,
+                       initializer_stage="module_a_prefix", entry_only=True, discovery_only=True)
+    extra_targets = [int(t, 16) for t in json.loads((disc / "discovered-original-targets.json").read_text())["targets"]]
+cpp_batch.OBSERVED_TARGETS = sorted(set(base_targets) | set(extra_targets))
+crt_prefix.prepare(exe, out, 1, initializers=True, synchronization=True,
+                   initializer_stage="module_a_prefix", entry_only=True)
+# Split declarations header + baseline-driver.c for downstream pool/NT driver pipeline
+tc = (out / "translated.c").read_text()
+fns = re.findall(r'^int (se_f_[0-9a-f]+)\(', tc, re.M)
+if not fns:
+    raise RuntimeError("No lifted functions found in translated.c")
+(out / "translated-declarations.h").write_text(
+    '#include "runtime.h"\n' + ''.join(f'int {n}(SeCpu*);\n' for n in fns)
+)
+drv = (out / "driver.c").read_text()
+if '#include "translated.c"' not in drv:
+    raise RuntimeError('Expected #include "translated.c" in generated driver.c')
+(out / "baseline-driver.c").write_text(
+    drv.replace('#include "translated.c"', '#include "translated-declarations.h"', 1)
+)
+print(f"PREFIX_SPLIT_OK: {len(fns)} functions -> translated-declarations.h + baseline-driver.c")
+PY
+  fi
+
+  if want_stage "lift" || [ "$STAGE" = "all" ]; then
+  echo "=== [7b/8] Lifting Full AOT Body Bundle (libse64bodybaseline.so + libse64bodybundle.so) ==="
+  BUNDLE_SRC="$WORK/bundle-src"
+  BUNDLE_ARM="$WORK/bundle-arm64"
+  if [ ! -s "$WORK/jnilibs/arm64-v8a/libse64bodybundle.so" ]; then
+    mkdir -p "$BUNDLE_SRC" "$BUNDLE_ARM" "$WORK/bundle-cache"
+    "$PY" "$ENG/body_bundle64.py" \
+      --pdata-all \
+      --image "$GOG/SkyrimSE.exe" \
+      --output "$BUNDLE_SRC" \
+      --extension-dir "$ENG" \
+      --runtime-dir "$ENG" \
+      --relift --static-tail-closure \
+      --cache-body-tls --opaque-body-tls --memoize-body-tls \
+      --region-epoch --register-spans \
+      --register-span-targets "$ENG/arm64-pgo-input44.json" \
+      --jobs "$JOBS"
+
+    "$PY" "$ENG/bundle_compile64.py" \
+      --bundle "$BUNDLE_SRC" \
+      --output "$BUNDLE_ARM" \
+      --cache "$WORK/bundle-cache" \
+      --cc "$CC" \
+      --android-build-profile sd8gen1 \
+      --opt 1 --bind-local-functions \
+      --cflag=-DSE64_REGION_INDEX=1 \
+      --cflag=-DSE64_REGION_LOOKUP64=1 \
+      --cflag=-DSE64_REGION_EPOCH64=1 \
+      --cflag=-ftls-model=global-dynamic \
+      --cflag=-fno-inline-functions \
+      --softfloat "$WORK/softfloat-arm64.a" \
+      --ldflag=-Wl,-z,max-page-size=16384 \
+      --deadline 14400 \
+      --jobs "$JOBS"
+
+    "$PY" "$ENG/dso_tls_audit64.py" --dso "$BUNDLE_ARM/libse64bodybundle.so" --readelf "$READELF"
+    if [ -s "$BUNDLE_ARM/libse64bodyoverlay.so" ]; then
+      "$STRIP" -o "$WORK/jnilibs/arm64-v8a/libse64bodybaseline.so" "$BUNDLE_ARM/libse64bodybundle.so"
+      "$STRIP" -o "$WORK/jnilibs/arm64-v8a/libse64bodybundle.so" "$BUNDLE_ARM/libse64bodyoverlay.so"
+    else
+      "$STRIP" -o "$WORK/jnilibs/arm64-v8a/libse64bodybundle.so" "$BUNDLE_ARM/libse64bodybundle.so"
+    fi
+  fi
+
+  echo "=== [7c/8] Lifting & Compiling ARM64 Native Tier (libse64native.so) ==="
+  NTSRC="$WORK/ntsrc"
+  NTARM="$WORK/ntarm"
+  if [ ! -s "$WORK/jnilibs/arm64-v8a/libse64native.so" ]; then
+    mkdir -p "$NTSRC" "$NTARM"
+    "$PY" "$ENG/native_tier64.py" \
+      --image "$GOG/SkyrimSE.exe" \
+      --out "$NTSRC" \
+      --targets all \
+      --direct-imports \
+      --tso ldapr-stlr-class \
+      --vector-fp --vector-int --leaf-targets \
+      --flags-passthrough --test-mem-flags --rep-string-flags \
+      --switch-heuristic --switch-lea-base --itail-fast --call-check-split \
+      --inline-leaves 12 --abi-v2-pub --abi-v2 --bridge-direct \
+      --engfixes --ctdfixes \
+      --jobs "$JOBS"
+
+    NT_CDIR="$NTSRC/src"
+    NT_F="--target=aarch64-linux-android33 -O2 -fPIC -fvisibility=hidden -ffp-contract=off -fno-strict-aliasing -march=armv8.2-a+lse+rcpc -I$NT_CDIR -I$ENG -DSE64_TAIL_TRAMPOLINE=1"
+    NT_F2="--target=aarch64-linux-android33 -O2 -fPIC -fvisibility=hidden -ffp-contract=off -march=armv8.2-a+lse+rcpc -I$NT_CDIR -I$ENG -DSE64_TAIL_TRAMPOLINE=1"
+    ls "$NT_CDIR"/nt_unit_*.c | xargs -P "$JOBS" -I{} sh -c \
+      'b=$(basename "{}" .c); '"$CC $NT_F"' -Wno-unused-label -Wno-unused-variable -Wno-unused-but-set-variable -Wno-unused-function -c "{}" -o "'"$NTARM"'/$b.o"'
+    "$CC" $NT_F2 -c "$ENG/native_tier_rt64.c" -o "$NTARM/rt.o"
+    "$CC" $NT_F2 -fvisibility=default -c "$NT_CDIR/nt_table.c" -o "$NTARM/table.o"
+    "$CC" $NT_F2 -I"$ENG/third_party/softfloat/source/include" -c "$ENG/fp_softfloat.c" -o "$NTARM/fp.o"
+    EXTRA_OBJS=""
+    for cfile in "$NT_CDIR"/*.c; do
+      b="$(basename "$cfile" .c)"
+      case "$b" in nt_table|nt_frag|nt_unit_*) continue ;; esac
+      "$CC" $NT_F2 -fvisibility=default -c "$cfile" -o "$NTARM/x_$b.o"
+      EXTRA_OBJS="$EXTRA_OBJS $NTARM/x_$b.o"
+    done
+    # shellcheck disable=SC2086
+    "$CC" --target=aarch64-linux-android33 -shared -fuse-ld=lld \
+      -Wl,-z,max-page-size=16384 -Wl,--exclude-libs,ALL -Wl,-soname,libse64native.so \
+      -o "$NTARM/libse64native.so" "$NTARM"/nt_unit_*.o "$NTARM/rt.o" "$NTARM/table.o" $EXTRA_OBJS "$NTARM/fp.o" \
+      "$WORK/softfloat-arm64.a" -lm
+    "$PY" "$ENG/dso_tls_audit64.py" --dso "$NTARM/libse64native.so" --readelf "$READELF"
+    "$STRIP" -o "$WORK/jnilibs/arm64-v8a/libse64native.so" "$NTARM/libse64native.so"
+  fi
+  fi
+
+  echo "=== [7d/8] Original XAPO Reverb (if XAudio2_7.dll present) + Driver + libmain.so ==="
+  REVERB_DIR="$WORK/reverb"
+  mkdir -p "$REVERB_DIR"
+  XAUDIO_DLL="$REDIST_DIR/XAudio2_7.dll"
+  if [ -s "$XAUDIO_DLL" ] && [ "$(sha256sum "$XAUDIO_DLL" | awk '{print $1}')" = "$PINNED_XAUDIO_SHA256" ]; then
+    if [ ! -s "$REVERB_DIR/lifted-tls.c" ]; then
+      cp -f "$XAUDIO_DLL" "$REVERB_DIR/XAudio2_7.dll"
+      "$PY" "$ENG/oracle_xapo_redist64.py" "$REVERB_DIR"
+      SE64_PRIVATE_OUT="$REVERB_DIR" "$PY" "$ENG/lift_xapo_redist64.py" \
+        --dll "$XAUDIO_DLL" \
+        --seeds "$REVERB_DIR/executed-functions.json" \
+        --output "$REVERB_DIR/lifted.c"
+      "$PY" "$ENG/reverb_tls64.py" "$ENG" "$REVERB_DIR/lifted.c" "$REVERB_DIR"
+    fi
+    export SE64_REVERB_LIFTED_C="$REVERB_DIR/lifted-tls.c"
+    export SE64_REVERB_LIFTED_CFLAGS="-DSE64_FAST_REGION_HIT64 -DSE64_CACHED_TLS_INLINE_OBSERVERS64"
+  else
+    echo "NOTE: Optional XAudio2_7.dll not found in /gog; building without lifted reverb (set SE64_REVERB_PROFILE=approximate at runtime)."
+  fi
+
+  # Apply full driver patch chain on top of baseline-driver.c
+  DRV_STAGE="$WORK/driver-stage"
+  mkdir -p "$DRV_STAGE/inputs" "$DRV_STAGE/lib"
+  cp -a "$PREFIX_DIR/." "$DRV_STAGE/"
+  cp -L "$WORK/jnilibs/arm64-v8a/"*.so "$DRV_STAGE/lib/"
+  cp "$WORK/softfloat-arm64.a" "$DRV_STAGE/inputs/softfloat.a"
+  # Compile prefix translated.c (cached across reruns) & empty continuation object
+  if [ ! -s "$DRV_STAGE/inputs/translated-current-arm64.o" ] || [ "$DRV_STAGE/translated.c" -nt "$DRV_STAGE/inputs/translated-current-arm64.o" ]; then
+    "$CC" -std=gnu11 -O1 -ffp-contract=off -pthread -fPIC -march=armv8.2-a \
+      -I"$ENG" -I"$DRV_STAGE" -c "$DRV_STAGE/translated.c" -o "$DRV_STAGE/inputs/translated-current-arm64.o"
+  fi
+  printf '/* empty continuation unit */\n' > "$WORK/empty.c"
+  "$CC" -std=gnu11 -O2 -fPIC -march=armv8.2-a -c "$WORK/empty.c" -o "$DRV_STAGE/inputs/empty-current-arm64.o"
+
+  SE64_FRESH_PREFIX=1 SE64_DISPATCH_DIET=1 SE64_QUIET_PRELUDE=1 SE64_DIRECT_CALLS=1 SE64_DISPATCH_FRONT=1 \
+  "$PY" - "$GOG/SkyrimSE.exe" "$DRV_STAGE" "$ENG" <<'PY'
+import sys, subprocess
+from pathlib import Path
+exe, stage, eng = Path(sys.argv[1]), Path(sys.argv[2]), Path(sys.argv[3])
+sys.path.insert(0, str(eng))
+sys.path.insert(0, str(eng / "linux"))
+from pe64 import Image
+import prepare_pool_probe, eh_driver64, nt_driver_patch64, nt_import_fns64 as R
+import d3dtf_driver_patch64, audiotf_driver_patch64, ntbridge_driver_patch64
+import ptrfast_driver_patch64, qolfix_driver_patch64, jobspin_driver_patch64
+import modload_driver_patch64, render_res_driver_patch64, ctdfixes_driver_patch64
+import coop_client_driver_patch64, skse_driver_patch64
+
+img = Image(exe)
+thunks = R.thunks_from_image(str(exe))
+(stage / "thunks.txt").write_text("".join(f"{t:x} {d} {n} {i:x}\n" for t, (d, n, i) in sorted(thunks.items())))
+subprocess.run([sys.executable, str(eng / "ntdiag_names64.py"),
+                "--thunks", str(stage / "thunks.txt"),
+                "--out", str(stage / "nt_diag_names64.h")], check=True)
+prepare_pool_probe.prepare(stage, img, [], main_continuation=True, parallel_all=True, parallel_hot=True)
+text = (stage / "child-locale-driver.c").read_text()
+text = nt_driver_patch64.patch(text)
+(stage / "in_nt.c").write_text(text)
+subprocess.run([sys.executable, str(eng / "nt_import_threads64.py"),
+                "--driver", str(stage / "in_nt.c"), "--thunks", str(stage / "thunks.txt"),
+                "--src", str(eng), "--out", str(stage)], check=True)
+subprocess.run([sys.executable, str(eng / "nt_import_classify64.py"),
+                "--in-tsv", str(stage / "import_threads.tsv"),
+                "--out-tsv", str(stage / "classes.tsv"),
+                "--summary", str(stage / "classes.json")], check=True)
+text, _ = R.build(text, thunks, R.read_classes(str(stage / "classes.tsv")), ntdiag_stamp=True)
+if not text.startswith('#include "region_gates64.h"'):
+    text = '#include "region_gates64.h"\n' + text
+for mod in (d3dtf_driver_patch64, audiotf_driver_patch64, ntbridge_driver_patch64,
+            ptrfast_driver_patch64, qolfix_driver_patch64, jobspin_driver_patch64,
+            modload_driver_patch64, ctdfixes_driver_patch64, coop_client_driver_patch64,
+            skse_driver_patch64):
+    fn = getattr(mod, "patch", None) or getattr(mod, "patch_driver", None)
+    if fn is None:
+        raise RuntimeError(f"No patch/patch_driver entrypoint in {mod.__name__}")
+    try:
+        res = fn(text)
+    except ValueError as err:
+        if "already patched" in str(err).lower():
+            print(f"DRIVER_PATCH_SKIP (already present): {mod.__name__}", flush=True)
+            continue
+        raise
+    text = res[0] if isinstance(res, tuple) else res
+    print(f"DRIVER_PATCH_OK: {mod.__name__}", flush=True)
+if render_res_driver_patch64.OLD_BLOCK in text:
+    hdr = (eng / "prefs_window_profile64.h").read_text()
+    if not hdr.endswith("\n"):
+        hdr += "\n"
+    text = text.replace(render_res_driver_patch64.OLD_BLOCK, hdr, 1)
+(stage / "child-locale-driver.c").write_text(text)
+PY
+
+  # Build libse64_driver_exec.so + libmain.so (+ libse64_original_reverb.so if lifted)
+  DRV_OUT="$WORK/current-driver"
+  mkdir -p "$DRV_OUT"
+  TRANSLATED_SHA="$(sha256sum "$DRV_STAGE/translated.c" | awk '{print $1}')"
+  POOL_OBJ_SHA="$(sha256sum "$DRV_STAGE/inputs/translated-current-arm64.o" | awk '{print $1}')"
+  CONT_OBJ_SHA="$(sha256sum "$DRV_STAGE/inputs/empty-current-arm64.o" | awk '{print $1}')"
+  SE64_ANDROID_NDK="$NDK" \
+  SE64_ANDROID_BUILD_PROFILE=sd8gen1 \
+  SE64_ANDROID_LINKAGE=exec \
+  SE64_REGION_INDEX=1 \
+  SE64_MANAGED_IDENTITY_BUILD=1 \
+  SE64_PRESENT_AHB_BUILD=1 \
+  SE64_DRIVER_SOURCE="$DRV_STAGE" \
+  SE64_ARMFULL="$DRV_STAGE" \
+  SE64_POOL_OBJECT="$DRV_STAGE/inputs/translated-current-arm64.o" \
+  SE64_TRANSLATED_OBJECT="$DRV_STAGE/inputs/empty-current-arm64.o" \
+  SE64_TRANSLATED_SHA256="$TRANSLATED_SHA" \
+  SE64_POOL_OBJECT_SHA256="$POOL_OBJ_SHA" \
+  SE64_TRANSLATED_OBJECT_SHA256="$CONT_OBJ_SHA" \
+  SE64_SOFTFLOAT_ARCHIVE="$WORK/softfloat-arm64.a" \
+  SE64_FP_SOURCE="$ENG/fp_softfloat.c" \
+  SE64_FP_CFLAGS="-DSE_FP_NATIVE_FAST" \
+  SE64_DRIVER_EXTRA_CFLAGS="-DSE64_POSTPREFIX_SWAP_DEFAULT=1 -DSE64_EPOCH_APPEND64=1 -I$DRV_STAGE" \
+  SE64_SDL_INCLUDE="/opt/upstream/dxvk-android/android/app/jni/SDL2/include" \
+  SE64_FFMPEG_ARM64="$WORK/ffmpeg-arm64/install" \
+  SE64_DRIVER_OUT="$DRV_OUT" \
+    sh "$ENG/android/build-driver-libmain.sh"
+
+  # Driver gates: exports + no se_f_* leak + LRCPC2=0
+  "$PY" "$ENG/driver_exports64.py" check --driver "$DRV_OUT/libse64_driver_exec.so" --nm "$NM"
+  if "$READELF" --dyn-syms "$DRV_OUT/libse64_driver_exec.so" | grep -Eq "[[:space:]]se_f_[[:alnum:]_]+$"; then
+    echo "ERROR: se_f_* symbol leaked into driver!" >&2; exit 2
+  fi
+  DR_BAD="$("$OBJDUMP" -d "$DRV_OUT/libse64_driver_exec.so" | grep -cE "\b(stlur|ldapur)[bhw]?\b" || true)"
+  echo "LRCPC2_AUDIT: driver=$DR_BAD"
+  test "$DR_BAD" -eq 0
+
+  cp "$DRV_OUT/libse64_driver_exec.so" "$WORK/jnilibs/arm64-v8a/"
+  cp "$DRV_OUT/libmain.so"             "$WORK/jnilibs/arm64-v8a/"
+  [ -s "$DRV_OUT/lib/libse64_original_reverb.so" ] && cp "$DRV_OUT/lib/libse64_original_reverb.so" "$WORK/jnilibs/arm64-v8a/"
+fi
+
+# ------------------------------------------------------------------------------
+# Stage 8: Android Java UI compilation + 16 KiB-aligned APK packaging & signing
+# ------------------------------------------------------------------------------
+if want_stage "java" || want_stage "apk" || [ "$STAGE" = "all" ]; then
+  echo "=== [8/8] Compiling Android Java UI & Packaging Signed 16 KiB-Aligned APK ==="
+  BT="$SDK/build-tools/34.0.0"
+  JAR="$SDK/platforms/android-34/android.jar"
+  APK_WORK="$WORK/apk-stage"
+  rm -rf "$APK_WORK" && mkdir -p "$APK_WORK/classes" "$APK_WORK/dex"
+
+  find "$ENG/android/app/src/main/java" -name '*.java' | sort > "$APK_WORK/sources.txt"
+  echo "Compiling $(wc -l < "$APK_WORK/sources.txt") Java sources..."
+  javac -source 11 -target 11 -encoding UTF-8 -nowarn -cp "$JAR" -d "$APK_WORK/classes" @"$APK_WORK/sources.txt"
+  "$BT/d8" --release --min-api 29 --lib "$JAR" --output "$APK_WORK/dex" $(find "$APK_WORK/classes" -name '*.class')
+  test -s "$APK_WORK/dex/classes.dex"
+  echo "OK: classes.dex built ($(du -h "$APK_WORK/dex/classes.dex" | awk '{print $1}'))"
+
+  if want_stage "apk" || [ "$STAGE" = "all" ]; then
+    SE64_LLVM_NM="$NM" "$ENG/android/check-jni-natives.sh" "$APK_WORK/classes" "$WORK/jnilibs/arm64-v8a"
+    "$BT/aapt2" compile --dir "$ENG/android/app/src/main/res" -o "$APK_WORK/res.zip"
+    "$BT/aapt2" link -o "$APK_WORK/base.apk" -I "$JAR" \
+      "$APK_WORK/res.zip" \
+      --manifest "$ENG/android/app/src/main/AndroidManifest.xml" \
+      --min-sdk-version 29 --target-sdk-version 34 \
+      --version-code "$VERSION_CODE" --version-name "$VERSION_NAME" \
+      --auto-add-overlay
+
+    "$PY" - "$APK_WORK/base.apk" "$APK_WORK/dex/classes.dex" "$WORK/jnilibs" "$APK_WORK/unsigned.apk" "$WORK/libse64_coop_sidecar.so" "$WORK/SE64Coop.esp" <<'PY'
+import os, struct, sys, zipfile
+base, dex, jnilibs, outp, sidecar, esp = sys.argv[1:7]
+zin = zipfile.ZipFile(base)
+zout = zipfile.ZipFile(outp, "w", zipfile.ZIP_STORED)
+
+def aligned_extra(offset, filename, align):
+    pos = offset + 30 + len(filename.encode("utf-8"))
+    pad = (-pos) % align
+    if pad and pad < 4:
+        pad += align
+    return struct.pack("<HH", 0xD935, pad - 4) + b"\0" * (pad - 4) if pad else b""
+
+for it in zin.infolist():
+    data = zin.read(it.filename)
+    zi = zipfile.ZipInfo(it.filename, it.date_time)
+    zi.external_attr = it.external_attr
+    if it.filename in ("AndroidManifest.xml", "resources.arsc"):
+        zi.compress_type = zipfile.ZIP_STORED
+        zi.extra = aligned_extra(zout.fp.tell(), zi.filename, 4)
+        zout.writestr(zi, data, zipfile.ZIP_STORED)
+    else:
+        zout.writestr(zi, data, zipfile.ZIP_DEFLATED)
+
+zi = zipfile.ZipInfo("classes.dex")
+zi.compress_type = zipfile.ZIP_DEFLATED
+zout.writestr(zi, open(dex, "rb").read(), zipfile.ZIP_DEFLATED)
+
+if os.path.isfile(esp):
+    zi_esp = zipfile.ZipInfo("assets/SE64Coop.esp")
+    zi_esp.compress_type = zipfile.ZIP_DEFLATED
+    zout.writestr(zi_esp, open(esp, "rb").read(), zipfile.ZIP_DEFLATED)
+
+libdir = os.path.join(jnilibs, "arm64-v8a")
+libs = {n: os.path.join(libdir, n) for n in os.listdir(libdir) if n.endswith(".so")}
+if os.path.isfile(sidecar):
+    libs["libse64_coop_sidecar.so"] = sidecar
+
+exec_libs = {"libse64_driver_exec.so", "libse64_coop_sidecar.so"}
+for name in sorted(libs):
+    zi = zipfile.ZipInfo("lib/arm64-v8a/" + name)
+    zi.compress_type = zipfile.ZIP_STORED
+    zi.external_attr = (0o755 if name in exec_libs else 0o644) << 16
+    zi.extra = aligned_extra(zout.fp.tell(), zi.filename, 16384)
+    zout.writestr(zi, open(libs[name], "rb").read())
+zout.close()
+
+with zipfile.ZipFile(outp) as z:
+    for it in z.infolist():
+        if it.filename.endswith(".so"):
+            assert it.compress_type == zipfile.ZIP_STORED
+            off = it.header_offset + 30 + len(it.filename) + len(it.extra)
+            assert off % 16384 == 0, f"{it.filename} offset {off} not 16K aligned"
+    print(f"APK_ZIP_OK: {len(z.infolist())} entries, all .so uncompressed & 16 KiB aligned")
+PY
+
+    KS="$WORK/debug.keystore"
+    KEY_ALIAS="${SE64_KEY_ALIAS:-androiddebugkey}"
+    KS_PASS="${SE64_KS_PASS:-pass:android}"
+    KEY_PASS="${SE64_KEY_PASS:-pass:android}"
+    if [ -s /keystore.jks ]; then
+      KS="/keystore.jks"
+    elif [ ! -s "$KS" ]; then
+      keytool -genkeypair -keystore "$KS" -storepass android -keypass android \
+        -alias androiddebugkey -dname "CN=SE64 Local Build,O=SE64,C=US" \
+        -keyalg RSA -keysize 2048 -validity 10000 >/dev/null 2>&1
+    fi
+    FINAL_APK="$OUT/skyrim-se64-android.apk"
+    "$BT/apksigner" sign --ks "$KS" --ks-key-alias "$KEY_ALIAS" \
+      --ks-pass "$KS_PASS" --key-pass "$KEY_PASS" \
+      --out "$FINAL_APK" "$APK_WORK/unsigned.apk"
+    "$BT/apksigner" verify --print-certs --verbose "$FINAL_APK" > "$OUT/apksigner_verify.txt"
+    "$BT/aapt2" dump badging "$FINAL_APK" | sed -n '1,3p'
+    (cd "$OUT" && sha256sum "$(basename "$FINAL_APK")" > SHA256SUMS.txt)
+    echo "SUCCESS: $FINAL_APK"
+  fi
+fi

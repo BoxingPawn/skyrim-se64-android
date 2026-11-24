@@ -1,0 +1,30 @@
+[package]
+name = "coop-bot"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Headless SE64 co-op test client (1-4 simulated players, impairment)"
+
+[lib]
+path = "src/lib.rs"
+
+[[bin]]
+name = "coop-bot"
+path = "src/main.rs"
+
+[dependencies]
+coop-proto = { path = "../coop-proto", features = ["tokio"] }
+prost.workspace = true
+bytes.workspace = true
+quinn.workspace = true
+rustls.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+hex.workspace = true
+rand = { version = "0.8", features = ["small_rng"] }
+anyhow.workspace = true
+clap.workspace = true

@@ -1,0 +1,8 @@
+/target
+/secrets/*
+!/secrets/.gitkeep
+/data
+fuzz/target
+fuzz/corpus
+fuzz/artifacts
+/e2e/run

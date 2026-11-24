@@ -1,0 +1,32 @@
+[workspace]
+resolver = "2"
+members = ["crates/coop-proto", "crates/coop-ess", "crates/coop-server", "crates/coop-bot", "crates/coop-wh-sidecar", "crates/coop-client-sidecar"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+
+[workspace.dependencies]
+prost = "0.13"
+bytes = "1"
+thiserror = "2"
+quinn = { version = "0.11", default-features = false, features = ["rustls-ring", "runtime-tokio", "log"] }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "logging", "tls12"] }
+rcgen = { version = "0.13", default-features = false, features = ["ring", "pem"] }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "time", "sync", "signal", "io-util", "fs"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["json", "env-filter"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+hex = "0.4"
+rand = "0.8"
+anyhow = "1"
+clap = { version = "4", features = ["derive", "env"] }
+proptest = "1"
+
+[profile.release]
+lto = "thin"
+codegen-units = 4
+strip = true

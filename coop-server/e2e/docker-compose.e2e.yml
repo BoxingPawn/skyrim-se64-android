@@ -1,0 +1,66 @@
+# End-to-end test: server + bot containers on an internal network, no host ports.
+# Run: sh e2e/run-e2e.sh [duration_s]
+services:
+  coop-server:
+    build: { context: .., target: server }
+    image: se64-coop-server:0.2
+    command: ["serve", "--bootstrap-invite", "/data/bootstrap-invite.uri", "--bootstrap-uses", "16"]
+    networks: [coopnet]
+    volumes: ["${E2E_DATA}:/data"]
+    environment:
+      COOP_LOG_LEVEL: info
+      COOP_ADMIN_TOKEN_FILE: /run/secrets/coop_admin_token
+      COOP_WORLD_HOST_TOKEN_FILE: /run/secrets/coop_world_host_token
+      COOP_PUBLIC_ADDR: "coop-server:27500"
+      # All bots share one source IP here (rejoins + abusers): raise the per-IP connect limit.
+      COOP_CONN_PER_IP_PER_MIN: "100"
+    secrets: [coop_admin_token, coop_world_host_token]
+    read_only: true
+    tmpfs: ["/tmp:size=16m"]
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    mem_limit: 256m
+  coop-bot:
+    build: { context: .., target: bot }
+    image: se64-coop-bot:0.2
+    depends_on:
+      coop-server: { condition: service_healthy }
+    networks: [coopnet]
+    volumes: ["${E2E_DATA}:/data:ro", "${E2E_REPORT}:/report"]
+    secrets: [coop_world_host_token]
+    command:
+      - "--invite"
+      - "@/data/bootstrap-invite.uri"
+      - "--server"
+      - "coop-server:27500"
+      - "--bots"
+      - "4"
+      - "--script"
+      - "acceptance"
+      - "--duration"
+      - "${E2E_DURATION:-120}"
+      - "--loss"
+      - "0.05"
+      - "--delay-ms"
+      - "80"
+      - "--jitter-ms"
+      - "30"
+      - "--dup"
+      - "0.01"
+      - "--reorder"
+      - "0.02"
+      - "--checkpoint-every"
+      - "60"
+      - "--host-token-file"
+      - "/run/secrets/coop_world_host_token"
+      - "--report"
+      - "/report/report.json"
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+networks:
+  coopnet:
+    internal: true
+secrets:
+  coop_admin_token: { file: "${E2E_SECRETS}/admin_token" }
+  coop_world_host_token: { file: "${E2E_SECRETS}/world_host_token" }

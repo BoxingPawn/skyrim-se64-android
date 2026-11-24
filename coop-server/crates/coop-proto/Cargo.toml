@@ -1,0 +1,29 @@
+[package]
+name = "coop-proto"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "SE64 co-op wire protocol: protobuf messages, reliable framing, packed datagrams"
+
+[dependencies]
+prost.workspace = true
+bytes.workspace = true
+thiserror.workspace = true
+
+[build-dependencies]
+prost-build = "0.13"
+protox = "0.7"
+
+[dev-dependencies]
+proptest.workspace = true
+hex.workspace = true
+
+[dependencies.tokio]
+version = "1"
+optional = true
+default-features = false
+features = ["io-util"]
+
+[features]
+default = []
+tokio = ["dep:tokio"]

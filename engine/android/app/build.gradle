@@ -1,0 +1,73 @@
+plugins { id 'com.android.application' }
+
+/* Private native inputs come from local.properties (never committed):
+ *   sdk.dir            - Android SDK with platform 34 and NDK 27.2.12479018
+ *   sdl2.dir           - SDL2 source tree (built by CMake; preferred)
+ *   sdl2.prebuilt.dir  - dir containing include/ + lib/arm64-v8a/libSDL2.so
+ *   dxvk.dir           - private donor DXVK dir (arm-offscreen/ + source/) -> headless present path
+ */
+def localProps = new Properties()
+def localPropsFile = rootProject.file('local.properties')
+if (localPropsFile.isFile()) localPropsFile.withInputStream { localProps.load(it) }
+def sdl2Source = localProps.getProperty('sdl2.dir')
+def sdl2Prebuilt = localProps.getProperty('sdl2.prebuilt.dir')
+def dxvkDir = localProps.getProperty('dxvk.dir')
+def driverSource = localProps.getProperty('driver.source')
+def driverIncludes = localProps.getProperty('driver.includes')
+def driverObjects = localProps.getProperty('driver.objects')
+def driverLibs = localProps.getProperty('driver.libs')
+def nativeLibDir = localProps.getProperty('native.libs.dir')
+def privateBuildDir = System.getenv('SE64_PRIVATE_BUILD_DIR')
+if (privateBuildDir != null && !privateBuildDir.isEmpty()) {
+    buildDir = file("${privateBuildDir}/app")
+}
+
+def cmakeArgs = ['-DANDROID_STL=c++_shared']
+if (sdl2Source != null) {
+    cmakeArgs << "-DSE64_SDL2_SOURCE=${sdl2Source}"
+} else if (sdl2Prebuilt != null) {
+    cmakeArgs << "-DSE64_SDL2_INCLUDE_DIR=${sdl2Prebuilt}/include"
+    cmakeArgs << "-DSE64_SDL2_LIBRARY=${sdl2Prebuilt}/lib/arm64-v8a/libSDL2.so"
+} else {
+    throw new GradleException('local.properties must define sdl2.dir or sdl2.prebuilt.dir (see android/README.md)')
+}
+if (dxvkDir != null) {
+    cmakeArgs << "-DSE64_DXVK_DIR=${dxvkDir}"
+    cmakeArgs << '-DSE64_ANDROID_DXVK=ON'
+}
+if (driverSource != null) cmakeArgs << "-DSE64_DRIVER_SOURCE=${driverSource}"
+if (driverIncludes != null) cmakeArgs << "-DSE64_DRIVER_INCLUDE_DIRS=${driverIncludes}"
+if (driverObjects != null) cmakeArgs << "-DSE64_DRIVER_OBJECTS=${driverObjects}"
+if (driverLibs != null) cmakeArgs << "-DSE64_DRIVER_LIBS=${driverLibs}"
+
+android {
+    namespace 'com.plum.se64'
+    compileSdk 34
+    ndkVersion '27.2.12479018'
+    if (System.getenv('ANDROID_NDK_HOME')) {
+        ndkPath = System.getenv('ANDROID_NDK_HOME')
+    }
+    defaultConfig {
+        applicationId 'com.plum.se64'
+        minSdk 33
+        targetSdk 34
+        versionCode 1
+        versionName '0.1-se64-m3-shell'
+        ndk { abiFilters 'arm64-v8a' }
+        externalNativeBuild {
+            cmake {
+                arguments = cmakeArgs + ['-DCMAKE_BUILD_TYPE=Release']
+                targets 'main'
+            }
+        }
+    }
+    externalNativeBuild { cmake { path 'src/main/cpp/CMakeLists.txt'; version '3.22.1' } }
+    if (nativeLibDir != null) {
+        sourceSets { main { jniLibs.srcDirs = [nativeLibDir] } }
+    }
+    buildFeatures { buildConfig true }
+    compileOptions { sourceCompatibility JavaVersion.VERSION_17; targetCompatibility JavaVersion.VERSION_17 }
+    /* SDL loads its libraries from nativeLibraryDir and the driver expects real files on disk. */
+    packaging { jniLibs { useLegacyPackaging true; keepDebugSymbols += ['**/*.so'] } }
+    lint { abortOnError false }
+}

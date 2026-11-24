@@ -1,0 +1,49 @@
+# SE64 Co-op World-Host Container (`se64-worldhost:0.2`)
+# Minimal Ubuntu 24.04 (glibc 2.39) non-root (65532:65532) supervisor image bundling:
+#   - `coop-wh-sidecar` (copied from `se64-coop-wh-sidecar:0.2`)
+#   - POSIX supervisor entrypoint & dual healthcheck
+#   - Runtime system libraries required by the x86-64 NT SE64 world-host driver & helper DSOs
+#     (`glibc 2.39`, `libstdc++6`, `libgcc-s1`, `zlib1g`, `libsdl2-2.0-0`,
+#     `libavcodec60`, `libavformat60`, `libswscale7`, `libavutil58`, `ca-certificates`, `tini`)
+#
+# ZERO game data, ZERO generated Skyrim code, and ZERO secrets are baked into this image.
+# Mount `/game/Data:ro`, `/se64:ro`, `/secrets/world_host_token:ro`, and tmpfs `/run-dir` at runtime.
+
+ARG SIDECAR_IMAGE=se64-coop-wh-sidecar:0.2
+FROM ${SIDECAR_IMAGE} AS sidecar
+
+FROM ubuntu:24.04
+
+ENV DEBIAN_FRONTEND=noninteractive
+
+RUN apt-get update \
+ && apt-get install -y --no-install-recommends \
+      ca-certificates \
+      libavcodec60 \
+      libavformat60 \
+      libavutil58 \
+      libgcc-s1 \
+      libsdl2-2.0-0 \
+      libstdc++6 \
+      libswscale7 \
+      tini \
+      zlib1g \
+ && rm -rf /var/lib/apt/lists/* \
+ && groupadd -g 65532 nonroot \
+ && useradd -u 65532 -g 65532 -M -d /run-dir -s /usr/sbin/nologin nonroot \
+ && mkdir -p /game/Data /se64 /secrets /run-dir \
+ && chown 65532:65532 /run-dir \
+ && chmod 0700 /run-dir
+
+COPY --from=sidecar /usr/local/bin/coop-wh-sidecar /usr/local/bin/coop-wh-sidecar
+COPY worldhost-entrypoint.sh /usr/local/bin/worldhost-entrypoint.sh
+COPY worldhost-healthcheck.sh /usr/local/bin/worldhost-healthcheck.sh
+RUN chmod 0755 /usr/local/bin/worldhost-entrypoint.sh /usr/local/bin/worldhost-healthcheck.sh
+
+USER 65532:65532
+WORKDIR /run-dir
+
+HEALTHCHECK --interval=5s --timeout=3s --start-period=3s --retries=3 \
+  CMD ["/usr/local/bin/worldhost-healthcheck.sh"]
+
+ENTRYPOINT ["/usr/bin/tini", "--", "/usr/local/bin/worldhost-entrypoint.sh"]

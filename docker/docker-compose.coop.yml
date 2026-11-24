@@ -1,0 +1,44 @@
+# SE64 Co-op Server (up to 4 players, QUIC/TLS 1.3 over UDP 27500).
+# Quick start:
+#   cd coop-server
+#   sh scripts/gen-secrets.sh
+#   COOP_BIND=0.0.0.0 COOP_PUBLIC_ADDR=<your-lan-or-tailscale-ip>:27500 docker compose -f ../docker/docker-compose.coop.yml up -d
+services:
+  coop-server:
+    build:
+      context: ../coop-server
+      target: server
+    image: skyrim-se64-coop-server:0.1
+    container_name: se64-coop
+    restart: unless-stopped
+    ports:
+      - "${COOP_BIND:-127.0.0.1}:27500:27500/udp"
+    volumes:
+      - "${COOP_DATA:-../coop-server/data}:/data"
+    environment:
+      COOP_ADMIN_TOKEN_FILE: /run/secrets/coop_admin_token
+      COOP_WORLD_HOST_TOKEN_FILE: /run/secrets/coop_world_host_token
+      COOP_PUBLIC_ADDR: "${COOP_PUBLIC_ADDR:-127.0.0.1:27500}"
+    secrets:
+      - coop_admin_token
+      - coop_world_host_token
+    read_only: true
+    tmpfs:
+      - "/tmp:size=16m"
+    cap_drop:
+      - ALL
+    security_opt:
+      - "no-new-privileges:true"
+    mem_limit: 512m
+    cpus: 1.0
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+
+secrets:
+  coop_admin_token:
+    file: ../coop-server/secrets/admin_token
+  coop_world_host_token:
+    file: ../coop-server/secrets/world_host_token

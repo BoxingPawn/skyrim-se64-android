@@ -1,0 +1,63 @@
+# SE64 co-op server. Local default: the UDP port is bound to 127.0.0.1 only.
+# For LAN / Tailscale / port-forward exposure set COOP_BIND (see README "Exposure").
+# Before the first start:  sh scripts/gen-secrets.sh
+services:
+  coop-server:
+    build: { context: ., target: server }
+    image: se64-coop-server:0.2
+    container_name: se64-coop
+    restart: unless-stopped
+    ports:
+      - "${COOP_BIND:-127.0.0.1}:27500:27500/udp"
+    networks: [public, coopnet]
+    volumes:
+      - "${COOP_DATA:-./data}:/data"
+    environment:
+      COOP_ADMIN_TOKEN_FILE: /run/secrets/coop_admin_token
+      COOP_WORLD_HOST_TOKEN_FILE: /run/secrets/coop_world_host_token
+      COOP_PUBLIC_ADDR: "${COOP_PUBLIC_ADDR:-127.0.0.1:27500}"
+    secrets: [coop_admin_token, coop_world_host_token]
+    read_only: true
+    tmpfs: ["/tmp:size=16m"]
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    mem_limit: 512m
+    cpus: 1.0
+    logging: { driver: json-file, options: { max-size: "10m", max-file: "3" } }
+
+  # Opt-in v3 world-host slot (COOP-PLAN §4.10; enabled with `--profile worldhost` once Spike H0/H1
+  # produces the `se64-worldhost` image). Internal network only, no published ports, game data :ro.
+  world-host-1:
+    profiles: ["worldhost"]
+    image: "${COOP_WORLDHOST_IMAGE:-se64-worldhost:0.1}"
+    container_name: se64-worldhost-1
+    restart: unless-stopped
+    depends_on:
+      coop-server: { condition: service_healthy }
+    networks: [coopnet]
+    volumes:
+      - "${COOP_GAME_DATA:-./game-ro}:/game:ro"
+      - "${COOP_SE64_BUILD:-./se64-ro}:/se64:ro"
+    tmpfs: ["/run-dir:size=4g"]
+    environment:
+      COOP_SERVER_ADDR: coop-server:27500
+      COOP_WORLD_HOST_TOKEN_FILE: /run/secrets/coop_world_host_token
+      SE64_HEADLESS_WINDOW: "1"
+      SE64_SERVER_RENDER: "null"
+      SE64_SIM_HZ: "30"
+    secrets: [coop_world_host_token]
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    mem_limit: 8g
+    cpus: 4.0
+    logging: { driver: json-file, options: { max-size: "10m", max-file: "3" } }
+
+networks:
+  public: {}
+  coopnet:
+    internal: true
+
+secrets:
+  coop_admin_token: { file: ./secrets/admin_token }
+  coop_world_host_token: { file: ./secrets/world_host_token }

@@ -1,0 +1,8 @@
+/* Lifted functions in the executable are single-entry immutable prefix
+ * implementations. A bundle owns different, multi-entry implementations with
+ * the same generated names. Never preempt the bundle's implementations when
+ * its entry wrappers call se_f_* at an interior guest continuation.
+ * All native provider and JNI exports retain their existing visibility. */
+{
+  local: se_f_*;
+};

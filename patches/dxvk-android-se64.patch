@@ -1,0 +1,135 @@
+diff --git a/android/app/jni/SDL2/CMakeLists.txt b/android/app/jni/SDL2/CMakeLists.txt
+index bfc000c..544ee33 100644
+--- a/android/app/jni/SDL2/CMakeLists.txt
++++ b/android/app/jni/SDL2/CMakeLists.txt
+@@ -1251,8 +1251,8 @@ endif()
+ # Platform-specific options and settings
+ if(ANDROID)
+   file(GLOB ANDROID_CORE_SOURCES ${SDL2_SOURCE_DIR}/src/core/android/*.c)
+-  list(APPEND SOURCE_FILES ${ANDROID_CORE_SOURCES} ${ANDROID_NDK}/sources/android/cpufeatures/cpu-features.c)
+-  set_property(SOURCE "${ANDROID_NDK}/sources/android/cpufeatures/cpu-features.c" APPEND_STRING PROPERTY COMPILE_FLAGS " -Wno-declaration-after-statement")
++  list(APPEND SOURCE_FILES ${ANDROID_CORE_SOURCES} ${SE64_CPUFEATURES}/cpu-features.c)
++  set_property(SOURCE "${SE64_CPUFEATURES}/cpu-features.c" APPEND_STRING PROPERTY COMPILE_FLAGS " -Wno-declaration-after-statement")
+ 
+   if(SDL_MISC)
+     file(GLOB ANDROID_MISC_SOURCES ${SDL2_SOURCE_DIR}/src/misc/android/*.c)
+@@ -3363,7 +3363,7 @@ if(NOT WINDOWS_STORE AND NOT SDL2_DISABLE_SDL2MAIN)
+ endif()
+ 
+ if(ANDROID)
+-  target_include_directories(sdl-build-options INTERFACE "${ANDROID_NDK}/sources/android/cpufeatures")
++  target_include_directories(sdl-build-options INTERFACE "${SE64_CPUFEATURES}")
+ endif()
+ 
+ if(APPLE)
+diff --git a/android/app/jni/dxvk/src/d3d11/d3d11_context.cpp b/android/app/jni/dxvk/src/d3d11/d3d11_context.cpp
+index 45af2f7..c1c3b5a 100644
+--- a/android/app/jni/dxvk/src/d3d11/d3d11_context.cpp
++++ b/android/app/jni/dxvk/src/d3d11/d3d11_context.cpp
+@@ -2691,6 +2691,9 @@ namespace dxvk {
+   void STDMETHODCALLTYPE D3D11DeviceContext::RSSetViewports(
+           UINT                              NumViewports,
+     const D3D11_VIEWPORT*                   pViewports) {
++    const char* se64Probe = std::getenv("SE64_D3D11_SINGLE_VIEWPORT_PROBE");
++    if (se64Probe && std::strcmp(se64Probe, "1") == 0 && NumViewports > 1)
++      throw DxvkError("SE64 single-viewport probe refuses multiple viewports");
+     D3D10DeviceLock lock = LockContext();
+ 
+     if (unlikely(NumViewports > m_state.rs.viewports.size()))
+diff --git a/android/app/jni/dxvk/src/d3d11/d3d11_device.cpp b/android/app/jni/dxvk/src/d3d11/d3d11_device.cpp
+index 90a26b0..c436c56 100644
+--- a/android/app/jni/dxvk/src/d3d11/d3d11_device.cpp
++++ b/android/app/jni/dxvk/src/d3d11/d3d11_device.cpp
+@@ -1965,7 +1965,10 @@ namespace dxvk {
+     
+     if (featureLevel >= D3D_FEATURE_LEVEL_9_3) {
+       enabled.core.features.independentBlend                      = VK_TRUE;
+-      enabled.core.features.multiViewport                         = VK_TRUE;
++      // Explicit test profile only. Ordinary D3D11 creation retains its strict check.
++      const char* se64Probe = std::getenv("SE64_D3D11_SINGLE_VIEWPORT_PROBE");
++      enabled.core.features.multiViewport = (se64Probe && std::strcmp(se64Probe, "1") == 0)
++        ? supported.core.features.multiViewport : VK_TRUE;
+     }
+     
+     if (featureLevel >= D3D_FEATURE_LEVEL_10_0) {
+diff --git a/android/app/jni/dxvk/src/dxvk/dxvk_adapter.cpp b/android/app/jni/dxvk/src/dxvk/dxvk_adapter.cpp
+index 9db50ae..f1eb3f2 100644
+--- a/android/app/jni/dxvk/src/dxvk/dxvk_adapter.cpp
++++ b/android/app/jni/dxvk/src/dxvk/dxvk_adapter.cpp
+@@ -110,6 +110,76 @@ namespace dxvk {
+ 
+ 
+   bool DxvkAdapter::checkFeatureSupport(const DxvkDeviceFeatures& required) const {
++    if(required.core.features.robustBufferAccess && !m_deviceFeatures.core.features.robustBufferAccess) Logger::warn("SE64 missing Vulkan capability: core.features.robustBufferAccess");
++    if(required.core.features.fullDrawIndexUint32 && !m_deviceFeatures.core.features.fullDrawIndexUint32) Logger::warn("SE64 missing Vulkan capability: core.features.fullDrawIndexUint32");
++    if(required.core.features.imageCubeArray && !m_deviceFeatures.core.features.imageCubeArray) Logger::warn("SE64 missing Vulkan capability: core.features.imageCubeArray");
++    if(required.core.features.independentBlend && !m_deviceFeatures.core.features.independentBlend) Logger::warn("SE64 missing Vulkan capability: core.features.independentBlend");
++    if(required.core.features.geometryShader && !m_deviceFeatures.core.features.geometryShader) Logger::warn("SE64 missing Vulkan capability: core.features.geometryShader");
++    if(required.core.features.tessellationShader && !m_deviceFeatures.core.features.tessellationShader) Logger::warn("SE64 missing Vulkan capability: core.features.tessellationShader");
++    if(required.core.features.sampleRateShading && !m_deviceFeatures.core.features.sampleRateShading) Logger::warn("SE64 missing Vulkan capability: core.features.sampleRateShading");
++    if(required.core.features.dualSrcBlend && !m_deviceFeatures.core.features.dualSrcBlend) Logger::warn("SE64 missing Vulkan capability: core.features.dualSrcBlend");
++    if(required.core.features.logicOp && !m_deviceFeatures.core.features.logicOp) Logger::warn("SE64 missing Vulkan capability: core.features.logicOp");
++    if(required.core.features.multiDrawIndirect && !m_deviceFeatures.core.features.multiDrawIndirect) Logger::warn("SE64 missing Vulkan capability: core.features.multiDrawIndirect");
++    if(required.core.features.drawIndirectFirstInstance && !m_deviceFeatures.core.features.drawIndirectFirstInstance) Logger::warn("SE64 missing Vulkan capability: core.features.drawIndirectFirstInstance");
++    if(required.core.features.depthClamp && !m_deviceFeatures.core.features.depthClamp) Logger::warn("SE64 missing Vulkan capability: core.features.depthClamp");
++    if(required.core.features.depthBiasClamp && !m_deviceFeatures.core.features.depthBiasClamp) Logger::warn("SE64 missing Vulkan capability: core.features.depthBiasClamp");
++    if(required.core.features.fillModeNonSolid && !m_deviceFeatures.core.features.fillModeNonSolid) Logger::warn("SE64 missing Vulkan capability: core.features.fillModeNonSolid");
++    if(required.core.features.depthBounds && !m_deviceFeatures.core.features.depthBounds) Logger::warn("SE64 missing Vulkan capability: core.features.depthBounds");
++    if(required.core.features.wideLines && !m_deviceFeatures.core.features.wideLines) Logger::warn("SE64 missing Vulkan capability: core.features.wideLines");
++    if(required.core.features.largePoints && !m_deviceFeatures.core.features.largePoints) Logger::warn("SE64 missing Vulkan capability: core.features.largePoints");
++    if(required.core.features.alphaToOne && !m_deviceFeatures.core.features.alphaToOne) Logger::warn("SE64 missing Vulkan capability: core.features.alphaToOne");
++    if(required.core.features.multiViewport && !m_deviceFeatures.core.features.multiViewport) Logger::warn("SE64 missing Vulkan capability: core.features.multiViewport");
++    if(required.core.features.samplerAnisotropy && !m_deviceFeatures.core.features.samplerAnisotropy) Logger::warn("SE64 missing Vulkan capability: core.features.samplerAnisotropy");
++    if(required.core.features.textureCompressionETC2 && !m_deviceFeatures.core.features.textureCompressionETC2) Logger::warn("SE64 missing Vulkan capability: core.features.textureCompressionETC2");
++    if(required.core.features.textureCompressionASTC_LDR && !m_deviceFeatures.core.features.textureCompressionASTC_LDR) Logger::warn("SE64 missing Vulkan capability: core.features.textureCompressionASTC_LDR");
++    if(required.core.features.textureCompressionBC && !m_deviceFeatures.core.features.textureCompressionBC) Logger::warn("SE64 missing Vulkan capability: core.features.textureCompressionBC");
++    if(required.core.features.occlusionQueryPrecise && !m_deviceFeatures.core.features.occlusionQueryPrecise) Logger::warn("SE64 missing Vulkan capability: core.features.occlusionQueryPrecise");
++    if(required.core.features.pipelineStatisticsQuery && !m_deviceFeatures.core.features.pipelineStatisticsQuery) Logger::warn("SE64 missing Vulkan capability: core.features.pipelineStatisticsQuery");
++    if(required.core.features.vertexPipelineStoresAndAtomics && !m_deviceFeatures.core.features.vertexPipelineStoresAndAtomics) Logger::warn("SE64 missing Vulkan capability: core.features.vertexPipelineStoresAndAtomics");
++    if(required.core.features.fragmentStoresAndAtomics && !m_deviceFeatures.core.features.fragmentStoresAndAtomics) Logger::warn("SE64 missing Vulkan capability: core.features.fragmentStoresAndAtomics");
++    if(required.core.features.shaderTessellationAndGeometryPointSize && !m_deviceFeatures.core.features.shaderTessellationAndGeometryPointSize) Logger::warn("SE64 missing Vulkan capability: core.features.shaderTessellationAndGeometryPointSize");
++    if(required.core.features.shaderImageGatherExtended && !m_deviceFeatures.core.features.shaderImageGatherExtended) Logger::warn("SE64 missing Vulkan capability: core.features.shaderImageGatherExtended");
++    if(required.core.features.shaderStorageImageExtendedFormats && !m_deviceFeatures.core.features.shaderStorageImageExtendedFormats) Logger::warn("SE64 missing Vulkan capability: core.features.shaderStorageImageExtendedFormats");
++    if(required.core.features.shaderStorageImageMultisample && !m_deviceFeatures.core.features.shaderStorageImageMultisample) Logger::warn("SE64 missing Vulkan capability: core.features.shaderStorageImageMultisample");
++    if(required.core.features.shaderStorageImageReadWithoutFormat && !m_deviceFeatures.core.features.shaderStorageImageReadWithoutFormat) Logger::warn("SE64 missing Vulkan capability: core.features.shaderStorageImageReadWithoutFormat");
++    if(required.core.features.shaderStorageImageWriteWithoutFormat && !m_deviceFeatures.core.features.shaderStorageImageWriteWithoutFormat) Logger::warn("SE64 missing Vulkan capability: core.features.shaderStorageImageWriteWithoutFormat");
++    if(required.core.features.shaderUniformBufferArrayDynamicIndexing && !m_deviceFeatures.core.features.shaderUniformBufferArrayDynamicIndexing) Logger::warn("SE64 missing Vulkan capability: core.features.shaderUniformBufferArrayDynamicIndexing");
++    if(required.core.features.shaderSampledImageArrayDynamicIndexing && !m_deviceFeatures.core.features.shaderSampledImageArrayDynamicIndexing) Logger::warn("SE64 missing Vulkan capability: core.features.shaderSampledImageArrayDynamicIndexing");
++    if(required.core.features.shaderStorageBufferArrayDynamicIndexing && !m_deviceFeatures.core.features.shaderStorageBufferArrayDynamicIndexing) Logger::warn("SE64 missing Vulkan capability: core.features.shaderStorageBufferArrayDynamicIndexing");
++    if(required.core.features.shaderStorageImageArrayDynamicIndexing && !m_deviceFeatures.core.features.shaderStorageImageArrayDynamicIndexing) Logger::warn("SE64 missing Vulkan capability: core.features.shaderStorageImageArrayDynamicIndexing");
++    if(required.core.features.shaderClipDistance && !m_deviceFeatures.core.features.shaderClipDistance) Logger::warn("SE64 missing Vulkan capability: core.features.shaderClipDistance");
++    if(required.core.features.shaderCullDistance && !m_deviceFeatures.core.features.shaderCullDistance) Logger::warn("SE64 missing Vulkan capability: core.features.shaderCullDistance");
++    if(required.core.features.shaderFloat64 && !m_deviceFeatures.core.features.shaderFloat64) Logger::warn("SE64 missing Vulkan capability: core.features.shaderFloat64");
++    if(required.core.features.shaderInt64 && !m_deviceFeatures.core.features.shaderInt64) Logger::warn("SE64 missing Vulkan capability: core.features.shaderInt64");
++    if(required.core.features.shaderInt16 && !m_deviceFeatures.core.features.shaderInt16) Logger::warn("SE64 missing Vulkan capability: core.features.shaderInt16");
++    if(required.core.features.shaderResourceResidency && !m_deviceFeatures.core.features.shaderResourceResidency) Logger::warn("SE64 missing Vulkan capability: core.features.shaderResourceResidency");
++    if(required.core.features.shaderResourceMinLod && !m_deviceFeatures.core.features.shaderResourceMinLod) Logger::warn("SE64 missing Vulkan capability: core.features.shaderResourceMinLod");
++    if(required.core.features.sparseBinding && !m_deviceFeatures.core.features.sparseBinding) Logger::warn("SE64 missing Vulkan capability: core.features.sparseBinding");
++    if(required.core.features.sparseResidencyBuffer && !m_deviceFeatures.core.features.sparseResidencyBuffer) Logger::warn("SE64 missing Vulkan capability: core.features.sparseResidencyBuffer");
++    if(required.core.features.sparseResidencyImage2D && !m_deviceFeatures.core.features.sparseResidencyImage2D) Logger::warn("SE64 missing Vulkan capability: core.features.sparseResidencyImage2D");
++    if(required.core.features.sparseResidencyImage3D && !m_deviceFeatures.core.features.sparseResidencyImage3D) Logger::warn("SE64 missing Vulkan capability: core.features.sparseResidencyImage3D");
++    if(required.core.features.sparseResidency2Samples && !m_deviceFeatures.core.features.sparseResidency2Samples) Logger::warn("SE64 missing Vulkan capability: core.features.sparseResidency2Samples");
++    if(required.core.features.sparseResidency4Samples && !m_deviceFeatures.core.features.sparseResidency4Samples) Logger::warn("SE64 missing Vulkan capability: core.features.sparseResidency4Samples");
++    if(required.core.features.sparseResidency8Samples && !m_deviceFeatures.core.features.sparseResidency8Samples) Logger::warn("SE64 missing Vulkan capability: core.features.sparseResidency8Samples");
++    if(required.core.features.sparseResidency16Samples && !m_deviceFeatures.core.features.sparseResidency16Samples) Logger::warn("SE64 missing Vulkan capability: core.features.sparseResidency16Samples");
++    if(required.core.features.sparseResidencyAliased && !m_deviceFeatures.core.features.sparseResidencyAliased) Logger::warn("SE64 missing Vulkan capability: core.features.sparseResidencyAliased");
++    if(required.core.features.variableMultisampleRate && !m_deviceFeatures.core.features.variableMultisampleRate) Logger::warn("SE64 missing Vulkan capability: core.features.variableMultisampleRate");
++    if(required.core.features.inheritedQueries && !m_deviceFeatures.core.features.inheritedQueries) Logger::warn("SE64 missing Vulkan capability: core.features.inheritedQueries");
++    if(required.shaderDrawParameters.shaderDrawParameters && !m_deviceFeatures.shaderDrawParameters.shaderDrawParameters) Logger::warn("SE64 missing Vulkan capability: shaderDrawParameters.shaderDrawParameters");
++    if(required.ext4444Formats.formatA4R4G4B4 && !m_deviceFeatures.ext4444Formats.formatA4R4G4B4) Logger::warn("SE64 missing Vulkan capability: ext4444Formats.formatA4R4G4B4");
++    if(required.ext4444Formats.formatA4B4G4R4 && !m_deviceFeatures.ext4444Formats.formatA4B4G4R4) Logger::warn("SE64 missing Vulkan capability: ext4444Formats.formatA4B4G4R4");
++    if(required.extCustomBorderColor.customBorderColors && !m_deviceFeatures.extCustomBorderColor.customBorderColors) Logger::warn("SE64 missing Vulkan capability: extCustomBorderColor.customBorderColors");
++    if(required.extCustomBorderColor.customBorderColorWithoutFormat && !m_deviceFeatures.extCustomBorderColor.customBorderColorWithoutFormat) Logger::warn("SE64 missing Vulkan capability: extCustomBorderColor.customBorderColorWithoutFormat");
++    if(required.extDepthClipEnable.depthClipEnable && !m_deviceFeatures.extDepthClipEnable.depthClipEnable) Logger::warn("SE64 missing Vulkan capability: extDepthClipEnable.depthClipEnable");
++    if(required.extExtendedDynamicState.extendedDynamicState && !m_deviceFeatures.extExtendedDynamicState.extendedDynamicState) Logger::warn("SE64 missing Vulkan capability: extExtendedDynamicState.extendedDynamicState");
++    if(required.extHostQueryReset.hostQueryReset && !m_deviceFeatures.extHostQueryReset.hostQueryReset) Logger::warn("SE64 missing Vulkan capability: extHostQueryReset.hostQueryReset");
++    if(required.extMemoryPriority.memoryPriority && !m_deviceFeatures.extMemoryPriority.memoryPriority) Logger::warn("SE64 missing Vulkan capability: extMemoryPriority.memoryPriority");
++    if(required.extRobustness2.robustBufferAccess2 && !m_deviceFeatures.extRobustness2.robustBufferAccess2) Logger::warn("SE64 missing Vulkan capability: extRobustness2.robustBufferAccess2");
++    if(required.extRobustness2.robustImageAccess2 && !m_deviceFeatures.extRobustness2.robustImageAccess2) Logger::warn("SE64 missing Vulkan capability: extRobustness2.robustImageAccess2");
++    if(required.extRobustness2.nullDescriptor && !m_deviceFeatures.extRobustness2.nullDescriptor) Logger::warn("SE64 missing Vulkan capability: extRobustness2.nullDescriptor");
++    if(required.extTransformFeedback.transformFeedback && !m_deviceFeatures.extTransformFeedback.transformFeedback) Logger::warn("SE64 missing Vulkan capability: extTransformFeedback.transformFeedback");
++    if(required.extVertexAttributeDivisor.vertexAttributeInstanceRateDivisor && !m_deviceFeatures.extVertexAttributeDivisor.vertexAttributeInstanceRateDivisor) Logger::warn("SE64 missing Vulkan capability: extVertexAttributeDivisor.vertexAttributeInstanceRateDivisor");
++    if(required.extVertexAttributeDivisor.vertexAttributeInstanceRateZeroDivisor && !m_deviceFeatures.extVertexAttributeDivisor.vertexAttributeInstanceRateZeroDivisor) Logger::warn("SE64 missing Vulkan capability: extVertexAttributeDivisor.vertexAttributeInstanceRateZeroDivisor");
+     return (m_deviceFeatures.core.features.robustBufferAccess
+                 || !required.core.features.robustBufferAccess)
+         && (m_deviceFeatures.core.features.fullDrawIndexUint32

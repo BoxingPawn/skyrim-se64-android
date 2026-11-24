@@ -1,0 +1,53 @@
+<?xml version="1.0" encoding="utf-8"?>
+<manifest xmlns:android="http://schemas.android.com/apk/res/android" package="com.plum.se64">
+    <!-- SE64 M3 shell: no storage permissions. The Skyrim Data folder comes in
+         through SAF (user-selected tree, app-private copy), saves stay in
+         persistent private files/profiles/<player>/Documents storage. -->
+    <uses-permission android:name="android.permission.WAKE_LOCK"/>
+    <!-- Driver foreground service for long unattended runs: keeps the
+         process foreground while the driver runs (screen kept on via
+         FLAG_KEEP_SCREEN_ON in the activity window). -->
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE"/>
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_SPECIAL_USE"/>
+    <!-- SDL's rumble fallback calls Vibrator.vibrate(). -->
+    <uses-permission android:name="android.permission.VIBRATE"/>
+    <!-- Opt-in SE64 co-op sidecar networking (unused unless <runDir>/se64.coop exists). -->
+    <uses-permission android:name="android.permission.INTERNET"/>
+    <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE"/>
+    <!-- Opt-in SE64 co-op 3D proximity voice chat (requested at runtime only when enabled). -->
+    <uses-permission android:name="android.permission.RECORD_AUDIO"/>
+    <!-- Vulkan is preferred (headless DXVK readback path) but the software
+         present path keeps the shell usable without it. -->
+    <uses-feature android:name="android.hardware.vulkan.compute" android:version="0" android:required="false"/>
+    <uses-feature android:name="android.hardware.touchscreen" android:required="false"/>
+
+    <application android:label="Skyrim SE64"
+        android:icon="@mipmap/ic_launcher"
+        android:roundIcon="@mipmap/ic_launcher_round"
+        android:theme="@android:style/Theme.Material.NoActionBar.Fullscreen"
+        android:extractNativeLibs="true"
+        android:allowBackup="false" android:hasFragileUserData="true"
+        android:largeHeap="true" android:debuggable="true">
+        <activity android:name="com.plum.se64.Se64LauncherActivity"
+            android:process=":launcher"
+            android:exported="true"
+            android:configChanges="keyboard|keyboardHidden|orientation|screenLayout|screenSize|smallestScreenSize|density|locale|layoutDirection|uiMode|colorMode|fontScale"
+            android:launchMode="singleTop"
+            android:windowSoftInputMode="adjustResize|stateHidden"
+            android:screenOrientation="landscape"
+            android:resizeableActivity="false">
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN"/>
+                <category android:name="android.intent.category.LAUNCHER"/>
+            </intent-filter>
+        </activity>
+        <activity android:name="com.plum.se64.Se64Activity" android:exported="true"
+            android:configChanges="keyboard|keyboardHidden|orientation|screenLayout|screenSize|smallestScreenSize|density|locale|layoutDirection|uiMode|colorMode|fontScale"
+            android:launchMode="singleTask" android:windowSoftInputMode="adjustNothing|stateHidden" android:screenOrientation="landscape" android:enableOnBackInvokedCallback="false" android:resizeableActivity="false"/>
+        <service android:name="com.plum.se64.Se64DriverService" android:exported="false"
+            android:foregroundServiceType="specialUse">
+            <property android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE"
+                android:value="se64 long-running original game driver"/>
+        </service>
+    </application>
+</manifest>

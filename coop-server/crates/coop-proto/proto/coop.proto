@@ -1,0 +1,455 @@
+// SE64 co-op wire protocol (COOP-PLAN v2: persistent world, lease/epoch authority).
+// Shared by the Rust server/bot (prost) and the later C client (nanopb / protobuf-c).
+//
+// Reliable streams: frames of `u32 LE length (1..=65536)` + Envelope.
+// Datagrams are NOT protobuf: packed little-endian, see docs/PROTOCOL.md.
+// Bulk streams: channel byte 4, one framed BulkHeader, then raw bytes. See docs/PROTOCOL.md.
+syntax = "proto3";
+package se64coop.v1;
+
+// Envelope.type values. Never renumber or reuse; only append.
+enum MsgType {
+  MSG_UNSPECIFIED = 0;
+  // handshake / membership (R1)
+  HELLO = 1;
+  WELCOME = 2;
+  REJECT = 3;
+  WORLD_INFO = 4;
+  PLAYER_JOINED = 5;
+  PLAYER_LEFT = 6;
+  JOIN_READY = 7;
+  LEAVE = 8;
+  KICK = 9;
+  NOTICE = 10;
+  // authority lease (R1)
+  AUTHORITY_GRANT = 11;
+  AUTHORITY_HANDOVER_BEGIN = 12;
+  AUTHORITY_RELEASED = 13;
+  AUTHORITY_CHANGED = 14;
+  SCENE_BUSY = 15;
+  // world save transfer (R1 control; data on bulk streams)
+  SNAPSHOT_REQUEST = 20;
+  SNAPSHOT_OFFER = 21;
+  SNAPSHOT_UPLOAD_BEGIN = 22;
+  SNAPSHOT_UPLOAD_ACK = 23;
+  SNAPSHOT_COMMITTED = 24;
+  SNAPSHOT_BAD = 25;
+  DELTA_TAIL = 26;
+  LIVE_STATE = 27;
+  BULK_HEADER = 28;
+  // character records
+  CHARACTER_UPLOAD = 30;
+  CHARACTER_DOWNLOAD = 31;
+  CHARACTER_STORED = 32;
+  CHARACTER_RECORD = 33;
+  // player-owned world events (R2)
+  EQUIPMENT = 40;
+  SPELL_CAST = 41;
+  CELL_CHANGE = 42;
+  CHARACTER_APPEARANCE = 43;
+  // combat / downed / revive (R2)
+  HIT_REQUEST = 50;
+  HEALTH_UPDATE = 51;
+  DEATH = 52;
+  PLAYER_HIT = 53;
+  PLAYER_DOWNED = 54;
+  REVIVE_START = 55;
+  REVIVE_CANCEL = 56;
+  REVIVE_DONE = 57;
+  PLAYER_OUT = 58;
+  PARTY_WIPE = 59;
+  // doors, shared containers, pickups (R2)
+  ACTIVATE_REQUEST = 60;
+  ACTIVATE_RESULT = 61;
+  CONTAINER_OPEN_REQUEST = 62;
+  CONTAINER_LEASE = 63;
+  CONTAINER_DELTA = 64;
+  CONTAINER_CLOSE = 65;
+  PICKUP_REQUEST = 66;
+  PICKUP_RESULT = 67;
+  DROP_ITEM = 68;
+  // quest / world deltas (R2)
+  QUEST_STAGE = 70;
+  QUEST_STAGE_REQUEST = 71;
+  QUEST_OBJECTIVE = 72;
+  GLOBAL_VAR = 73;
+  REF_STATE = 74;
+  QUEST_SNAPSHOT = 75;
+  WORLD_TIME = 76;
+  // dialogue (R2)
+  DIALOGUE_LOCK_REQUEST = 80;
+  DIALOGUE_LOCK_GRANT = 81;
+  DIALOGUE_LOCK_RELEASE = 82;
+  DIALOGUE_TOPIC = 83;
+  // chat (R3)
+  CHAT = 90;
+  PING = 91;
+  // reserved: join from an in-game trigger (Sleeping Giant Inn guestbook / Orgnar topic)
+  REQUEST_JOIN = 100;
+  // rewards / offline-durable item grants (R2, S2)
+  ITEM_GRANT = 101;
+  ITEM_GRANT_ACK = 102;
+  // soft-leash & group-cell tracking (R2, H2)
+  LEASH_WARNING = 103;
+  LEASH_CLEARED = 104;
+  JOIN_GROUP_OFFER = 105;
+  // BG3-style shared co-op dialogue ("Zuhören" / eavesdrop, subtitle mirroring, choice voting) (R2)
+  DIALOGUE_SESSION_START = 106;
+  DIALOGUE_LINE = 107;
+  DIALOGUE_CHOICES = 108;
+  DIALOGUE_VOTE = 109;
+  DIALOGUE_CHOICE_PICKED = 110;
+  DIALOGUE_LISTEN_TOGGLE = 111;
+  DIALOGUE_SESSION_END = 112;
+  // discrete Havok animation events (R2)
+  ANIM_EVENT = 113;
+}
+
+message Envelope {
+  uint32 type = 1;             // MsgType
+  uint64 seq = 2;              // per sender connection and stream, starts at 1, +1 per frame
+  uint64 server_time_us = 3;   // stamped by the server on forward
+  uint64 lease_epoch = 4;      // authority: current lease epoch on world-mutating messages (fencing)
+  bytes payload = 5;           // encoded message of `type`
+  uint32 sender_player_id = 6; // stamped by the server on forward (0 = the server itself)
+  uint32 sender_conn_gen = 7;  // stamped by the server: connection generation of the sender
+  uint64 delta_seq = 8;        // stamped by the server on accepted world deltas (delta log position)
+}
+
+message FormRef { uint32 form_id = 1; uint32 plugin_index = 2; }
+message Vec3 { float x = 1; float y = 2; float z = 3; }
+
+// ---------------------------------------------------------------- handshake (R1)
+message Hello {
+  uint32 proto_major = 1;
+  uint32 proto_minor = 2;
+  bytes world_compat_hash = 3;   // 32 bytes; must equal the world's (fixed at world creation / first join)
+  string platform = 4;           // "android-arm64" | "linux-x86_64" | "bot"
+  string build_id = 5;           // diagnostics only (may differ between platforms)
+  string device_model = 6;
+  uint32 device_score = 7;       // 0..65535; higher = better authority candidate
+  bool can_be_authority = 8;
+  string display_name = 9;       // <= 24 bytes UTF-8
+  oneof credential {
+    string invite_token = 10;    // hex from the invite URI: registers a new player
+    bytes player_token = 11;     // 32 bytes from the last Welcome: existing player
+    string host_token = 14;      // privileged world-host credential (headless authority instance)
+  }
+  string world = 12;             // world name; empty = the server's default world
+  FormRef join_trigger = 13;     // reserved: the in-game trigger used to join (guestbook / topic)
+}
+
+message Welcome {
+  uint32 player_id = 1;
+  uint32 slot = 2;               // 0..3, per connection (datagram sender_slot)
+  bytes player_token = 3;        // 32 bytes, rotated on every join: the client must store it
+  uint64 server_time_us = 4;
+  WorldInfo world = 5;
+  bool has_character = 6;
+  uint32 proto_minor = 7;        // negotiated min(client, server)
+}
+
+enum RejectCode {
+  REJECT_UNSPECIFIED = 0;
+  VERSION_MISMATCH = 1;
+  COMPAT_MISMATCH = 2;
+  BAD_TOKEN = 3;
+  FULL = 4;
+  BANNED = 5;
+  RATE_LIMIT = 6;
+  WORLD_LOCKED = 7;
+  PROTOCOL_ERROR = 8;
+  KICKED = 9;
+  SERVER_SHUTDOWN = 10;
+  REPLACED = 11;
+  UNKNOWN_WORLD = 12;
+}
+message Reject { RejectCode code = 1; string detail = 2; }
+
+// ---------------------------------------------------------------- world membership (R1)
+enum WorldState { DORMANT = 0; ACTIVE = 1; HANDOVER = 2; MAINTENANCE = 3; }
+enum Role { GUEST = 0; AUTHORITY = 1; JOINING = 2; }
+// Member.kind: a world-host is a headless authority instance (server-side), not a player:
+// it does not use a player slot, has no character, and is preferred as lease holder.
+enum MemberKind { PLAYER = 0; WORLD_HOST = 1; }
+message Member {
+  uint32 player_id = 1; uint32 slot = 2; string name = 3; Role role = 4;
+  uint32 rtt_ms = 5; string platform = 6; bool downed = 7; MemberKind kind = 8;
+}
+message WorldInfo {
+  uint64 world_id = 1; string name = 2;
+  repeated Member online = 3;
+  uint32 authority_player_id = 4;   // 0 = none
+  uint64 lease_epoch = 5;
+  uint64 snapshot_rev = 6;          // 0 = no snapshot yet (the first authority seeds it)
+  bytes snapshot_sha = 7;
+  uint64 delta_seq = 8;             // last accepted delta
+  WorldState state = 9;
+  uint64 snapshot_covers_delta_seq = 10;
+}
+message PlayerJoined { Member m = 1; CharacterAppearance app = 2; }
+enum LeftReason { QUIT = 0; TIMEOUT = 1; KICK_REASON = 2; REPLACED_CONN = 3; SHUTDOWN = 4; }
+message PlayerLeft { uint32 player_id = 1; LeftReason reason = 2; }
+message JoinReady {}                // loaded world + transplant + deltas applied
+enum LeaveReason { LEAVE_QUIT = 0; LEAVE_BACKGROUND = 1; }
+message Leave { LeaveReason reason = 1; }   // authority: starts a graceful hand-over first
+message Kick { uint32 player_id = 1; }      // admin / authority
+enum NoticeCode {
+  NOTICE_UNSPECIFIED = 0;
+  REJECTED_MESSAGE = 1;   // authority/validation filter dropped a message
+  STALE_EPOCH = 2;        // lease epoch fencing
+  RATE_LIMITED = 3;
+  UPLOAD_FAILED = 4;
+  NOT_FOUND = 5;
+  CONFLICT = 6;           // stale base revision
+  UNSUPPORTED = 7;
+}
+message Notice { NoticeCode code = 1; string detail = 2; uint32 ref_type = 3; }
+
+// ---------------------------------------------------------------- authority lease (R1)
+message AuthorityGrant { uint64 lease_epoch = 1; uint64 last_delta_seq = 2; bool load_snapshot_first = 3; }
+enum HandoverReason { HANDOVER_UNSPECIFIED = 0; LEAVING = 1; BACKGROUND = 2; BETTER_DEVICE = 3; ADMIN = 4; WORLD_HOST_ONLINE = 5; }
+message AuthorityHandoverBegin { uint64 lease_epoch = 1; HandoverReason reason = 2; uint32 deadline_ms = 3; }
+message AuthorityReleased { uint64 lease_epoch = 1; uint64 final_delta_seq = 2; uint64 checkpoint_rev = 3; }
+enum ChangeReason {
+  CHANGE_UNSPECIFIED = 0;
+  FIRST_JOIN = 1;          // empty world, first joiner
+  GRACEFUL = 2;            // AuthorityReleased
+  CRASH = 3;               // authority timed out
+  DEADLINE = 4;            // graceful hand-over deadline expired
+  LAST_LEFT = 5;           // nobody online: world dormant
+  FORCED = 6;              // admin
+}
+message AuthorityChanged { uint32 new_authority = 1; uint64 lease_epoch = 2; ChangeReason reason = 3; uint32 previous = 4; }
+message SceneBusy { bool active = 1; FormRef scene = 2; }
+
+// ---------------------------------------------------------------- world save transfer
+message GameTime { float game_hour = 1; uint32 days_passed = 2; }
+message NetObjectMapEntry { uint32 net_id = 1; FormRef form = 2; }
+message SnapshotRequest { uint64 have_rev = 1; bytes have_sha = 2; uint64 offset = 3; }  // offset: resume a partial download
+message SnapshotOffer { uint64 rev = 1; bytes sha = 2; uint64 size = 3; bool up_to_date = 4; uint64 covers_delta_seq = 5; }
+message SnapshotUploadBegin {
+  uint64 base_rev = 1; uint64 lease_epoch = 2; uint64 covers_delta_seq = 3; uint64 size = 4; bytes sha = 5;
+  GameTime game_time = 6; repeated NetObjectMapEntry net_ids = 7;
+}
+message SnapshotUploadAck { uint64 upload_id = 1; uint64 next_offset = 2; uint32 chunk_size = 3; }
+message SnapshotCommitted { uint64 rev = 1; bytes sha = 2; uint64 size = 3; uint64 covers_delta_seq = 4; }
+message SnapshotBad { uint64 rev = 1; string detail = 2; }
+// Deltas after the snapshot, as the server accepted them (envelopes with delta_seq stamped).
+message DeltaTail { uint64 from_seq = 1; repeated Envelope deltas = 2; bool last = 3; }
+message NpcFull { uint32 net_id = 1; FormRef ref = 2; Vec3 pos = 3; float rot_z = 4; float health_pct = 5; uint32 flags = 6; }
+message ActiveScene { FormRef scene = 1; uint32 phase = 2; }
+message LiveState {                 // authority -> one joining guest (R2, routed by `for_player`)
+  uint32 for_player = 1; repeated NpcFull npcs = 2; repeated RefState refs = 3;
+  repeated ActiveScene scenes = 4; WorldTime time = 5; QuestSnapshot quests = 6;
+}
+enum BulkKind { BULK_UNSPECIFIED = 0; SNAPSHOT = 1; CHARACTER = 2; }
+// First frame of every bulk stream; then exactly (size - offset) raw bytes follow.
+message BulkHeader { BulkKind kind = 1; bytes sha256 = 2; uint64 size = 3; uint32 chunk_size = 4; uint64 upload_id = 5; uint64 offset = 6; uint64 rev = 7; }
+
+// ---------------------------------------------------------------- character records
+message ActorValue { uint32 id = 1; float base = 2; float permanent = 3; }
+message InvItem { FormRef form = 1; int32 count = 2; bytes extra = 3; bool quest_item = 4; }
+message WordOfPower { FormRef word = 1; bool unlocked = 2; }
+message FormIdMapEntry { uint32 index = 1; uint32 form_id = 2; }
+message CharacterRecord {
+  uint32 schema = 1; uint64 rev = 2; string name = 3; CharacterAppearance app = 4;
+  uint32 level = 5; float xp = 6; repeated ActorValue av = 7; repeated FormRef perks = 8;
+  repeated FormRef spells = 9; repeated FormRef shouts = 10; repeated WordOfPower words = 11;
+  repeated InvItem items = 12; Equipment equipped = 13; uint32 gold = 14; repeated FormRef known_recipes = 15;
+  Vec3 last_pos = 16; FormRef last_cell = 17; bool downed = 18; bytes solo_origin_sha = 19;
+  // SE v12 .ess transplant metadata and raw changeform blobs (append-only, optional):
+  string location_name = 20;            // <= 64 B (Header.playerLocation)
+  string race_editor_id = 21;           // <= 64 B (Header.playerRaceEditorId, e.g. "NordRace")
+  bytes plugin_compat_hash = 22;        // 0 or 32 B deterministic plugin+ESL order SHA-256
+  bytes player_ref_changeform = 23;     // <= 512 KiB raw uncompressed 0x00000014 ACHR changeform
+  bytes player_base_changeform = 24;    // <= 64 KiB raw uncompressed 0x00000007 NPC_ changeform
+  uint32 player_ref_change_flags = 25;  // ChangeForm change_flags for 0x00000014
+  uint32 player_base_change_flags = 26; // ChangeForm change_flags for 0x00000007
+  repeated FormIdMapEntry source_form_id_map = 27; // sparse 1-based formIDArray index -> 32-bit FormID for RefID remapping
+}
+message CharacterUpload { CharacterRecord rec = 1; uint64 base_rev = 2; }   // sent as a bulk stream (kind CHARACTER)
+message CharacterDownload {}                                               // R1 -> bulk stream with a CharacterRecord
+message CharacterStored { uint64 rev = 1; }
+
+// ---------------------------------------------------------------- player-owned (R2)
+message CharacterAppearance {
+  FormRef race = 1; bool female = 2; float weight = 3; float height = 4;
+  bytes facegen_morphs = 5;     // <= 2 KiB, opaque, versioned by blob_version
+  repeated uint32 tint_colors = 6; FormRef hair = 7; FormRef eyes = 8; string name = 9;
+  uint32 blob_version = 10; uint32 player_id = 11;   // player_id stamped by the server
+  repeated FormRef head_parts = 12;
+  uint32 hair_color = 13;       // ARGB
+  uint32 skin_color = 14;       // ARGB
+}
+message Equipment {
+  uint32 player_id = 1; FormRef right = 2; FormRef left = 3; FormRef ammo = 4; FormRef shout = 5;
+  repeated FormRef armor = 6; uint32 revision = 7;
+}
+message SpellCast {
+  uint32 caster = 1; FormRef spell = 2; uint32 hand = 3; uint32 phase = 4;
+  Vec3 target_pos = 5; uint32 target = 6; uint32 tick = 7;
+}
+message AnimEvent {
+  uint32 player_id = 1;
+  uint32 event_id = 2;
+  uint32 flags = 3;
+  uint32 form_id = 4;
+  uint32 tick = 5;
+}
+message CellChange {
+  uint32 player_id = 1; FormRef cell_or_ws = 2; Vec3 pos = 3; float rot_z = 4;
+  bool via_load_door = 5; FormRef door_ref = 6;
+}
+
+// ---------------------------------------------------------------- combat / downed / revive (R2)
+message HitRequest { uint32 attacker = 1; uint32 target = 2; FormRef weapon_or_spell = 3; float damage_local_estimate = 4; uint32 flags = 5; uint32 tick = 6; }
+message HealthUpdate { uint32 target = 1; float health = 2; float health_max = 3; uint32 tick = 4; }
+message Death { uint32 target = 1; uint32 killer = 2; uint32 tick = 3; }
+message PlayerHit { uint32 victim_player = 1; uint32 attacker_npc = 2; float damage = 3; FormRef source = 4; }
+message PlayerDowned { uint32 player_id = 1; uint32 killer = 2; Vec3 pos = 3; uint32 bleedout_ms = 4; }
+enum ReviveMethod { SPELL = 0; SCROLL = 1; }
+message ReviveStart { uint32 reviver = 1; uint32 target = 2; ReviveMethod method = 3; }
+message ReviveCancel { uint32 reviver = 1; uint32 target = 2; }
+message ReviveDone { uint32 target = 1; float health_pct = 2; uint32 reviver = 3; }
+enum OutReason { BLEEDOUT_EXPIRED = 0; GAVE_UP = 1; }
+message PlayerOut { uint32 player_id = 1; OutReason reason = 2; }
+enum WipeAction { RESPAWN_ALL = 0; ROLLBACK_SOLO = 1; }
+message PartyWipe { uint64 checkpoint_rev = 1; WipeAction action = 2; }   // server-decided (S2)
+
+// ---------------------------------------------------------------- doors, shared containers (R2)
+message ActivateRequest { FormRef ref = 1; uint32 kind = 2; uint32 requester = 3; }
+message ActivateResult { FormRef ref = 1; bool allowed = 2; uint32 new_state = 3; uint32 requester = 4; }
+message ContainerOpenRequest { FormRef container = 1; uint32 requester = 2; }
+message ContainerLease { FormRef container = 1; uint32 holder = 2; bool granted = 3; uint64 revision = 4; repeated InvItem contents = 5; uint32 requester = 6; }
+message ItemDelta { FormRef item = 1; int32 delta = 2; bytes extra = 3; }
+message ContainerDelta { FormRef container = 1; repeated ItemDelta items = 2; uint32 by_player = 3; uint64 revision = 4; }
+message ContainerClose { FormRef container = 1; uint64 revision = 2; uint32 by_player = 3; }
+message PickupRequest { FormRef world_ref = 1; uint32 requester = 2; }
+message PickupResult { FormRef world_ref = 1; bool granted = 2; uint32 to_player = 3; }
+message DropItem { uint32 by_player = 1; FormRef item = 2; uint32 count = 3; Vec3 pos = 4; uint32 net_id = 5; }
+
+// ---------------------------------------------------------------- quest / world deltas (R2)
+message QuestStage { FormRef quest = 1; uint32 stage = 2; uint64 delta_seq = 3; }
+message QuestStageRequest { FormRef quest = 1; uint32 stage = 2; string reason = 3; uint32 requester = 4; }
+message QuestObjective { FormRef quest = 1; uint32 objective = 2; uint32 state = 3; }
+message GlobalVar { FormRef global = 1; float value = 2; }
+message RefState { FormRef ref = 1; bool enabled = 2; bool deleted = 3; uint32 lock_level = 4; uint32 open_state = 5; Vec3 pos = 6; }
+message ObjectiveState { uint32 objective = 1; uint32 state = 2; }
+message QuestEntry { FormRef quest = 1; repeated uint32 done_stages = 2; repeated ObjectiveState objectives = 3; }
+message QuestSnapshot { repeated QuestEntry quests = 1; }
+message WorldTime { float game_hour = 1; uint32 days_passed = 2; float timescale = 3; FormRef weather = 4; FormRef weather_override = 5; }
+
+// ---------------------------------------------------------------- dialogue (R2)
+message DialogueLockRequest { FormRef npc_ref = 1; uint32 requester = 2; }
+message DialogueLockGrant { FormRef npc_ref = 1; uint32 player_id = 2; bool granted = 3; }
+message DialogueLockRelease { FormRef npc_ref = 1; }
+message DialogueTopic { FormRef npc_ref = 1; FormRef topic_info = 2; }
+
+// ---------------------------------------------------------------- chat (R3)
+message Chat { uint32 player_id = 1; string text = 2; }
+message Ping { Vec3 pos = 1; FormRef cell = 2; uint32 player_id = 3; }
+
+// ---------------------------------------------------------------- reserved
+// Join from an in-game trigger. Client-internal today (the Papyrus native makes the client
+// connect with Hello.join_trigger set); the server answers UNSUPPORTED if it arrives on R1.
+message RequestJoin { FormRef trigger = 1; string world = 2; }
+
+// ---------------------------------------------------------------- rewards / item grants (R2, S2)
+enum GrantSource {
+  GRANT_OTHER = 0;
+  GRANT_DIALOGUE = 1;
+  GRANT_QUEST_STAGE = 2;
+  GRANT_CONTAINER = 3;
+  GRANT_KILL = 4;
+  GRANT_ADMIN = 5;
+}
+// Durable per-player item reward (authority -> server -> target player; queued while offline).
+message ItemGrant {
+  uint64 grant_id = 1;           // monotonic per-world ID assigned by server (0 from authority)
+  uint32 target_player_id = 2;   // recipient player_id
+  FormRef item = 3;              // item FormRef
+  int32 count = 4;               // positive count (1..=1_000_000)
+  bytes extra = 5;               // optional ExtraData blob (<= 1024 B)
+  GrantSource source = 6;        // reward source
+  FormRef quest = 7;             // optional quest FormRef
+  uint64 client_grant_key = 8;   // optional idempotency key from authority (0 = none)
+}
+// Target player acknowledges application of grant_id; server removes it from pending_grants.
+message ItemGrantAck {
+  uint64 grant_id = 1;
+}
+
+// ---------------------------------------------------------------- soft-leash & group-cell (R2, H2)
+message LeashWarning {
+  uint32 player_id = 1;
+  uint32 seconds_left = 2;
+  Vec3 group_pos = 3;
+  FormRef group_cell = 4;
+  bool frozen_view = 5;
+}
+message LeashCleared {
+  uint32 player_id = 1;
+}
+message JoinGroupOffer {
+  uint32 lead_player_id = 1;
+  FormRef target_cell = 2;
+  Vec3 target_pos = 3;
+  FormRef door_ref = 4;
+}
+
+// ---------------------------------------------------------------- BG3 shared co-op dialogue (R2)
+message DialogueChoice {
+  FormRef topic_form = 1;
+  FormRef topic_info_form = 2;
+  string prompt_text = 3;
+  bool said_before = 4;
+}
+message DialogueSessionStart {
+  uint64 session_id = 1;
+  FormRef npc_ref = 2;
+  uint32 speaker_player_id = 3;
+  string npc_name = 4;
+  repeated uint32 listener_player_ids = 5;
+  bool auto_listen_nearby = 6;
+}
+message DialogueLine {
+  uint64 session_id = 1;
+  FormRef npc_ref = 2;
+  uint32 speaker_player_id = 3;
+  FormRef topic_form = 4;
+  FormRef topic_info_form = 5;
+  uint32 response_index = 6;
+  string subtitle_text = 7;
+  uint32 duration_ms = 8;
+  uint32 emotion_type = 9;
+}
+message DialogueChoices {
+  uint64 session_id = 1;
+  FormRef npc_ref = 2;
+  repeated DialogueChoice choices = 3;
+}
+message DialogueVote {
+  uint64 session_id = 1;
+  uint32 voter_player_id = 2;
+  FormRef topic_form = 3;
+  FormRef topic_info_form = 4;
+}
+message DialogueChoicePicked {
+  uint64 session_id = 1;
+  uint32 speaker_player_id = 2;
+  FormRef topic_form = 3;
+  FormRef topic_info_form = 4;
+  string prompt_text = 5;
+}
+message DialogueListenToggle {
+  uint64 session_id = 1;
+  FormRef npc_ref = 2;
+  uint32 player_id = 3;
+  bool listening = 4;
+}
+message DialogueSessionEnd {
+  uint64 session_id = 1;
+  FormRef npc_ref = 2;
+  uint32 speaker_player_id = 3;
+}

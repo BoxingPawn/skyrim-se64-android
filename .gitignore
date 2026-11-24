@@ -1,0 +1,34 @@
+# Local build outputs & caches (never commit)
+work/
+out/
+packs/
+staged-android-files/
+build/
+gog/
+data/
+secrets/
+target/
+__pycache__/
+*.py[cod]
+
+# Private / copyrighted game files & compiled artifacts
+*.apk
+*.idsig
+*.so
+*.o
+*.a
+*.exe
+*.dll
+*.bsa
+*.esm
+*.esp
+*.esl
+*.ess
+*.skse
+*.dxbc
+*.keystore
+*.jks
+*.pem
+*.key
+*.log
+.DS_Store

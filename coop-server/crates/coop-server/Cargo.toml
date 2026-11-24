@@ -1,0 +1,40 @@
+[package]
+name = "coop-server"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "SE64 co-op relay/session server (thin, no game simulation)"
+
+[lib]
+path = "src/lib.rs"
+
+[[bin]]
+name = "coop-server"
+path = "src/main.rs"
+
+[dependencies]
+coop-proto = { path = "../coop-proto", features = ["tokio"] }
+coop-ess = { path = "../coop-ess" }
+prost.workspace = true
+bytes.workspace = true
+quinn.workspace = true
+rustls.workspace = true
+rcgen.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+hex.workspace = true
+rand.workspace = true
+anyhow.workspace = true
+clap.workspace = true
+thiserror.workspace = true
+toml = "0.8"
+subtle = "2"
+axum = { version = "0.7", default-features = false, features = ["tokio", "http1", "json", "query"] }
+
+[dev-dependencies]
+proptest.workspace = true
+coop-bot = { path = "../coop-bot" }

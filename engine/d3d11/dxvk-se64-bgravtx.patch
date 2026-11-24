@@ -1,0 +1,158 @@
+--- a/src/dxvk/dxvk_graphics.cpp
++++ b/src/dxvk/dxvk_graphics.cpp
+@@ -8,6 +8,58 @@
+ 
+ namespace dxvk {
+ 
++  extern thread_local uint32_t se64BgraInputs;
++
++  /* SE64 firecolor3: run-dir switch se64.bgravtx next to SE64_LIVECTL_FILE (or env
++   * SE64_DXVK_BGRA_VERTEX). Absent = stock DXVK. Content starting with 'f' (force) substitutes
++   * always (HOST contract); anything else (e.g. "auto") substitutes only when the device lacks
++   * VK_FORMAT_FEATURE_VERTEX_BUFFER_BIT for VK_FORMAT_B8G8R8A8_UNORM (not mandatory in Vulkan). */
++  static int se64BgraVertexMode() {
++    static const int mode = [] {
++      std::string value;
++      bool present = false;
++      if (const char* e = std::getenv("SE64_DXVK_BGRA_VERTEX")) {
++        present = true;
++        value = e;
++      } else if (const char* ctl = std::getenv("SE64_LIVECTL_FILE")) {
++        std::string path(ctl);
++        size_t n = path.size();
++        if (n >= 8 && path.compare(n - 8, 8, "se64.ctl") == 0) {
++          path = path.substr(0, n - 8) + "se64.bgravtx";
++          if (FILE* f = std::fopen(path.c_str(), "r")) {
++            char buf[16] = { };
++            size_t got = std::fread(buf, 1, sizeof(buf) - 1, f);
++            std::fclose(f);
++            present = true;
++            value.assign(buf, got);
++          }
++        }
++      }
++      int m = !present || value == "0" ? 0 : (!value.empty() && value[0] == 'f') ? 2 : 1;
++      Logger::info(str::format("SE64 bgravtx: mode ", m));
++      return m;
++    }();
++    return mode;
++  }
++
++  static uint32_t se64BgraVertexMask(const DxvkDevice* device, const DxvkGraphicsPipelineStateInfo& state) {
++    int mode = se64BgraVertexMode();
++    if (!mode)
++      return 0;
++    if (mode == 1) {
++      static const bool native = (device->adapter()->formatProperties(VK_FORMAT_B8G8R8A8_UNORM).bufferFeatures
++        & VK_FORMAT_FEATURE_VERTEX_BUFFER_BIT) != 0;
++      if (native)
++        return 0;
++    }
++    uint32_t mask = 0;
++    for (uint32_t i = 0; i < state.il.attributeCount(); i++) {
++      if (state.ilAttributes[i].format() == VK_FORMAT_B8G8R8A8_UNORM)
++        mask |= 1u << state.ilAttributes[i].location();
++    }
++    return mask;
++  }
++
+   DxvkGraphicsPipeline::DxvkGraphicsPipeline(
+           DxvkPipelineManager*        pipeMgr,
+           DxvkGraphicsPipelineShaders shaders)
+@@ -239,9 +291,13 @@
+       viBindingMap[state.ilBindings[i].binding()] = i;
+     }
+ 
++    const uint32_t se64Bgra = se64BgraVertexMask(m_pipeMgr->m_device, state);
++
+     for (uint32_t i = 0; i < state.il.attributeCount(); i++) {
+       viAttribs[i] = state.ilAttributes[i].description();
+       viAttribs[i].binding = viBindingMap[state.ilAttributes[i].binding()];
++      if (se64Bgra & (1u << viAttribs[i].location))
++        viAttribs[i].format = VK_FORMAT_R8G8B8A8_UNORM;
+     }
+ 
+     VkPipelineVertexInputDivisorStateCreateInfoEXT viDivisorInfo;
+@@ -467,6 +523,8 @@
+     }
+ 
+     info.undefinedInputs = (providedInputs & consumedInputs) ^ consumedInputs;
++    se64BgraInputs = shader->stage() == VK_SHADER_STAGE_VERTEX_BIT
++      ? se64BgraVertexMask(m_pipeMgr->m_device, state) : 0;
+     return shader->createShaderModule(m_vkd, m_slotMapping, info);
+   }
+ 
+--- a/src/dxvk/dxvk_shader.cpp
++++ b/src/dxvk/dxvk_shader.cpp
+@@ -5,6 +5,58 @@
+ #include <unordered_set>
+ 
+ namespace dxvk {
++
++  /* SE64 firecolor3 (se64.bgravtx): VS input locations whose B8G8R8A8_UNORM vertex attribute the
++   * graphics pipeline fetches as R8G8B8A8_UNORM; set by DxvkGraphicsPipeline::createShaderModule
++   * for the vertex stage right before DxvkShader::createShaderModule consumes and clears it. */
++  thread_local uint32_t se64BgraInputs = 0;
++
++  /* Every OpLoad of the Input variable at <location> (a 4-component vector) is renamed and followed
++   * by OpVectorShuffle 2 1 0 3 producing the original result id: v.bgra restores the D3D11 channel
++   * order of B8G8R8A8_UNORM data fetched with an R8G8B8A8_UNORM attribute format. */
++  static void se64SwizzleInputBgra(SpirvCodeBuffer& code, uint32_t location) {
++    std::unordered_set<uint32_t> candidates;
++    std::unordered_map<uint32_t, uint32_t> vectorSize;
++    uint32_t varId = 0;
++    for (auto ins : code) {
++      if (ins.opCode() == spv::OpDecorate && ins.arg(2) == spv::DecorationLocation && ins.arg(3) == location)
++        candidates.insert(ins.arg(1));
++      if (ins.opCode() == spv::OpTypeVector)
++        vectorSize.insert({ ins.arg(1), ins.arg(3) });
++      if (ins.opCode() == spv::OpVariable && spv::StorageClass(ins.arg(3)) == spv::StorageClassInput
++       && candidates.find(ins.arg(2)) != candidates.end()) {
++        varId = ins.arg(2);
++        break;
++      }
++    }
++    if (!varId)
++      return;
++    std::vector<uint32_t> loads;
++    for (auto ins : code) {
++      if (ins.opCode() == spv::OpLoad && ins.arg(3) == varId) {
++        auto v = vectorSize.find(ins.arg(1));
++        if (v != vectorSize.end() && v->second == 4)
++          loads.push_back(ins.offset());
++      }
++    }
++    for (auto i = loads.rbegin(); i != loads.rend(); i++) {
++      uint32_t* w = code.data() + *i;
++      uint32_t len = w[0] >> 16, typeId = w[1], resultId = w[2];
++      uint32_t newId = code.allocId();
++      code.data()[*i + 2] = newId;
++      code.beginInsertion(*i + len);
++      code.putIns(spv::OpVectorShuffle, 9);
++      code.putWord(typeId);
++      code.putWord(resultId);
++      code.putWord(newId);
++      code.putWord(newId);
++      code.putWord(2);
++      code.putWord(1);
++      code.putWord(0);
++      code.putWord(3);
++      code.endInsertion();
++    }
++  }
+   
+   DxvkShaderConstData::DxvkShaderConstData()
+   : m_size(0), m_data(nullptr) {
+@@ -185,6 +237,12 @@
+     if (info.fsDualSrcBlend && m_o1IdxOffset && m_o1LocOffset)
+       std::swap(code[m_o1IdxOffset], code[m_o1LocOffset]);
+     
++    // SE64 firecolor3: B8G8R8A8 vertex attributes fetched as R8G8B8A8 (see dxvk_graphics.cpp)
++    uint32_t se64Bgra = se64BgraInputs;
++    se64BgraInputs = 0;
++    for (uint32_t u : bit::BitMask(se64Bgra & ~info.undefinedInputs))
++      se64SwizzleInputBgra(spirvCode, u);
++
+     // Replace undefined input variables with zero
+     for (uint32_t u : bit::BitMask(info.undefinedInputs))
+       eliminateInput(spirvCode, u);

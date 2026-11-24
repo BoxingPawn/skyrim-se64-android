@@ -1,0 +1,20 @@
+[package]
+name = "coop-ess"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Skyrim SE v12 .ess save parser, integrity validator, and CharacterRecord extractor"
+
+[dependencies]
+coop-proto = { path = "../coop-proto" }
+prost.workspace = true
+sha2.workspace = true
+hex.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+anyhow.workspace = true
+clap.workspace = true
+
+[dev-dependencies]
+proptest.workspace = true
