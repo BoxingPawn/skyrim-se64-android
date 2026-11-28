@@ -1,0 +1,659 @@
+--- a/src/dxvk/dxvk_shader.h
++++ b/src/dxvk/dxvk_shader.h
+@@ -43,6 +43,7 @@
+     HasTransformFeedback,
+     ExportsStencilRef,
+     ExportsViewportIndexLayerFromVertexStage,
++    HasDiscard,
+   };
+ 
+   using DxvkShaderFlags = Flags<DxvkShaderFlag>;
+--- a/src/dxvk/dxvk_shader.cpp
++++ b/src/dxvk/dxvk_shader.cpp
+@@ -143,6 +143,10 @@
+         if (ins.arg(1) == spv::CapabilityShaderViewportIndexLayerEXT)
+           m_flags.set(DxvkShaderFlag::ExportsViewportIndexLayerFromVertexStage);
+       }
++
++      if (ins.opCode() == spv::OpKill || ins.opCode() == spv::OpDemoteToHelperInvocationEXT) {
++        m_flags.set(DxvkShaderFlag::HasDiscard);
++      }
+     }
+   }
+   
+--- a/src/d3d11/d3d11_sampler.cpp
++++ b/src/d3d11/d3d11_sampler.cpp
+@@ -1,3 +1,5 @@
++#include <cstdio>
++#include <cstdlib>
+ #include "d3d11_device.h"
+ #include "d3d11_sampler.h"
+ 
+@@ -4,6 +6,26 @@
+ 
+ namespace dxvk {
+   
++  static int se64AnisoCap() {
++    static int cap = -1;
++    if (unlikely(cap < 0)) {
++      const char* e = std::getenv("SE64_DXVK_ANISO_CAP");
++      int v = (e && *e) ? std::atoi(e) : -1;
++      if (v < 0) {
++        if (FILE* fp = std::fopen("/sdcard/Android/obb/com.plum.se64/run/se64.aniso", "r")) {
++          char buf[16] = { };
++          if (std::fgets(buf, sizeof(buf), fp)) v = std::atoi(buf);
++          std::fclose(fp);
++        }
++      }
++      if (v < 0) v = 8; /* SE64 Wave 81 default: 8x AF cap on Adreno (0 = uncapped) */
++      if (v > 16) v = 0;
++      cap = v;
++      if (cap > 0) std::fprintf(stderr, "dxvk se64_aniso_cap=%d\n", cap);
++    }
++    return cap;
++  }
++
+   D3D11SamplerState::D3D11SamplerState(
+           D3D11Device*        device,
+     const D3D11_SAMPLER_DESC& desc)
+@@ -49,6 +70,13 @@
+     if (samplerAnisotropyOption >= 0) {
+       info.useAnisotropy = samplerAnisotropyOption > 0;
+       info.maxAnisotropy = float(samplerAnisotropyOption);
++    } else {
++      const int cap = se64AnisoCap();
++      if (cap > 0 && info.useAnisotropy && info.maxAnisotropy > float(cap)) {
++        info.maxAnisotropy = float(cap);
++        if (cap == 1)
++          info.useAnisotropy = VK_FALSE;
++      }
+     }
+     
+     m_sampler = device->GetDXVKDevice()->createSampler(info);
+--- a/src/dxbc/dxbc_compiler.cpp
++++ b/src/dxbc/dxbc_compiler.cpp
+@@ -1,14 +1,46 @@
++#include <cstdlib>
++#include <cstdio>
+ #include "dxbc_compiler.h"
+ 
+ namespace dxvk {
+ 
++  /* SE64 Wave 79/80/81 (dxvk79) RelaxedPrecision modes:
++   *   0 = off (stock FP32)
++   *   1 = PS safe ops only (saturate, Rsq, Exp, Log, Min, Max, Dp3, NClamp) [PROVEN CRISP]
++   *   4 = Mode 1 + PS 3/4-comp RGB/RGBA Add/Mul/Mad + 3/4-comp color TextureSample
++   *   5 = Mode 4 + ComputeShader same
++   *   6 = Mode 5 + PS/CS 3/4-comp Movc + Sqrt
++   *   7 = HYBRID 3D-FULL + POST-SAFE (PS only, CS stays FP32!):
++   *       - 3D geometry PS (m_isgn->maxRegisterCount() >= 3): full FP16 ALU (Add/Mul/Mad/Min/Max/Rsq/Exp/Log/Sqrt/Dp2/Dp3/saturate/NClamp/Movc34) + 3/4-comp color TextureSample (NO Div/Rcp/ItoF/UtoF/Frc/Dp4)
++   *       - Post-process PS (<= 2 inputs): strict Mode 4 (keeps 1-comp depth & 2-comp UV 100% FP32!)
++   */
++  static int se64PsFp16Mode() {
++    static int mode = -1;
++    if (unlikely(mode < 0)) {
++      const char* e = std::getenv("SE64_DXVK_PS_FP16");
++      int m = (e && *e) ? std::atoi(e) : -1;
++      if (m < 0) {
++        if (FILE* fp = std::fopen("/sdcard/Android/obb/com.plum.se64/run/se64.psfp16", "r")) {
++          char buf[16] = { };
++          if (std::fgets(buf, sizeof(buf), fp)) m = std::atoi(buf);
++          std::fclose(fp);
++        }
++      }
++      if (m < 0) m = 7; /* SE64 Wave 81 default: Hybrid 3D-Full + Post-Safe FP16 (0 = off) */
++      if (m > 7) m = 0;
++      mode = m;
++      if (m > 0) std::fprintf(stderr, "dxvk se64_ps_fp16 mode=%d\n", m);
++    }
++    return mode;
++  }
++
+   constexpr uint32_t Icb_BindingSlotId   = 14;
+   constexpr uint32_t Icb_MaxBakedDwords  = 16;
+   
+   constexpr uint32_t PerVertex_Position  = 0;
+   constexpr uint32_t PerVertex_CullDist  = 1;
+   constexpr uint32_t PerVertex_ClipDist  = 2;
+   
+   DxbcCompiler::DxbcCompiler(
+     const std::string&        fileName,
+     const DxbcModuleInfo&     moduleInfo,
+@@ -1773,6 +1797,32 @@
+     // Apply precise decoration if necessary
+     if (ins.controls.precise() || m_precise)
+       m_module.decorate(dst.id, spv::DecorationNoContraction);
++    else if (dst.type.ctype == DxbcScalarType::Float32
++          && ins.op != DxbcOpcode::Mov && ins.op != DxbcOpcode::DMov) {
++      const int fp16 = se64PsFp16Mode();
++      const auto ptype = m_programInfo.type();
++      const bool stageOk = (ptype == DxbcProgramType::PixelShader)
++                        || ((fp16 == 5 || fp16 == 6) && ptype == DxbcProgramType::ComputeShader);
++      if (stageOk && fp16 > 0) {
++        const bool isSafeOp = ins.modifiers.saturate
++          || ins.op == DxbcOpcode::Rsq || ins.op == DxbcOpcode::Exp
++          || ins.op == DxbcOpcode::Log || ins.op == DxbcOpcode::Min
++          || ins.op == DxbcOpcode::Max;
++        const bool isArithOp = (ins.op == DxbcOpcode::Add || ins.op == DxbcOpcode::Mul || ins.op == DxbcOpcode::Mad);
++        const bool isVecColorOp = (dst.type.ccount >= 3) && isArithOp;
++        const bool is3dPs = (ptype == DxbcProgramType::PixelShader)
++          && (m_isgn != nullptr && m_isgn->maxRegisterCount() >= 3u);
++        const bool is3dFull = (fp16 == 7 && is3dPs) && (isArithOp || ins.op == DxbcOpcode::Sqrt);
++        const bool isExtraSafe = (fp16 == 6) && (ins.op == DxbcOpcode::Sqrt);
++        if (isSafeOp
++         || (fp16 >= 4 && isVecColorOp)
++         || is3dFull
++         || isExtraSafe
++         || (fp16 == 2 || fp16 == 3)) {
++          m_module.decorate(dst.id, spv::DecorationRelaxedPrecision);
++        }
++      }
++    }
+     
+     // Store computed value
+     dst = emitDstOperandModifiers(dst, ins.modifiers);
+@@ -1831,5 +1878,14 @@
+         i == trueIndex ? selectTrue.id : selectFalse.id,
+         i != trueIndex ? selectTrue.id : selectFalse.id);
+       
++      if (result.type.ctype == DxbcScalarType::Float32 && result.type.ccount >= 3) {
++        const int fp16 = se64PsFp16Mode();
++        if ((fp16 == 6 && (m_programInfo.type() == DxbcProgramType::PixelShader
++                        || m_programInfo.type() == DxbcProgramType::ComputeShader))
++         || (fp16 == 7 && m_programInfo.type() == DxbcProgramType::PixelShader
++          && m_isgn != nullptr && m_isgn->maxRegisterCount() >= 3u))
++          m_module.decorate(result.id, spv::DecorationRelaxedPrecision);
++      }
++
+       result = emitDstOperandModifiers(result, ins.modifiers);
+       emitRegisterStore(ins.dst[i], result);
+@@ -2024,6 +2080,22 @@
+     
+     if (ins.controls.precise() || m_precise)
+       m_module.decorate(dst.id, spv::DecorationNoContraction);
++    else if (dst.type.ctype == DxbcScalarType::Float32 && ins.op != DxbcOpcode::Dp4) {
++      const int fp16 = se64PsFp16Mode();
++      const auto ptype = m_programInfo.type();
++      const bool stageOk = (ptype == DxbcProgramType::PixelShader)
++                        || ((fp16 == 5 || fp16 == 6) && ptype == DxbcProgramType::ComputeShader);
++      if (stageOk && fp16 > 0) {
++        const bool is3dPs = (ptype == DxbcProgramType::PixelShader)
++          && (m_isgn != nullptr && m_isgn->maxRegisterCount() >= 3u);
++        if (ins.modifiers.saturate
++         || ins.op == DxbcOpcode::Dp3
++         || (fp16 == 7 && is3dPs && ins.op == DxbcOpcode::Dp2)
++         || (fp16 == 2 || fp16 == 3)) {
++          m_module.decorate(dst.id, spv::DecorationRelaxedPrecision);
++        }
++      }
++    }
+     
+     dst = emitDstOperandModifiers(dst, ins.modifiers);
+     emitRegisterStore(ins.dst[0], dst);
+@@ -3685,6 +3754,18 @@
+         return;
+     }
+     
++    if (result.type.ctype == DxbcScalarType::Float32
++     && ins.dst[0].mask.popCount() >= 3
++     && ins.op != DxbcOpcode::SampleC && ins.op != DxbcOpcode::SampleClz) {
++      const int fp16 = se64PsFp16Mode();
++      const auto ptype = m_programInfo.type();
++      const bool stageOk = (ptype == DxbcProgramType::PixelShader && fp16 >= 3)
++                        || (ptype == DxbcProgramType::ComputeShader && (fp16 == 5 || fp16 == 6));
++      if (stageOk) {
++        m_module.decorate(result.id, spv::DecorationRelaxedPrecision);
++      }
++    }
++
+     // Swizzle components using the texture swizzle
+     // and the destination operand's write mask
+     if (result.type.ccount != 1) {
+@@ -4700,8 +4781,16 @@
+         vec1 = emitBuildConstVecf64(1.0, 1.0, mask);
+       }
+ 
+-      if (mask)
++      if (mask) {
+         value.id = m_module.opNClamp(typeId, value.id, vec0.id, vec1.id);
++        if (value.type.ctype == DxbcScalarType::Float32) {
++          const int fp16 = se64PsFp16Mode();
++          const auto ptype = m_programInfo.type();
++          if ((ptype == DxbcProgramType::PixelShader && fp16 >= 1)
++           || (ptype == DxbcProgramType::ComputeShader && (fp16 == 5 || fp16 == 6)))
++            m_module.decorate(value.id, spv::DecorationRelaxedPrecision);
++        }
++      }
+     }
+     
+     return value;
+--- a/src/dxvk/dxvk_context.h
++++ b/src/dxvk/dxvk_context.h
+@@ -989,6 +989,9 @@
+     void setBarrierControl(
+             DxvkBarrierControlFlags control);
+     
++    /* SE64 Wave 79/80 (dxvk78): Present-boundary hook for 1-frame GPU timestamp profiling */
++    void se64OnPresent();
++    
+     /**
+      *  rief Launches a Cuda kernel
+     
+@@ -1120,6 +1123,42 @@
+     Rc<DxvkBuffer> createZeroBuffer(
+             VkDeviceSize              size);
+ 
++    void se64TryAutoDiscard();
++    void se64ProfEnsureReset();
++
++    struct Se64ProfPass {
++      uint8_t  kind;      /* 0=RP, 1=CS */
++      uint8_t  nColor;
++      uint8_t  hasDepth;
++      uint8_t  load0;     /* 0=LOAD, 1=CLEAR, 2=DONT_CARE */
++      uint8_t  loadD;
++      uint8_t  autoDisc;
++      char     discReason;
++      uint16_t draws;
++      uint32_t w;
++      uint32_t h;
++      uint32_t fmt0;
++      uint32_t firstVtx;
++      uint32_t psHash;
++      uint32_t qStart;
++      uint32_t qEnd;
++    };
++    VkQueryPool  m_se64ProfPool       = VK_NULL_HANDLE;
++    bool         m_se64ProfActive     = false;
++    bool         m_se64ProfNeedsReset = false;
++    int32_t      m_se64ProfOpenIdx    = -1;
++    uint32_t     m_se64ProfCount      = 0u;
++    uint64_t     m_se64PresentCount   = 0u;
++    uint64_t     m_se64AutoDiscTotal  = 0u;
++    bool         m_se64CurAutoDisc    = false;
++    char         m_se64CurDiscReason  = '-';
++    uint32_t     m_se64CurFirstVtx    = 0u;
++    bool         m_se64PendDrawValid  = false;
++    bool         m_se64PendDrawIdx    = false;
++    uint32_t     m_se64PendDrawVtx    = 0u;
++    uint32_t     m_se64PendDrawInst   = 0u;
++    Se64ProfPass m_se64ProfPasses[240];
++
+   };
+   
+ }
+--- a/src/dxvk/dxvk_context.cpp
++++ b/src/dxvk/dxvk_context.cpp
+@@ -1,6 +1,10 @@
++#include <algorithm>
++#include <cstdio>
++#include <cstdlib>
+ #include <cstring>
+ #include <vector>
+ #include <utility>
++#include <unistd.h>
+ 
+ #include "dxvk_device.h"
+ #include "dxvk_context.h"
+@@ -8,6 +12,25 @@
+ 
+ namespace dxvk {
+   
++  static int se64AutoDiscardEnabled() {
++    static int enabled = -1;
++    if (unlikely(enabled < 0)) {
++      const char* e = std::getenv("SE64_DXVK_AUTO_DISCARD");
++      int v = (e && *e) ? std::atoi(e) : -1;
++      if (v < 0) {
++        if (FILE* fp = std::fopen("/sdcard/Android/obb/com.plum.se64/run/se64.autodisc", "r")) {
++          char buf[16] = { };
++          if (std::fgets(buf, sizeof(buf), fp)) v = std::atoi(buf);
++          std::fclose(fp);
++        }
++      }
++      if (v < 0) v = 1; /* SE64 Wave 81 default: fullscreen LOAD_OP_DONT_CARE ON (0 = off) */
++      enabled = (v != 0) ? 1 : 0;
++      if (enabled) std::fprintf(stderr, "dxvk se64_auto_discard=1 (fullscreen LOAD_OP_DONT_CARE v3)\n");
++    }
++    return enabled;
++  }
++
+   DxvkContext::DxvkContext(const Rc<DxvkDevice>& device)
+   : m_device      (device),
+     m_common      (&device->m_objects),
+@@ -26,7 +48,10 @@
+   
+   
+   DxvkContext::~DxvkContext() {
+-    
++    if (m_se64ProfPool != VK_NULL_HANDLE) {
++      m_device->vkd()->vkDestroyQueryPool(m_device->vkd()->device(), m_se64ProfPool, nullptr);
++      m_se64ProfPool = VK_NULL_HANDLE;
++    }
+   }
+   
+   
+@@ -1441,7 +1466,26 @@
+       m_queryManager.beginQueries(m_cmd,
+         VK_QUERY_TYPE_PIPELINE_STATISTICS);
+       
++      int32_t profIdx = -1;
++      if (unlikely(m_se64ProfActive && m_se64ProfCount < 240u)) {
++        this->se64ProfEnsureReset();
++        profIdx = int32_t(m_se64ProfCount++);
++        auto& p = m_se64ProfPasses[profIdx];
++        p = Se64ProfPass { };
++        p.kind   = 1u;
++        p.w      = x;
++        p.h      = y;
++        p.draws  = uint16_t(z);
++        p.psHash = uint32_t(DxvkShader::getHash(m_state.cp.shaders.cs));
++        p.qStart = uint32_t(profIdx) * 2u;
++        p.qEnd   = p.qStart + 1u;
++        m_cmd->cmdWriteTimestamp(VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, m_se64ProfPool, p.qStart);
++      }
++
+       m_cmd->cmdDispatch(x, y, z);
++
++      if (unlikely(profIdx >= 0))
++        m_cmd->cmdWriteTimestamp(VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, m_se64ProfPool, m_se64ProfPasses[profIdx].qEnd);
+       
+       m_queryManager.endQueries(m_cmd,
+         VK_QUERY_TYPE_PIPELINE_STATISTICS);
+@@ -1499,11 +1543,18 @@
+           uint32_t instanceCount,
+           uint32_t firstVertex,
+           uint32_t firstInstance) {
++    m_se64PendDrawValid = true;
++    m_se64PendDrawIdx   = false;
++    m_se64PendDrawVtx   = vertexCount;
++    m_se64PendDrawInst  = instanceCount;
+     if (this->commitGraphicsState<false, false>()) {
+       m_cmd->cmdDraw(
+         vertexCount, instanceCount,
+         firstVertex, firstInstance);
++      if (unlikely(m_se64ProfOpenIdx >= 0))
++        ++m_se64ProfPasses[m_se64ProfOpenIdx].draws;
+     }
++    m_se64PendDrawValid = false;
+     
+     m_cmd->addStatCtr(DxvkStatCounter::CmdDrawCalls, 1);
+   }
+@@ -1552,12 +1604,19 @@
+           uint32_t firstIndex,
+           uint32_t vertexOffset,
+           uint32_t firstInstance) {
++    m_se64PendDrawValid = true;
++    m_se64PendDrawIdx   = true;
++    m_se64PendDrawVtx   = indexCount;
++    m_se64PendDrawInst  = instanceCount;
+     if (this->commitGraphicsState<true, false>()) {
+       m_cmd->cmdDrawIndexed(
+         indexCount, instanceCount,
+         firstIndex, vertexOffset,
+         firstInstance);
++      if (unlikely(m_se64ProfOpenIdx >= 0))
++        ++m_se64ProfPasses[m_se64ProfOpenIdx].draws;
+     }
++    m_se64PendDrawValid = false;
+     
+     m_cmd->addStatCtr(DxvkStatCounter::CmdDrawCalls, 1);
+   }
+@@ -3942,6 +4002,7 @@
+     if (!m_flags.test(DxvkContextFlag::GpRenderPassBound)) {
+       this->applyRenderTargetLoadLayouts();
+       this->flushClears(true);
++      this->se64TryAutoDiscard();
+ 
+       m_flags.set(DxvkContextFlag::GpRenderPassBound);
+       m_flags.clr(DxvkContextFlag::GpRenderPassSuspended);
+@@ -4025,6 +4086,42 @@
+     info.clearValueCount      = clearValueCount;
+     info.pClearValues         = clearValues;
+     
++    if (unlikely(m_se64ProfActive && m_se64ProfCount < 240u)) {
++      this->se64ProfEnsureReset();
++      const uint32_t idx = m_se64ProfCount++;
++      auto& p = m_se64ProfPasses[idx];
++      p = Se64ProfPass { };
++      p.kind       = 0u;
++      p.w          = fbSize.width;
++      p.h          = fbSize.height;
++      p.hasDepth   = m_state.om.renderTargets.depth.view != nullptr ? 1u : 0u;
++      p.autoDisc   = m_se64CurAutoDisc ? 1u : 0u;
++      p.discReason = m_se64CurDiscReason;
++      p.firstVtx   = m_se64CurFirstVtx;
++      p.psHash     = uint32_t(DxvkShader::getHash(m_state.gp.shaders.fs));
++      for (uint32_t ci = 0u; ci < MaxNumRenderTargets; ++ci) {
++        if (m_state.om.renderTargets.color[ci].view != nullptr) {
++          if (p.nColor == 0u) {
++            p.fmt0 = uint32_t(m_state.om.renderTargets.color[ci].view->info().format);
++            VkAttachmentLoadOp lo = ops.colorOps[ci].loadOp;
++            p.load0 = (lo == VK_ATTACHMENT_LOAD_OP_CLEAR) ? 1u : (lo == VK_ATTACHMENT_LOAD_OP_DONT_CARE ? 2u : 0u);
++          }
++          ++p.nColor;
++        }
++      }
++      if (p.hasDepth) {
++        VkAttachmentLoadOp ld = ops.depthOps.loadOpD;
++        p.loadD = (ld == VK_ATTACHMENT_LOAD_OP_CLEAR) ? 1u : (ld == VK_ATTACHMENT_LOAD_OP_DONT_CARE ? 2u : 0u);
++      }
++      p.qStart = idx * 2u;
++      p.qEnd   = p.qStart + 1u;
++      m_se64ProfOpenIdx = int32_t(idx);
++      m_cmd->cmdWriteTimestamp(VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, m_se64ProfPool, p.qStart);
++    }
++    m_se64CurAutoDisc   = false;
++    m_se64CurDiscReason = '-';
++    m_se64CurFirstVtx   = 0u;
++
+     m_cmd->cmdBeginRenderPass(&info,
+       VK_SUBPASS_CONTENTS_INLINE);
+     
+@@ -4040,6 +4137,10 @@
+   
+   void DxvkContext::renderPassUnbindFramebuffer() {
+     m_cmd->cmdEndRenderPass();
++    if (unlikely(m_se64ProfOpenIdx >= 0)) {
++      m_cmd->cmdWriteTimestamp(VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, m_se64ProfPool, m_se64ProfPasses[m_se64ProfOpenIdx].qEnd);
++      m_se64ProfOpenIdx = -1;
++    }
+   }
+   
+   
+@@ -5365,6 +5466,185 @@
+     clearBuffer(m_zeroBuffer, 0, bufInfo.size, 0);
+     m_execBarriers.recordCommands(m_cmd);
+     return m_zeroBuffer;
+   }
+   
++
++  void DxvkContext::se64ProfEnsureReset() {
++    if (unlikely(m_se64ProfNeedsReset)) {
++      m_cmd->cmdResetQueryPool(m_se64ProfPool, 0u, 512u);
++      m_se64ProfNeedsReset = false;
++    }
++  }
++
++  void DxvkContext::se64TryAutoDiscard() {
++    m_se64CurAutoDisc   = false;
++    m_se64CurDiscReason = '-';
++    m_se64CurFirstVtx   = m_se64PendDrawValid ? m_se64PendDrawVtx : 0u;
++    if (!m_se64PendDrawValid) {
++      m_se64CurDiscReason = 'N';
++      return;
++    }
++    if (!se64AutoDiscardEnabled()) {
++      m_se64CurDiscReason = '0';
++      return;
++    }
++    if (m_se64PendDrawInst != 1u) {
++      m_se64CurDiscReason = 'I';
++      return;
++    }
++    const bool isFsQuad = m_se64PendDrawIdx
++      ? (m_se64PendDrawVtx == 6u)
++      : (m_se64PendDrawVtx == 3u || m_se64PendDrawVtx == 4u || m_se64PendDrawVtx == 6u);
++    if (!isFsQuad) {
++      m_se64CurDiscReason = 'V';
++      return;
++    }
++    const auto& fs = m_state.gp.shaders.fs;
++    if (fs == nullptr || fs->flags().test(DxvkShaderFlag::HasDiscard)) {
++      m_se64CurDiscReason = 'K';
++      return;
++    }
++    if (m_state.gp.state.ds.enableDepthTest() && m_state.gp.state.ds.depthCompareOp() != VK_COMPARE_OP_ALWAYS) {
++      m_se64CurDiscReason = 'Z';
++      return;
++    }
++    if (m_state.gp.state.ds.enableStencilTest()) {
++      m_se64CurDiscReason = 'T';
++      return;
++    }
++    const auto& fb = m_state.om.framebuffer;
++    if (fb == nullptr) {
++      m_se64CurDiscReason = 'F';
++      return;
++    }
++    const DxvkFramebufferSize fbSize = fb->size();
++    if (fbSize.width < 32u || fbSize.height < 16u) {
++      m_se64CurDiscReason = 's';
++      return;
++    }
++    const VkViewport& vp = m_state.vp.viewports[0];
++    const float vpH = vp.height < 0.0f ? -vp.height : vp.height;
++    const float vpY = vp.height < 0.0f ? (vp.y + vp.height) : vp.y;
++    if (vp.x > 0.5f || vpY > 0.5f || vp.width + vp.x < float(fbSize.width) - 0.5f || vpH + vpY < float(fbSize.height) - 0.5f) {
++      m_se64CurDiscReason = 'P';
++      return;
++    }
++    const VkRect2D& sc = m_state.vp.scissorRects[0];
++    if (sc.offset.x > 0 || sc.offset.y > 0 || sc.extent.width + uint32_t(sc.offset.x) < fbSize.width || sc.extent.height + uint32_t(sc.offset.y) < fbSize.height) {
++      m_se64CurDiscReason = 'C';
++      return;
++    }
++    const uint32_t outMask = fs->interfaceSlots().outputSlots;
++    bool any = false;
++    char miss = 'L';
++    for (uint32_t i = 0u; i < MaxNumRenderTargets; ++i) {
++      if (m_state.om.renderTargets.color[i].view == nullptr)
++        continue;
++      if (m_state.om.renderPassOps.colorOps[i].loadOp != VK_ATTACHMENT_LOAD_OP_LOAD) {
++        miss = 'c';
++        continue;
++      }
++      if (m_state.gp.state.omBlend[i].blendEnable()) {
++        miss = 'B';
++        continue;
++      }
++      if (m_state.gp.state.omBlend[i].colorWriteMask() != (VK_COLOR_COMPONENT_R_BIT | VK_COLOR_COMPONENT_G_BIT | VK_COLOR_COMPONENT_B_BIT | VK_COLOR_COMPONENT_A_BIT)) {
++        miss = 'W';
++        continue;
++      }
++      if ((outMask & (1u << i)) == 0u) {
++        miss = 'O';
++        continue;
++      }
++      m_state.om.renderPassOps.colorOps[i].loadOp     = VK_ATTACHMENT_LOAD_OP_DONT_CARE;
++      m_state.om.renderPassOps.colorOps[i].loadLayout = VK_IMAGE_LAYOUT_UNDEFINED;
++      any = true;
++    }
++    if (any) {
++      m_se64CurAutoDisc   = true;
++      m_se64CurDiscReason = 'D';
++      ++m_se64AutoDiscTotal;
++    } else {
++      m_se64CurDiscReason = miss;
++    }
++  }
++
++  void DxvkContext::se64OnPresent() {
++    ++m_se64PresentCount;
++    if (unlikely(m_se64ProfActive)) {
++      this->spillRenderPass(false);
++      this->flushCommandList();
++      m_device->waitForIdle();
++      m_se64ProfActive = false;
++      const uint32_t n = m_se64ProfCount;
++      if (n > 0u && m_se64ProfPool != VK_NULL_HANDLE) {
++        uint64_t ts[512] = { };
++        VkResult vr = m_device->vkd()->vkGetQueryPoolResults(
++          m_device->vkd()->device(), m_se64ProfPool, 0u, n * 2u,
++          sizeof(uint64_t) * n * 2u, ts, sizeof(uint64_t),
++          VK_QUERY_RESULT_64_BIT | VK_QUERY_RESULT_WAIT_BIT);
++        if (vr == VK_SUCCESS) {
++          const double nsPerTick = double(m_device->adapter()->deviceProperties().limits.timestampPeriod);
++          double totalMs = 0.0;
++          static const char kLoadCh[3] = { 'L', 'C', 'D' };
++          std::fprintf(stderr, "SE64_GPUPROF_BEGIN frame=%llu passes=%u auto_disc_total=%llu period_ns=%.3f\n",
++            (unsigned long long)m_se64PresentCount, n, (unsigned long long)m_se64AutoDiscTotal, nsPerTick);
++          for (uint32_t i = 0u; i < n; ++i) {
++            const auto& p = m_se64ProfPasses[i];
++            const uint64_t t0 = ts[p.qStart], t1 = ts[p.qEnd];
++            const double ms = (t1 >= t0) ? double(t1 - t0) * nsPerTick * 1e-6 : 0.0;
++            totalMs += ms;
++            if (p.kind == 0u) {
++              std::fprintf(stderr, "SE64_GPUPROF #%02u RP %4ux%-4u fmt=%3u nC=%u D=%u load=%c/%c disc=%u(%c) draws=%4u fvtx=%4u ps=%08x ms=%.3f\n",
++                i, p.w, p.h, p.fmt0, p.nColor, p.hasDepth,
++                kLoadCh[p.load0 < 3u ? p.load0 : 0u],
++                p.hasDepth ? kLoadCh[p.loadD < 3u ? p.loadD : 0u] : '-',
++                p.autoDisc, p.discReason, p.draws, p.firstVtx, p.psHash, ms);
++            } else {
++              std::fprintf(stderr, "SE64_GPUPROF #%02u CS %ux%ux%u cs=%08x ms=%.3f\n",
++                i, p.w, p.h, p.draws, p.psHash, ms);
++            }
++          }
++          const uint64_t span0 = ts[m_se64ProfPasses[0].qStart];
++          const uint64_t span1 = ts[m_se64ProfPasses[n - 1u].qEnd];
++          const double spanMs = (span1 >= span0) ? double(span1 - span0) * nsPerTick * 1e-6 : 0.0;
++          std::fprintf(stderr, "SE64_GPUPROF_END frame=%llu total_gpu_ms=%.3f span_ms=%.3f\n",
++            (unsigned long long)m_se64PresentCount, totalMs, spanMs);
++        }
++      }
++      m_se64ProfCount = 0u;
++      return;
++    }
++
++    /* Arm 1-frame GPU timestamp capture via SE64_DXVK_GPUPROF=<frame> or live trigger file */
++    static uint64_t envTarget = UINT64_MAX;
++    if (unlikely(envTarget == UINT64_MAX)) {
++      const char* e = std::getenv("SE64_DXVK_GPUPROF");
++      envTarget = (e && *e) ? std::strtoull(e, nullptr, 10) : 0u;
++    }
++    bool arm = (envTarget != 0u && m_se64PresentCount == envTarget);
++    if (!arm && (m_se64PresentCount % 60u) == 0u) {
++      const char* trig = "/sdcard/Android/obb/com.plum.se64/run/se64.gpuprof";
++      if (::access(trig, F_OK) == 0) {
++        ::unlink(trig);
++        arm = true;
++      }
++    }
++    if (unlikely(arm)) {
++      if (m_se64ProfPool == VK_NULL_HANDLE) {
++        VkQueryPoolCreateInfo qi = { VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO };
++        qi.queryType  = VK_QUERY_TYPE_TIMESTAMP;
++        qi.queryCount = 512u;
++        m_device->vkd()->vkCreateQueryPool(m_device->vkd()->device(), &qi, nullptr, &m_se64ProfPool);
++      }
++      if (m_se64ProfPool != VK_NULL_HANDLE) {
++        this->spillRenderPass(false);
++        m_se64ProfCount      = 0u;
++        m_se64ProfOpenIdx    = -1;
++        m_se64ProfNeedsReset = true;
++        m_se64ProfActive     = true;
++      }
++    }
++  }
++
+ }
+--- a/src/d3d11/d3d11_context_imm.cpp
++++ b/src/d3d11/d3d11_context_imm.cpp
+@@ -548,6 +548,7 @@
+       cUser     = pUser,
+       cToken    = Token
+     ] (DxvkContext* ctx) {
++      ctx->se64OnPresent();
+       cCallback(cUser, cToken);
+     });
+ 

@@ -87,8 +87,8 @@ public final class Se64ConfigStore {
                 "Low", "1024px shadows, short draw distance, FXAA, max battery"),
         MEDIUM("medium", "Mittel", "2048px Schatten, TAA, Decals, mittlere Sichtweite",
                 "Medium", "2048px shadows, TAA, decals, medium draw distance"),
-        HIGH_COOL("high_cool", "Hoch (Cool - Empfohlen)", "2048px Schatten (5500u), TAA, ohne IBLF - kuehl & fluessig",
-                "High (Cool - Recommended)", "2048px shadows (5500u), TAA, no IBLF - cool & smooth"),
+        HIGH_COOL("high_cool", "Hoch (Cool - 1080p 60 FPS)", "2048px Schatten (3000u), TAA, SAO, Wasserreflexionen - 1080p 60 FPS",
+                "High (Cool - 1080p 60 FPS)", "2048px shadows (3000u), TAA, SAO, water reflections - 1080p 60 FPS"),
         HIGH("high", "Hoch", "Original High: volle 8000u Schatten, 4 Fokus-Splits, IBLF",
                 "High", "Original High: full 8000u shadows, 4 cascade splits, IBLF"),
         ULTRA("ultra", "Ultra", "4096px Schatten, 64-Bit HDR-Targets, maximale Sichtweite",
@@ -124,8 +124,8 @@ public final class Se64ConfigStore {
     public enum ResolutionPreset {
         RES_720P(1280, 720, "1280x720 (HD, max. Performance)"),
         RES_810P(1440, 810, "1440x810 (75% + FSR 1.0)"),
-        RES_864P(1536, 864, "1536x864 (80% + FSR 1.0 - Empfohlen)"),
-        RES_1080P(1920, 1080, "1920x1080 (Full HD Nativ)");
+        RES_864P(1536, 864, "1536x864 (80% + FSR 1.0)"),
+        RES_1080P(1920, 1080, "1920x1080 (Full HD Nativ - Empfohlen)");
 
         public final int width;
         public final int height;
@@ -160,14 +160,14 @@ public final class Se64ConfigStore {
 
     public static final class GraphicsConfig {
         public QualityPreset quality = QualityPreset.HIGH_COOL;
-        public ResolutionPreset resolution = ResolutionPreset.RES_864P;
-        /** Fine-grained render scale percent: 50..100 in 5% steps (default 80 = 1536x864). */
-        public int renderScalePct = 80;
-        public boolean fsrEnabled = true;
+        public ResolutionPreset resolution = ResolutionPreset.RES_1080P;
+        /** Fine-grained render scale percent: 50..100 in 5% steps (default 100 = 1920x1080 native). */
+        public int renderScalePct = 100;
+        public boolean fsrEnabled = false;
         public String fsrSharp = "0.2";
         /** Zero-FPS-cost Cinematic Color Grading: 0=Off, 1=Natural, 2=Cinematic, 3=Vivid. */
         public int colorGrade = 0;
-        public int fpsCap = 40; /* 30, 40, 60, or 0 (uncapped) */
+        public int fpsCap = 60; /* 30, 40, 60, or 0 (uncapped) */
         public int displayHz = 120;
         public boolean thermalStepdown = true;
         public boolean perfBoost = true;
@@ -729,8 +729,8 @@ public final class Se64ConfigStore {
 
         if ("1".equals(hdr64) || "4096".equals(shRes) || "11".equals(lodGrid)) return QualityPreset.ULTRA;
         if ("1024".equals(shRes) || "5".equals(lodGrid) || "0".equals(decals)) return QualityPreset.LOW;
-        if ("7".equals(lodGrid) || ("3000".equals(shDist) && "1".equals(taa))) return QualityPreset.MEDIUM;
-        if ("5500".equals(shDist) && "0".equals(iblf)) return QualityPreset.HIGH_COOL;
+        if ("7".equals(lodGrid) || ("3000".equals(shDist) && "1".equals(iblf))) return QualityPreset.MEDIUM;
+        if (("3000".equals(shDist) || "5500".equals(shDist)) && "0".equals(iblf)) return QualityPreset.HIGH_COOL;
         if ("8000".equals(shDist) || "1".equals(iblf)) return QualityPreset.HIGH;
         return QualityPreset.HIGH_COOL;
     }
@@ -893,11 +893,12 @@ public final class Se64ConfigStore {
             case HIGH_COOL:
                 patches.put("General:uLargeRefLODGridSize", "9");
                 patches.put("Display:iShadowMapResolution", "2048");
-                patches.put("Display:iNumFocusShadow", "3");
-                patches.put("Display:fShadowDistance", "5500");
-                patches.put("Display:bVolumetricLightingEnable", "1");
-                patches.put("Display:iVolumetricLightingQuality", "1");
-                patches.put("Display:bScreenSpaceReflectionEnabled", "1");
+                patches.put("Display:iNumFocusShadow", "2");
+                patches.put("Display:fShadowDistance", "3000");
+                patches.put("Display:bVolumetricLightingEnable", "0");
+                patches.put("Display:iVolumetricLightingQuality", "0");
+                patches.put("Display:bScreenSpaceReflectionEnabled", "0");
+                patches.put("Display:iReflectionResolutionDivider", "4");
                 patches.put("Display:bSAOEnable", "1");
                 patches.put("Display:bUsePrecipitationOcclusion", "1");
                 patches.put("Display:bEnableImprovedSnow", "1");
@@ -918,7 +919,7 @@ public final class Se64ConfigStore {
                 patches.put("Decals:iMaxDecalsPerFrame", "50");
                 patches.put("Decals:iMaxSkinDecalsPerFrame", "25");
                 patches.put("Imagespace:bDoDepthOfField", "1");
-                patches.put("Imagespace:bLensFlare", "1");
+                patches.put("Imagespace:bLensFlare", "0");
                 patches.put("LOD:fLODFadeOutMultObjects", "7");
                 patches.put("LOD:fLODFadeOutMultActors", "9");
                 patches.put("LOD:fLODFadeOutMultItems", "6");
@@ -1292,8 +1293,8 @@ public final class Se64ConfigStore {
 
     private static final String DEFAULT_PREFS_INI =
             "[Display]\r\n"
-                    + "fShadowDistance=5500\r\n"
-                    + "iNumFocusShadow=3\r\n"
+                    + "fShadowDistance=3000\r\n"
+                    + "iNumFocusShadow=2\r\n"
                     + "iNumSplits=2\r\n"
                     + "fInteriorShadowDistance=3000.0000\r\n"
                     + "ffocusShadowMapDoubleEveryXUnit=450.0000\r\n"
@@ -1307,19 +1308,19 @@ public final class Se64ConfigStore {
                     + "bSAO_CS_Enable=0\r\n"
                     + "bToggleSparkles=1\r\n"
                     + "bSAOEnable=1\r\n"
-                    + "bScreenSpaceReflectionEnabled=1\r\n"
+                    + "bScreenSpaceReflectionEnabled=0\r\n"
                     + "bIBLFEnable=0\r\n"
                     + "uBookRatio=2\r\n"
                     + "bForceCreateTarget=0\r\n"
-                    + "iReflectionResolutionDivider=2\r\n"
+                    + "iReflectionResolutionDivider=4\r\n"
                     + "bUse64bitsHDRRenderTarget=0\r\n"
                     + "iSaveGameScreenShotHeighWSt=192\r\n"
                     + "iSaveGameScreenShotWidthWS=320\r\n"
                     + "iSaveGameScreenShotHeight=192\r\n"
                     + "iSaveGameScreenShotWidth=256\r\n"
                     + "iShadowMaskQuarter=4\r\n"
-                    + "bVolumetricLightingEnable=1\r\n"
-                    + "iVolumetricLightingQuality=1\r\n"
+                    + "bVolumetricLightingEnable=0\r\n"
+                    + "iVolumetricLightingQuality=0\r\n"
                     + "bEnableImprovedSnow=1\r\n"
                     + "fLightLODStartFade=3500.0000\r\n"
                     + "bFXAAEnabled=0\r\n"
@@ -1336,8 +1337,8 @@ public final class Se64ConfigStore {
                     + "fGamma=1.0000\r\n"
                     + "bBorderless=0\r\n"
                     + "bFull Screen=0\r\n"
-                    + "iSize H=864\r\n"
-                    + "iSize W=1536\r\n"
+                    + "iSize H=1080\r\n"
+                    + "iSize W=1920\r\n"
                     + "iScreenShotIndex=0\r\n"
                     + "bTreesReceiveShadows=1\r\n"
                     + "bUsePrecipitationOcclusion=1\r\n"
@@ -1347,7 +1348,7 @@ public final class Se64ConfigStore {
                     + "\r\n"
                     + "[Imagespace]\r\n"
                     + "bDoDepthOfField=1\r\n"
-                    + "bLensFlare=1\r\n"
+                    + "bLensFlare=0\r\n"
                     + "\r\n"
                     + "[General]\r\n"
                     + "fLightingOutputColourClampPostSpec=1.0000\r\n"
@@ -1501,7 +1502,7 @@ public final class Se64ConfigStore {
                     + "SE64_PREFS_PROFILE=default\n"
                     + "SE64_ANDROID_AUDIO=aaudio\n"
                     + "SE64_AUDIO_CALLBACK_MODE=thread\n"
-                    + "SE64_TURN_POLICY=fifo\n"
+                    + "SE64_TURN_POLICY=main-first\n"
                     + "SE64_TURN_PRIORITY=0\n"
                     + "SE64_TURN_QUANTUM=262144\n"
                     + "SE64_D3D11_MMAP_UPLOADS=1\n"
@@ -1520,7 +1521,9 @@ public final class Se64ConfigStore {
                     + "SE64_AUDIO_REFILL=1\n"
                     + "SE64_AAUDIO_BUFFER_BURSTS=max\n"
                     + "SE64_DISPLAY_HZ=120\n"
-                    + "SE64_PRESENT_FPS_CAP=40\n"
+                    + "SE64_PRESENT_FPS_CAP=60\n"
+                    + "SE64_PRESENT_AHB_ASYNC_FENCE=1\n"
+                    + "SE64_DXVK_RELAXED_BARRIERS=1\n"
                     + "SE64_DXVK_MAX_FRAME_LATENCY=1\n"
                     + "SE64_DXVK_FLUSH_US=8000\n"
                     + "SE64_DXVK_COMPILER_THREADS=2\n"
