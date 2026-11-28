@@ -99,7 +99,7 @@ if want_stage "deps" || [ "$STAGE" = "all" ]; then
     rm -rf "$DXVK_PATCHED" "$DXVK_CMAKE"
     cp -a "$DXVK_SRC" "$DXVK_PATCHED"
     cp -a "$ENG/d3d11" "$DXVK_CMAKE"
-    sed -i 's/PRIVATE -O1/PRIVATE -O2 -march=armv8.2-a+lse/g' "$DXVK_CMAKE/CMakeLists.txt"
+    sed -i 's/PRIVATE -O1/PRIVATE -O2 -march=armv8.2-a+lse/g; s/platform_se64\.cpp/platform_offscreen.cpp/g' "$DXVK_CMAKE/CMakeLists.txt"
     (
       cd "$DXVK_PATCHED"
       for pf in dxvk-se64-dxvkopt.patch dxvk-se64-dxvkslice.patch dxvk-se64-fbds-copy.patch \
