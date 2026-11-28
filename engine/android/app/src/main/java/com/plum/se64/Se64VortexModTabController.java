@@ -177,11 +177,18 @@ public final class Se64VortexModTabController {
         topBar.addView(fnisBtn, wrapLp(4));
         topBar.addView(skseBtn, wrapLp(4));
         LinearLayout.LayoutParams profSpLp = new LinearLayout.LayoutParams(
-                0, dp(36), 1f);
+                dp(135), dp(36));
         profSpLp.leftMargin = dp(6);
         topBar.addView(profileSpinner, profSpLp);
         topBar.addView(profBtn, wrapLp(4));
-        root.addView(topBar);
+        android.widget.HorizontalScrollView topBarScroll = new android.widget.HorizontalScrollView(activity);
+        topBarScroll.setHorizontalScrollBarEnabled(false);
+        topBarScroll.setHorizontalFadingEdgeEnabled(true);
+        topBarScroll.setFadingEdgeLength(dp(18));
+        topBarScroll.setFillViewport(true);
+        topBarScroll.addView(topBar, new ViewGroup.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+        root.addView(topBarScroll);
 
         /* Row 2: Sub-tabs + Search + Category Filter + Co-op Shortcuts */
         LinearLayout filterRow = new LinearLayout(activity);
@@ -226,12 +233,13 @@ public final class Se64VortexModTabController {
                 renderActiveSubTab();
             }
         });
-        LinearLayout.LayoutParams sLp = new LinearLayout.LayoutParams(0, dp(34), 1f);
-        sLp.leftMargin = dp(8);
+        LinearLayout.LayoutParams sLp = new LinearLayout.LayoutParams(0, dp(36), 1f);
+        sLp.leftMargin = dp(6);
+        searchEdit.setMinimumWidth(dp(120));
         filterRow.addView(searchEdit, sLp);
 
         categorySpinner = makeSpinner();
-        categorySpinner.setMinimumHeight(dp(34));
+        categorySpinner.setMinimumHeight(dp(36));
         List<String> catLabels = new ArrayList<>();
         for (Se64VortexCatalog.ModCategory c : Se64VortexCatalog.ModCategory.values()) {
             catLabels.add(c.label(de));
@@ -245,27 +253,34 @@ public final class Se64VortexModTabController {
             }
             @Override public void onNothingSelected(AdapterView<?> p) {}
         });
-        LinearLayout.LayoutParams catLp = new LinearLayout.LayoutParams(dp(145), dp(34));
+        LinearLayout.LayoutParams catLp = new LinearLayout.LayoutParams(dp(128), dp(36));
         catLp.leftMargin = dp(6);
         filterRow.addView(categorySpinner, catLp);
 
         Button coopEspBtn = makeButton("Co-op ESP", COL_BG_COOP, 0xFF66C98C);
-        coopEspBtn.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f);
-        coopEspBtn.setMinimumHeight(dp(34));
-        coopEspBtn.setMinHeight(dp(34));
+        coopEspBtn.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.2f);
+        coopEspBtn.setMinimumHeight(dp(36));
+        coopEspBtn.setMinHeight(dp(36));
         coopEspBtn.setPadding(dp(8), dp(4), dp(8), dp(4));
         coopEspBtn.setOnClickListener(v -> installAndEnableCoopEsp());
-        filterRow.addView(coopEspBtn, wrapLp(6));
+        filterRow.addView(coopEspBtn, wrapLp(4));
 
         Button hashBtn = makeButton("Hash", COL_BG_BTN, COL_BORDER_SLATE);
-        hashBtn.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f);
-        hashBtn.setMinimumHeight(dp(34));
-        hashBtn.setMinHeight(dp(34));
+        hashBtn.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.2f);
+        hashBtn.setMinimumHeight(dp(36));
+        hashBtn.setMinHeight(dp(36));
         hashBtn.setPadding(dp(8), dp(4), dp(8), dp(4));
         hashBtn.setOnClickListener(v -> host.onCopyCompatHash(pluginReport.compatHash));
         filterRow.addView(hashBtn, wrapLp(4));
 
-        root.addView(filterRow, frLp);
+        android.widget.HorizontalScrollView filterScroll = new android.widget.HorizontalScrollView(activity);
+        filterScroll.setHorizontalScrollBarEnabled(false);
+        filterScroll.setHorizontalFadingEdgeEnabled(true);
+        filterScroll.setFadingEdgeLength(dp(16));
+        filterScroll.setFillViewport(true);
+        filterScroll.addView(filterRow, new ViewGroup.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+        root.addView(filterScroll, frLp);
 
         /* Banners */
         cycleBannerText = new TextView(activity);
@@ -303,6 +318,25 @@ public final class Se64VortexModTabController {
     public void reloadFromDisk() {
         state = Se64VortexCatalog.load(runDir);
         recomputePlansAndRender();
+    }
+
+    /** Loads Vortex state, deployment plan, and plugin report off the UI thread for instant startup. */
+    public void reloadFromDiskAsync(final Runnable onComplete) {
+        new Thread(() -> {
+            final Se64VortexCatalog.VortexState loadedState = Se64VortexCatalog.load(runDir);
+            final Se64VortexCatalog.DeploymentPlan loadedPlan = Se64VortexCatalog.computeDeploymentPlan(loadedState);
+            final Se64VortexCatalog.PluginStateReport loadedReport = Se64VortexCatalog.buildPluginReport(runDir, loadedState);
+            mainHandler.post(() -> {
+                if (activity.isFinishing() || activity.isDestroyed()) return;
+                state = loadedState;
+                deployPlan = loadedPlan;
+                pluginReport = loadedReport;
+                bindHeaderAndBanners();
+                renderActiveSubTab();
+                host.onModsStateChanged();
+                if (onComplete != null) onComplete.run();
+            });
+        }, "se64-mods-load").start();
     }
 
     private void recomputePlansAndRender() {
@@ -1404,6 +1438,7 @@ public final class Se64VortexModTabController {
             row.setPadding(dp(8), dp(5), dp(8), dp(5));
 
             CheckBox cb = new CheckBox(activity);
+            Se64SkyrimTheme.styleCheckBox(cb, density);
             cb.setChecked(enabled);
             cb.setOnCheckedChangeListener((b, ch) -> {
                 if (ch) {
@@ -1531,6 +1566,7 @@ public final class Se64VortexModTabController {
             row.setPadding(dp(8), dp(5), dp(8), dp(5));
 
             CheckBox cb = new CheckBox(activity);
+            Se64SkyrimTheme.styleCheckBox(cb, density);
             cb.setChecked(d.enabled);
             cb.setOnCheckedChangeListener((b, ch) -> {
                 pref.enabled = ch;
@@ -2890,13 +2926,14 @@ public final class Se64VortexModTabController {
         Button b = new Button(activity);
         b.setText(label);
         b.setAllCaps(false);
+        b.setSingleLine(true);
         b.setTextColor(COL_TEXT_PRIMARY);
         b.setTypeface(Typeface.DEFAULT_BOLD);
-        b.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f);
+        b.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f);
         b.setBackground(focusableBg(fill, border, 6));
-        b.setPadding(dp(10), dp(4), dp(10), dp(4));
-        b.setMinimumHeight(dp(36));
-        b.setMinHeight(dp(36));
+        b.setPadding(dp(8), dp(4), dp(8), dp(4));
+        b.setMinimumHeight(dp(35));
+        b.setMinHeight(dp(35));
         b.setFocusable(true);
         return b;
     }
