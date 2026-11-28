@@ -72,7 +72,7 @@
      m_sampler = device->GetDXVKDevice()->createSampler(info);
 --- a/src/dxbc/dxbc_compiler.cpp
 +++ b/src/dxbc/dxbc_compiler.cpp
-@@ -1,14 +1,46 @@
+@@ -1,14 +1,45 @@
 +#include <cstdlib>
 +#include <cstdio>
  #include "dxbc_compiler.h"
@@ -101,8 +101,7 @@
 +          std::fclose(fp);
 +        }
 +      }
-+      if (m < 0) m = 7; /* SE64 Wave 81 default: Hybrid 3D-Full + Post-Safe FP16 (0 = off) */
-+      if (m > 7) m = 0;
++      if (m < 0 || m > 7) m = 0; /* SE64 Wave 82: default OFF (FP32 exact; FP16 overflows Skyrim light spheres/loading screen) */
 +      mode = m;
 +      if (m > 0) std::fprintf(stderr, "dxvk se64_ps_fp16 mode=%d\n", m);
 +    }
