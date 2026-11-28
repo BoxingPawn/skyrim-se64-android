@@ -2251,7 +2251,7 @@ typedef struct {
     int cached_is_dir;
     uint32_t ext_seq;
     SeMfNtFn64 orig_fn, cull_fn, geom_fn;
-    SeMfShadowVtEnt64 vt_cache[16];
+    SeMfShadowVtEnt64 vt_cache[64];
 } SeMfShadowAccumCtx64;
 
 SE64_MF_INL int se64_mf_shadow_nt_call_k64(SeMfShadowAccumCtx64 *ctx, SeMfNtFn64 fn, uint64_t ret_pc, int ord) {
@@ -2414,7 +2414,7 @@ static __attribute__((noinline)) int se64_mf_shadow_accum_rec0_h64(
         se64_mf_shadow_refresh0_64(ctx, self, flag, h);
         return 0;
     }
-    SeMfShadowVtEnt64 *const vte = &ctx->vt_cache[(unsigned)(((vt >> 4) ^ (vt >> 9)) & 15u)];
+    SeMfShadowVtEnt64 *const vte = &ctx->vt_cache[(unsigned)(((vt >> 4) ^ (vt >> 9)) & 63u)];
     uint8_t kind, cull_kind;
     if (__builtin_expect(vte->vt == vt, 1)) {
         kind = vte->kind;
@@ -2488,11 +2488,11 @@ static __attribute__((noinline)) int se64_mf_shadow_accum_rec0_h64(
                     if (!chit) continue;
                 }
             }
-            if (__builtin_expect(depth + 1u < 64u && !se64_mf_wraps64(child, 0xf8u), 1)) {
+            if (__builtin_expect(depth + 1u < 64u, 1)) {
                 const uint64_t cvt = se64_mf_ld64(child, 0);
                 if (__builtin_expect(cvt != 0u, 1)) {
                     const SeMfShadowVtEnt64 *const cvte =
-                        &ctx->vt_cache[(unsigned)(((cvt >> 4) ^ (cvt >> 9)) & 15u)];
+                        &ctx->vt_cache[(unsigned)(((cvt >> 4) ^ (cvt >> 9)) & 63u)];
                     if (__builtin_expect(cvte->vt == cvt && cvte->kind >= 2u, 1)) {
                         if (cvte->kind == 3u) continue;
                         C->r[1] = self;
@@ -2586,7 +2586,7 @@ SE64_MF_INL int se64_mf_shadow_accum_rec_k64(SeMfShadowAccumCtx64 *ctx, uint64_t
         C->r[1] = self; C->r[2] = obj; C->r[8] = cull; C->r[9] = (uint64_t)flag;
         return se64_mf_shadow_nt_call_k64(ctx, ctx->orig_fn, UINT64_C(0x14150b856), ord);
     }
-    SeMfShadowVtEnt64 *const vte = &ctx->vt_cache[(unsigned)(((vt >> 4) ^ (vt >> 9)) & 15u)];
+    SeMfShadowVtEnt64 *const vte = &ctx->vt_cache[(unsigned)(((vt >> 4) ^ (vt >> 9)) & 63u)];
     uint8_t kind, cull_kind;
     if (__builtin_expect(vte->vt == vt, 1)) {
         kind = vte->kind;
@@ -4721,17 +4721,65 @@ typedef struct {
 
 /* Wave 63+68+69+70 (mn68+bfdd36): L1-hot Multi-Draw Mega-Batch accumulator across consecutive passes in RenderPassList.
  * 48 ops (1536B, <= SE64_DD_BATCH_MAX_OPS=64) + 3072B CB staging (guaranteed >= 18 ops & >= 1536B headroom on every pass!). */
-#define SE64_MF_MB_MAX_OPS   48u
-#define SE64_MF_MB_STAGE_CAP 3072u
+#define SE64_MF_MB_MAX_OPS   64u
+#define SE64_MF_MB_STAGE_CAP 4096u
 typedef struct {
     uint64_t ctx;
-    uint64_t ops_va;       /* guest-stack VA for SeMfDdBatchOp64[48] (1536B) */
-    uint64_t stage_base;   /* guest-stack VA for CB/blend staging (3072B) */
+    uint64_t ops_va;       /* guest-stack VA for SeMfDdBatchOp64[64] (2048B) */
+    uint64_t stage_base;   /* guest-stack VA for CB/blend staging (4096B) */
     uint32_t stage_cap;
     uint32_t stage_used;
     uint32_t nops;
+    /* Wave 75+76 (mn71/72): per-RenderPassList hoisted context/thunk, CB-pool & vtable leaf caches */
+    uint64_t cached_ctx;
+    uint64_t cached_vt0;
+    uint8_t  vt_upload_ok;
+    uint8_t  vt_draw_ok;
+    uint8_t  mxcsr_ok;
+    uint8_t  _pad_mb;
+    uint64_t cb_vs1_buf, cb_ps1_buf, cb_vs2_buf, cb_ps2_buf;
+    uint32_t cb_vs1_bytes, cb_ps1_bytes, cb_vs2_bytes, cb_ps2_bytes;
+    uint64_t last_usg_gvt;
+    uint64_t last_mvt;
+    uint32_t last_mtype;
+    uint32_t _pad_mb2;
     uint64_t cb_hdr[SE64_MF_MB_MAX_OPS];
 } SeMfMultiBatch64;
+
+SE64_MF_INL void se64_mf_mb_init_cache64(SeCpu *C, uint64_t ctx_va, SeMfMultiBatch64 *mb) {
+    mb->cached_ctx = 0u;
+    mb->cached_vt0 = 0u;
+    mb->vt_upload_ok = 0u;
+    mb->vt_draw_ok = 0u;
+    mb->mxcsr_ok = se64_mf_mxcsr_ok(C) ? 1u : 0u;
+    mb->cb_vs1_buf = 0u; mb->cb_ps1_buf = 0u; mb->cb_vs2_buf = 0u; mb->cb_ps2_buf = 0u;
+    mb->cb_vs1_bytes = 0u; mb->cb_ps1_bytes = 0u; mb->cb_vs2_bytes = 0u; mb->cb_ps2_bytes = 0u;
+    mb->last_usg_gvt = 0u; mb->last_mvt = 0u; mb->last_mtype = 0u;
+    const uint64_t ctx0 = se64_mf_ld64(ctx_va, 0);
+    if (__builtin_expect(!ctx0 || se64_mf_wraps64(ctx0, 8u), 0)) return;
+    const uint64_t vt0 = se64_mf_ld64(ctx0, 0);
+    if (__builtin_expect(!vt0 || se64_mf_wraps64(vt0, 0x160u), 0)) return;
+    mb->cached_ctx = ctx0;
+    mb->cached_vt0 = vt0;
+    if (__builtin_expect(se64_mf_ld64(vt0 + 0x70u, 0) == SE64_MF_DD_THUNK_MAP &&
+                         se64_mf_ld64(vt0 + 0x78u, 0) == SE64_MF_DD_THUNK_UNMAP &&
+                         se64_mf_ld64(vt0 + 0x38u, 0) == SE64_MF_DD_THUNK_VSCB &&
+                         se64_mf_ld64(vt0 + 0x80u, 0) == SE64_MF_DD_THUNK_PSCB, 1)) {
+        mb->vt_upload_ok = 1u;
+    }
+    if (__builtin_expect(se64_mf_ld64(vt0 + 0x98u, 0) == SE64_MF_DD_THUNK_IB &&
+                         se64_mf_ld64(vt0 + 0x90u, 0) == SE64_MF_DD_THUNK_VB &&
+                         se64_mf_ld64(vt0 + 0x60u, 0) == SE64_MF_DD_THUNK_DRAWIDX, 1)) {
+        mb->vt_draw_ok = 1u;
+    }
+}
+
+SE64_MF_INL void se64_mf_mb_invalidate_cache64(SeMfMultiBatch64 *mb) {
+    if (mb) {
+        mb->vt_upload_ok = 0u;
+        mb->vt_draw_ok = 0u;
+    }
+}
 
 static __attribute__((noinline)) int se64_mf_multibatch_flush_cold64(
     SeCpu *C, uint64_t ctx_va, uint64_t rsp_sub, SeMfMultiBatch64 *mb, SeMfBridgeCallFn64 bridge_call) {
@@ -7451,43 +7499,25 @@ SE64_MF_INL int se64_mf_bind_vs_ps_at64(
         return -1;
     se64_mf_fence_acq(ord);
 
-    /* Lookup VS in shader->vsMap (+0x50, cap +0x34, sentinel +0x40) */
+    /* Lookup VS in shader->vsMap (+0x50, cap +0x34, sentinel +0x40) — Wave 78: 32-entry TLS cache! */
+    typedef struct { uint64_t buckets; uint32_t key; uint32_t _pad; uint64_t obj; } SeMfShCacheEnt64;
+    static _Thread_local SeMfShCacheEnt64 tls_vs_c[32];
+    static _Thread_local SeMfShCacheEnt64 tls_ps_c[32];
+
     uint64_t vs_obj = 0u;
     int vs_found = 0;
     const uint64_t vs_buckets = se64_mf_ld64(shader + 0x50u, ord);
-    if (vs_buckets != 0u) {
-        const uint32_t cap = se64_mf_ld32(shader + 0x34u, ord);
-        if (__builtin_expect(cap == 0u, 0)) return -1;
-        const uint64_t sentinel = se64_mf_ld64(shader + 0x40u, ord);
-        uint64_t node = vs_buckets + (uint64_t)(vs_key & (cap - 1u)) * 16u;
-        if (se64_mf_ld64(node + 8u, ord) != 0u) {
-            unsigned steps = 0u;
-            do {
-                if (__builtin_expect(++steps > 2048u || se64_mf_wraps64(node, 16u) || (ord && (node & 7u)), 0))
-                    return -1;
-                const uint64_t val = se64_mf_ld64(node, ord);
-                if (__builtin_expect(!val || se64_mf_wraps64(val, 16u) || (ord && (val & 7u)), 0))
-                    return -1;
-                if (se64_mf_ld32(val, ord) == vs_key) {
-                    vs_obj = val;
-                    vs_found = 1;
-                    break;
-                }
-                node = se64_mf_ld64(node + 8u, ord);
-            } while (node != sentinel);
-        }
-    }
-
-    /* Lookup PS in shader->psMap (+0x80, cap +0x64, sentinel +0x70) unless skip_ps != 0 */
-    uint64_t ps_obj = 0u;
-    int ps_found = skip_ps ? 1 : 0;
-    if (!skip_ps) {
-        const uint64_t ps_buckets = se64_mf_ld64(shader + 0x80u, ord);
-        if (ps_buckets != 0u) {
-            const uint32_t cap = se64_mf_ld32(shader + 0x64u, ord);
+    if (__builtin_expect(vs_buckets != 0u, 1)) {
+        SeMfShCacheEnt64 *const vce = !ord ? &tls_vs_c[((vs_key ^ (uint32_t)(vs_buckets >> 4)) ^ (vs_key >> 5)) & 31u] : NULL;
+        if (__builtin_expect(vce != NULL && vce->buckets == vs_buckets && vce->key == vs_key &&
+                             vce->obj != 0u && se64_mf_ld32(vce->obj, 0) == vs_key, 1)) {
+            vs_obj = vce->obj;
+            vs_found = 1;
+        } else {
+            const uint32_t cap = se64_mf_ld32(shader + 0x34u, ord);
             if (__builtin_expect(cap == 0u, 0)) return -1;
-            const uint64_t sentinel = se64_mf_ld64(shader + 0x70u, ord);
-            uint64_t node = ps_buckets + (uint64_t)(ps_key & (cap - 1u)) * 16u;
+            const uint64_t sentinel = se64_mf_ld64(shader + 0x40u, ord);
+            uint64_t node = vs_buckets + (uint64_t)(vs_key & (cap - 1u)) * 16u;
             if (se64_mf_ld64(node + 8u, ord) != 0u) {
                 unsigned steps = 0u;
                 do {
@@ -7496,13 +7526,51 @@ SE64_MF_INL int se64_mf_bind_vs_ps_at64(
                     const uint64_t val = se64_mf_ld64(node, ord);
                     if (__builtin_expect(!val || se64_mf_wraps64(val, 16u) || (ord && (val & 7u)), 0))
                         return -1;
-                    if (se64_mf_ld32(val, ord) == ps_key) {
-                        ps_obj = val;
-                        ps_found = 1;
+                    if (se64_mf_ld32(val, ord) == vs_key) {
+                        vs_obj = val;
+                        vs_found = 1;
+                        if (vce != NULL) { vce->buckets = vs_buckets; vce->key = vs_key; vce->obj = val; }
                         break;
                     }
                     node = se64_mf_ld64(node + 8u, ord);
                 } while (node != sentinel);
+            }
+        }
+    }
+
+    /* Lookup PS in shader->psMap (+0x80, cap +0x64, sentinel +0x70) unless skip_ps != 0 */
+    uint64_t ps_obj = 0u;
+    int ps_found = skip_ps ? 1 : 0;
+    if (!skip_ps) {
+        const uint64_t ps_buckets = se64_mf_ld64(shader + 0x80u, ord);
+        if (__builtin_expect(ps_buckets != 0u, 1)) {
+            SeMfShCacheEnt64 *const pce = !ord ? &tls_ps_c[((ps_key ^ (uint32_t)(ps_buckets >> 4)) ^ (ps_key >> 5)) & 31u] : NULL;
+            if (__builtin_expect(pce != NULL && pce->buckets == ps_buckets && pce->key == ps_key &&
+                                 pce->obj != 0u && se64_mf_ld32(pce->obj, 0) == ps_key, 1)) {
+                ps_obj = pce->obj;
+                ps_found = 1;
+            } else {
+                const uint32_t cap = se64_mf_ld32(shader + 0x64u, ord);
+                if (__builtin_expect(cap == 0u, 0)) return -1;
+                const uint64_t sentinel = se64_mf_ld64(shader + 0x70u, ord);
+                uint64_t node = ps_buckets + (uint64_t)(ps_key & (cap - 1u)) * 16u;
+                if (se64_mf_ld64(node + 8u, ord) != 0u) {
+                    unsigned steps = 0u;
+                    do {
+                        if (__builtin_expect(++steps > 2048u || se64_mf_wraps64(node, 16u) || (ord && (node & 7u)), 0))
+                            return -1;
+                        const uint64_t val = se64_mf_ld64(node, ord);
+                        if (__builtin_expect(!val || se64_mf_wraps64(val, 16u) || (ord && (val & 7u)), 0))
+                            return -1;
+                        if (se64_mf_ld32(val, ord) == ps_key) {
+                            ps_obj = val;
+                            ps_found = 1;
+                            if (pce != NULL) { pce->buckets = ps_buckets; pce->key = ps_key; pce->obj = val; }
+                            break;
+                        }
+                        node = se64_mf_ld64(node + 8u, ord);
+                    } while (node != sentinel);
+                }
             }
         }
     }
@@ -7831,10 +7899,9 @@ SE64_MF_INL int se64_mf_rpass_list_try_clear_inl64(uint64_t list_ptr, uint64_t n
     return 1;
 }
 
-/* Wave 70 (mn68): Pure-C core for BSLightingShaderProperty::GetRenderPasses (ord==0) shared by
- * standalone nt_1414b00d0 AND fused nt_1414b31e0 -> nt_1414b3b00 -> nt_1414b00d0 chain (ZERO SeCpu marshaling!).
- * Returns: -1 = decline BEFORE any state mutation; 0 = handled (*list_out set); >0 = guest error. */
-static __attribute__((noinline)) int se64_mf_lsh_get_render_passes_core64(
+/* Wave 70+76 (mn68/mn72): Pure-C core for BSLightingShaderProperty::GetRenderPasses (ord==0).
+ * SE64_MF_INL so se64_mf_lsh_get_render_passes_fast64 inlines it with compile-time constant addresses (0 stack spills!). */
+SE64_MF_INL int se64_mf_lsh_get_render_passes_core64(
     SeCpu *C, uint64_t prop, uint64_t geom, uint32_t pass_mode, uint64_t acc, uint64_t call_rsp,
     uint64_t frame_cnt_va, uint64_t g488_va, uint64_t g4b8_va, uint64_t g470_va,
     SeMfNtFn64 clear_fn, uint64_t *list_out) {
@@ -10660,6 +10727,121 @@ static __attribute__((noinline, cold)) int se64_mf_util_setup_mat_defer_cold64(
         SE64_MF_REND_PSSMP_B_ADDR, bridge_call, defer);
 }
 
+/* Wave 75 (mn71): Pure-C direct BSUtilityShader::SetupMaterial fast lane (called directly from
+ * RenderPassList with hoisted ctx/vt/mxcsr & cached CB-pool bytes — ZERO C->r[]/call_rsp/finish!). */
+static __attribute__((noinline)) int se64_mf_util_setup_mat_pure64(
+    uint64_t shader, uint64_t mat, SeMfDeferUb64 *defer, SeMfMultiBatch64 *mb) {
+    if (__builtin_expect(!shader || !mat || !defer->stage_base ||
+                         se64_mf_wraps64(shader, 0x98u) || se64_mf_wraps64(mat, 0x88u), 0))
+        return -1;
+    const uint32_t tech = se64_mf_ld32(shader + 0x90u, 0);
+    const int do_body = ((tech & 2u) != 0u) && ((tech & UINT32_C(0x2040280)) != 0u);
+    if (__builtin_expect(do_body && (tech & UINT32_C(0x20000200)) != 0u, 0))
+        return -1;
+
+    const uint64_t vs = se64_mf_ld64(SE64_MF_CUR_VS_ADDR, 0);
+    if (__builtin_expect(!vs || se64_mf_wraps64(vs, 0x58u), 0)) return -1;
+    const uint64_t ps = se64_mf_ld64(SE64_MF_CUR_PS_ADDR, 0);
+    if (ps && __builtin_expect(se64_mf_wraps64(ps, 0x48u), 0)) return -1;
+    const uint64_t ctx0 = mb->cached_ctx;
+    if (__builtin_expect(se64_mf_ld64(SE64_MF_REND_CTX_ADDR, 0) != ctx0, 0)) return -1;
+
+    uint32_t fidx = 0u, ebp_mode = 0u;
+    uint64_t tex0_obj = 0u;
+    if (do_body) {
+        fidx = se64_mf_ld32(SE64_MF_UTIL_FRAME_IDX, 0);
+        if (__builtin_expect(fidx > 64u || se64_mf_wraps64(mat, (uint64_t)fidx * 8u + 0x24u), 0)) return -1;
+        if (tech & UINT32_C(0x2040080)) {
+            const uint64_t mvt = se64_mf_ld64(mat, 0);
+            uint32_t mtype = 0u;
+            if (__builtin_expect(mvt != 0u && mvt == mb->last_mvt, 1)) {
+                mtype = mb->last_mtype;
+            } else {
+                if (__builtin_expect(!mvt || se64_mf_wraps64(mvt, 0x40u), 0)) return -1;
+                if (__builtin_expect(!se64_mf_decode_u32_leaf64(se64_mf_ld64(mvt + 0x38u, 0), &mtype, 0), 0)) return -1;
+                if (mtype == 1u || mtype == 2u) { mb->last_mvt = mvt; mb->last_mtype = mtype; }
+            }
+            if (mtype == 2u) { ebp_mode = se64_mf_ld32(mat + 0x70u, 0); tex0_obj = se64_mf_ld64(mat + 0x48u, 0); }
+            else if (mtype == 1u) { ebp_mode = (uint32_t)se64_mf_ld8(mat + 0x80u, 0); tex0_obj = se64_mf_ld64(mat + 0x58u, 0); }
+            else return -1;
+            if (__builtin_expect(!tex0_obj || se64_mf_wraps64(tex0_obj, 0x50u), 0)) return -1;
+        }
+    }
+
+    const uint64_t r15_cb = vs + 0x28u;
+    const uint64_t rsi_cb = ps ? (ps + 0x20u) : 0u;
+    const uint64_t vs_buf = se64_mf_ld64(r15_cb, 0);
+    const uint64_t ps_buf = rsi_cb ? se64_mf_ld64(rsi_cb, 0) : 0u;
+    uint32_t stg_vs_bytes = 0u;
+    if (vs_buf != 0u) {
+        if (__builtin_expect(vs_buf == mb->cb_vs1_buf, 1)) stg_vs_bytes = mb->cb_vs1_bytes;
+        else { stg_vs_bytes = se64_mf_cb_pool_bytes64(vs_buf, defer->pool_vs1, 9u); if (stg_vs_bytes) { mb->cb_vs1_buf = vs_buf; mb->cb_vs1_bytes = stg_vs_bytes; } }
+    }
+    uint32_t stg_ps_bytes = 0u;
+    if (rsi_cb && ps_buf != 0u) {
+        if (__builtin_expect(ps_buf == mb->cb_ps1_buf, 1)) stg_ps_bytes = mb->cb_ps1_bytes;
+        else { stg_ps_bytes = se64_mf_cb_pool_bytes64(ps_buf, defer->pool_ps1, 19u); if (stg_ps_bytes) { mb->cb_ps1_buf = ps_buf; mb->cb_ps1_bytes = stg_ps_bytes; } }
+    }
+    const uint32_t n_ops = (vs_buf != 0u ? 1u : 0u) + (rsi_cb && ps_buf != 0u ? 1u : 0u) + 1u + (rsi_cb ? 1u : 0u);
+    const uint32_t vs_al = vs_buf ? ((stg_vs_bytes + 15u) & ~15u) : 0u;
+    const uint32_t ps_al = (rsi_cb && ps_buf) ? ((stg_ps_bytes + 15u) & ~15u) : 0u;
+    if (__builtin_expect((defer->n != 0u && defer->ctx != ctx0) || defer->n + n_ops > SE64_MF_DEFER_CAP ||
+                         (vs_buf && !stg_vs_bytes) || (rsi_cb && ps_buf && !stg_ps_bytes) ||
+                         vs_al + ps_al > defer->stage_cap - defer->stage_used, 0))
+        return -1;
+
+    uint64_t stg_vs_va = 0u, stg_ps_va = 0u;
+    if (!do_body) {
+        if (vs_buf != 0u) {
+            stg_vs_va = (defer->zero_va && stg_vs_bytes <= 384u) ? defer->zero_va : se64_mf_defer_stage_alloc64(defer, stg_vs_bytes);
+            se64_mf_st64(r15_cb + 8u, stg_vs_va, 0);
+        }
+        if (rsi_cb != 0u && ps_buf != 0u) {
+            stg_ps_va = (defer->zero_va && stg_ps_bytes <= 384u) ? defer->zero_va : se64_mf_defer_stage_alloc64(defer, stg_ps_bytes);
+            se64_mf_st64(rsi_cb + 8u, stg_ps_va, 0);
+        }
+    } else {
+        if (vs_buf != 0u) {
+            stg_vs_va = se64_mf_defer_stage_alloc64(defer, stg_vs_bytes);
+            se64_mf_st64(r15_cb + 8u, stg_vs_va, 0);
+        }
+        if (rsi_cb != 0u && ps_buf != 0u) {
+            stg_ps_va = (defer->zero_va && stg_ps_bytes <= 384u) ? defer->zero_va : se64_mf_defer_stage_alloc64(defer, stg_ps_bytes);
+            se64_mf_st64(rsi_cb + 8u, stg_ps_va, 0);
+        }
+        const uint32_t vs_off = (uint32_t)se64_mf_ld8(vs + 0x51u, 0);
+        const uint64_t vs_cb = vs_buf ? stg_vs_va : se64_mf_ld64(r15_cb + 8u, 0);
+        const uint64_t vs_dst = vs_cb + (uint64_t)vs_off * 4u;
+        const uint64_t uv_base = mat + (uint64_t)fidx * 8u;
+        se64_mf_st32(vs_dst + 0x0u, se64_mf_ld32(uv_base + 0x0cu, 0), 0);
+        se64_mf_st32(vs_dst + 0x4u, se64_mf_ld32(uv_base + 0x10u, 0), 0);
+        se64_mf_st32(vs_dst + 0x8u, se64_mf_ld32(uv_base + 0x1cu, 0), 0);
+        se64_mf_st32(vs_dst + 0xcu, se64_mf_ld32(uv_base + 0x20u, 0), 0);
+        if (tech & UINT32_C(0x2040080)) {
+            const uint64_t t0 = se64_mf_ld64(tex0_obj + 0x48u, 0);
+            const uint64_t srv0 = t0 ? se64_mf_ld64(t0 + 0x10u, 0) : 0u;
+            if (se64_mf_ld64(SE64_MF_REND_PSSRV_ADDR, 0) != srv0) {
+                se64_mf_st32(SE64_MF_REND_DIRTY0_ADDR + 4u, se64_mf_ld32(SE64_MF_REND_DIRTY0_ADDR + 4u, 0) | 1u, 0);
+                se64_mf_st64(SE64_MF_REND_PSSRV_ADDR, srv0, 0);
+            }
+            uint32_t d_smp = se64_mf_ld32(SE64_MF_REND_DIRTY0_ADDR + 8u, 0);
+            int smp_chg = 0;
+            if (se64_mf_ld32(SE64_MF_REND_PSSMP_A_ADDR, 0) != ebp_mode) {
+                se64_mf_st32(SE64_MF_REND_PSSMP_A_ADDR, ebp_mode, 0);
+                d_smp |= 1u; smp_chg = 1;
+            }
+            if (se64_mf_ld32(SE64_MF_REND_PSSMP_B_ADDR, 0) != 3u) {
+                se64_mf_st32(SE64_MF_REND_PSSMP_B_ADDR, 3u, 0);
+                d_smp |= 1u; smp_chg = 1;
+            }
+            if (smp_chg) se64_mf_st32(SE64_MF_REND_DIRTY0_ADDR + 8u, d_smp, 0);
+        }
+    }
+    (void)se64_mf_dd_defer_upload_bind2_64(ctx0, 1u, vs_buf, stg_vs_va, stg_vs_bytes, r15_cb,
+                                           ps_buf, stg_ps_va, stg_ps_bytes, rsi_cb, rsi_cb != 0u, defer);
+    return 0;
+}
+
 /* Wave 66 (mn64): Ultra-lean staged BSUtilityShader::SetupMaterial fast-path (ZERO d8..d10 spills,
  * ZERO bridge_call/nt_se_call64, ZERO memset; reuses defer->zero_va on !do_body!). */
 static __attribute__((noinline)) int se64_mf_util_setup_mat_defer_wrap64(
@@ -10795,6 +10977,287 @@ static __attribute__((noinline, cold)) int se64_mf_util_setup_geom_defer_cold64(
         SE64_MF_USG_STATE_BC10, SE64_MF_USG_STATE_BBF8, SE64_MF_USG_STATE_BBFC,
         SE64_MF_USG_STATE_BC20, SE64_MF_USG_STATE_36900, bridge_call, defer,
         (sm_tex_fn && sm_cb_fn) ? &sm : NULL);
+}
+
+/* Wave 75 (mn71): Pure-C direct BSUtilityShader::SetupGeometry fast lane (called directly from
+ * RenderPassList with hoisted ctx/vt/mxcsr & cached CB-pool bytes — ZERO C->r[]/call_rsp/finish!). */
+static __attribute__((noinline)) int se64_mf_util_setup_geom_pure64(
+    uint64_t shader, uint64_t pass, uint64_t geom, uint64_t prop,
+    SeMfDeferUb64 *defer, SeMfMultiBatch64 *mb) {
+    if (__builtin_expect(!shader || !pass || !geom || !defer->stage_base ||
+                         se64_mf_wraps64(shader, 0x98u) || se64_mf_wraps64(pass, 0x20u) ||
+                         se64_mf_wraps64(geom, 0x128u), 0))
+        return -1;
+    const uint32_t flags = se64_mf_ld32(shader + 0x90u, 0);
+    if (__builtin_expect((flags & UINT32_C(0x01ea0200)) != 0u, 0)) return -1;
+    const int is_tree_anim = ((flags & UINT32_C(0x04000000)) != 0u);
+
+    const uint64_t vs = se64_mf_ld64(SE64_MF_CUR_VS_ADDR, 0);
+    const uint64_t ps = se64_mf_ld64(SE64_MF_CUR_PS_ADDR, 0);
+    const uint64_t ctx0 = mb->cached_ctx;
+    if (__builtin_expect(!vs || se64_mf_wraps64(vs, 0x58u) ||
+                         se64_mf_ld64(SE64_MF_REND_CTX_ADDR, 0) != ctx0, 0))
+        return -1;
+    if (ps != 0u && __builtin_expect(se64_mf_wraps64(ps, 0x49u), 0)) return -1;
+
+    const int skip_mid = ((flags & UINT32_C(0x20004000)) == UINT32_C(0x4000));
+    const int need_xform = ((flags & 4u) == 0u) || (!skip_mid && ((flags & 0x100u) != 0u));
+    if ((flags & 4u) == 0u) {
+        const uint64_t gvt = se64_mf_ld64(geom, 0);
+        if (__builtin_expect(gvt != mb->last_usg_gvt || !gvt, 0)) {
+            if (__builtin_expect(!gvt || se64_mf_wraps64(gvt, 0x88u), 0)) return -1;
+            if (__builtin_expect(!se64_mf_usg_leaf_zero(se64_mf_ld64(gvt + 0x80u, 0)), 0)) return -1;
+            mb->last_usg_gvt = gvt;
+        }
+    }
+
+    uint64_t saved_r8 = 0u, bit20_srv = 0u;
+    int do_bit20_tex = 0;
+    if (!skip_mid && (flags & UINT32_C(0x100000))) {
+        if (__builtin_expect(!prop || se64_mf_wraps64(prop, 0x70u), 0)) return -1;
+        saved_r8 = se64_mf_ld64(prop + 0x68u, 0);
+        if (saved_r8 != 0u) {
+            if (__builtin_expect(se64_mf_wraps64(saved_r8, 0x80u), 0)) return -1;
+            const uint64_t tex = se64_mf_ld64(saved_r8 + 0x20u, 0);
+            if (tex != 0u) {
+                if (!se64_mf_lsh_tex_ok(tex, 0)) return -1;
+                const uint64_t r = se64_mf_ld64(tex + 0x48u, 0);
+                bit20_srv = r ? se64_mf_ld64(r + 0x10u, 0) : 0u;
+                do_bit20_tex = 1;
+            }
+        }
+    }
+
+    const uint64_t alpha_prop = se64_mf_ld64(geom + 0x120u, 0);
+    if (alpha_prop != 0u && __builtin_expect(se64_mf_wraps64(alpha_prop, 0x38u), 0)) return -1;
+    const int alpha_cond = (ps != 0u) && (
+        (alpha_prop != 0u && (se64_mf_ld8(alpha_prop + 0x30u, 0) & 1u) != 0u) ||
+        ((flags & 0x80u) != 0u) ||
+        ((flags & UINT32_C(0x14000)) == UINT32_C(0x10000))
+    );
+    uint32_t alpha_ref_bits = 0u, fade_bits = 0u;
+    int write_alpha_ref = 0;
+    const int do_fade = alpha_cond && ((flags & UINT32_C(0x14000)) == UINT32_C(0x10000));
+    uint64_t tint_ptr = 0u;
+    if (alpha_cond) {
+        if (flags & UINT32_C(0x20000000)) {
+            if (__builtin_expect(!prop || se64_mf_wraps64(prop, 0x90u), 0)) return -1;
+            tint_ptr = se64_mf_ld64(prop + 0x88u, 0);
+            if (tint_ptr != 0u && __builtin_expect(se64_mf_wraps64(tint_ptr, 12u), 0)) return -1;
+        }
+        const float inv255 = se64_mf_f32(UINT32_C(0x3b808081));
+        const float eps255 = se64_mf_f32(UINT32_C(0x3b80802c));
+        if (saved_r8 != 0u) {
+            alpha_ref_bits = se64_mf_u32((float)(uint32_t)se64_mf_ld8(saved_r8 + 0x7cu, 0) * inv255);
+            write_alpha_ref = 1;
+        } else if (alpha_prop != 0u) {
+            if (se64_mf_ld8(alpha_prop + 0x30u, 0) & 1u) {
+                alpha_ref_bits = UINT32_C(0x3f7efeff);
+            } else {
+                const uint8_t thr = se64_mf_ld8(alpha_prop + 0x32u, 0);
+                float f = (float)(uint32_t)thr * inv255 + eps255;
+                if (thr == 4u) f = f + inv255;
+                alpha_ref_bits = se64_mf_u32(f);
+            }
+            write_alpha_ref = 1;
+        }
+        if (do_fade) {
+            if (__builtin_expect(!prop || se64_mf_wraps64(prop, 0x110u), 0)) return -1;
+            const uint64_t pflags = se64_mf_ld64(prop + 0x38u, 0);
+            float f;
+            if ((pflags & UINT64_C(0x400000004000)) != 0u) {
+                f = se64_mf_f32(se64_mf_ld32(prop + 0x108u, 0));
+            } else {
+                const uint64_t m60 = se64_mf_ld64(prop + 0x60u, 0);
+                if (__builtin_expect(!m60 || se64_mf_wraps64(m60, 0x150u), 0)) return -1;
+                f = se64_mf_f32(se64_mf_ld32(m60 + 0x130u, 0)) * se64_mf_f32(se64_mf_ld32(prop + 0x30u, 0));
+            }
+            if (se64_mf_ld8(pass + 0x1eu, 0) & 0x80u) {
+                const uint64_t m60 = se64_mf_ld64(prop + 0x60u, 0);
+                if (__builtin_expect(!m60 || se64_mf_wraps64(m60, 0x150u), 0)) return -1;
+                f = f * se64_mf_f32(se64_mf_ld32(m60 + 0x14cu, 0));
+            }
+            if (__builtin_expect(se64_mf_nan(f), 0)) return -1;
+            fade_bits = se64_mf_u32(f);
+        }
+    }
+
+    const uint64_t r14_cb = vs + 0x38u;
+    const uint64_t r12_cb = ps ? (ps + 0x30u) : 0u;
+    const uint64_t vs_buf = se64_mf_ld64(r14_cb, 0);
+    const uint64_t ps_buf = r12_cb ? se64_mf_ld64(r12_cb, 0) : 0u;
+    uint32_t stg_vs_bytes = 0u;
+    if (vs_buf != 0u) {
+        if (__builtin_expect(vs_buf == mb->cb_vs2_buf, 1)) stg_vs_bytes = mb->cb_vs2_bytes;
+        else { stg_vs_bytes = se64_mf_cb_pool_bytes64(vs_buf, defer->pool_vs2, 27u); if (stg_vs_bytes) { mb->cb_vs2_buf = vs_buf; mb->cb_vs2_bytes = stg_vs_bytes; } }
+    }
+    uint32_t stg_ps_bytes = 0u;
+    if (r12_cb && ps_buf != 0u) {
+        if (__builtin_expect(ps_buf == mb->cb_ps2_buf, 1)) stg_ps_bytes = mb->cb_ps2_bytes;
+        else { stg_ps_bytes = se64_mf_cb_pool_bytes64(ps_buf, defer->pool_ps2, 39u); if (stg_ps_bytes) { mb->cb_ps2_buf = ps_buf; mb->cb_ps2_bytes = stg_ps_bytes; } }
+    }
+    const uint32_t n_ops = (vs_buf != 0u ? 1u : 0u) + (r12_cb && ps_buf != 0u ? 1u : 0u) + 1u + (r12_cb ? 1u : 0u);
+    const uint32_t vs_al = vs_buf ? ((stg_vs_bytes + 15u) & ~15u) : 0u;
+    const uint32_t ps_al = (r12_cb && ps_buf) ? ((stg_ps_bytes + 15u) & ~15u) : 0u;
+    if (__builtin_expect((defer->n != 0u && defer->ctx != ctx0) || defer->n + n_ops > SE64_MF_DEFER_CAP ||
+                         (vs_buf && !stg_vs_bytes) || (r12_cb && ps_buf && !stg_ps_bytes) ||
+                         vs_al + ps_al > defer->stage_cap - defer->stage_used, 0))
+        return -1;
+
+#if defined(__aarch64__)
+    float32x4_t row0 = vdupq_n_f32(0.0f), row1 = vdupq_n_f32(0.0f), row2 = vdupq_n_f32(0.0f);
+    if (need_xform) {
+        const float *const xfp = (const float *)(uintptr_t)(geom + 0x7cu);
+        const float *const eyep = (const float *)(uintptr_t)SE64_MF_EYE_CUR_ADDR;
+        const float sc = xfp[12];
+        const float32x4_t v0 = vmulq_n_f32(vld1q_f32(xfp + 0), sc);
+        const float32x4_t v1 = vmulq_n_f32(vld1q_f32(xfp + 4), sc);
+        const float a10 = sc * xfp[8];
+        const float dx = xfp[9]  - eyep[0];
+        const float dy = xfp[10] - eyep[1];
+        const float dz = xfp[11] - eyep[2];
+        row0 = vsetq_lane_f32(dx, v0, 3);
+        row1 = vextq_f32(v0, v1, 3);
+        const float a2 = vgetq_lane_f32(v1, 2);
+        const float a6 = vgetq_lane_f32(v1, 3);
+        row1 = vsetq_lane_f32(dy, row1, 3);
+        const float r2_arr[4] = { a2, a6, a10, dz };
+        row2 = vld1q_f32(r2_arr);
+        const uint32x4_t ok = vandq_u32(vandq_u32(vceqq_f32(row0, row0), vceqq_f32(row1, row1)), vceqq_f32(row2, row2));
+        if (__builtin_expect(vminvq_u32(ok) != UINT32_C(0xffffffff), 0)) return -1;
+    }
+#else
+    float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a4 = 0.0f, a5 = 0.0f, a6 = 0.0f, a8 = 0.0f, a9 = 0.0f, a10 = 0.0f;
+    float dx = 0.0f, dy = 0.0f, dz = 0.0f;
+    if (need_xform) {
+        const uint64_t xf = geom + 0x7cu;
+        const float sc = se64_mf_f32(se64_mf_ld32(xf + 0x30u, 0));
+        a0  = sc * se64_mf_f32(se64_mf_ld32(xf + 0x00u, 0));
+        a4  = sc * se64_mf_f32(se64_mf_ld32(xf + 0x04u, 0));
+        a8  = sc * se64_mf_f32(se64_mf_ld32(xf + 0x08u, 0));
+        a1  = sc * se64_mf_f32(se64_mf_ld32(xf + 0x0cu, 0));
+        a5  = sc * se64_mf_f32(se64_mf_ld32(xf + 0x10u, 0));
+        a9  = sc * se64_mf_f32(se64_mf_ld32(xf + 0x14u, 0));
+        a2  = sc * se64_mf_f32(se64_mf_ld32(xf + 0x18u, 0));
+        a6  = sc * se64_mf_f32(se64_mf_ld32(xf + 0x1cu, 0));
+        a10 = sc * se64_mf_f32(se64_mf_ld32(xf + 0x20u, 0));
+        dx  = se64_mf_f32(se64_mf_ld32(xf + 0x24u, 0)) - se64_mf_f32(se64_mf_ld32(SE64_MF_EYE_CUR_ADDR + 0u, 0));
+        dy  = se64_mf_f32(se64_mf_ld32(xf + 0x28u, 0)) - se64_mf_f32(se64_mf_ld32(SE64_MF_EYE_CUR_ADDR + 4u, 0));
+        dz  = se64_mf_f32(se64_mf_ld32(xf + 0x2cu, 0)) - se64_mf_f32(se64_mf_ld32(SE64_MF_EYE_CUR_ADDR + 8u, 0));
+        if (__builtin_expect(se64_mf_nan(a0) | se64_mf_nan(a1) | se64_mf_nan(a2) |
+                             se64_mf_nan(a4) | se64_mf_nan(a5) | se64_mf_nan(a6) |
+                             se64_mf_nan(a8) | se64_mf_nan(a9) | se64_mf_nan(a10) |
+                             se64_mf_nan(dx) | se64_mf_nan(dy) | se64_mf_nan(dz), 0))
+            return -1;
+    }
+#endif
+
+    uint32_t ta_out[4];
+    if (__builtin_expect(is_tree_anim, 0)) {
+        if (__builtin_expect(se64_mf_util_tree_anim_cold64(prop, 0, ta_out) != 0, 0)) return -1;
+    }
+
+    uint64_t stg_vs_va = 0u, stg_ps_va = 0u;
+    const uint32_t vs_off50 = (uint32_t)se64_mf_ld8(vs + 0x50u, 0);
+    if (vs_buf != 0u) {
+        if (need_xform && !is_tree_anim && stg_vs_bytes == 64u && vs_off50 == 0u)
+            stg_vs_va = se64_mf_defer_stage_alloc_nozero64(defer, 64u);
+        else
+            stg_vs_va = se64_mf_defer_stage_alloc64(defer, stg_vs_bytes);
+        se64_mf_st64(r14_cb + 8u, stg_vs_va, 0);
+    }
+    if (r12_cb != 0u && ps_buf != 0u) {
+        if (!alpha_cond && defer->zero_va && stg_ps_bytes <= 384u)
+            stg_ps_va = defer->zero_va;
+        else
+            stg_ps_va = se64_mf_defer_stage_alloc64(defer, stg_ps_bytes);
+        se64_mf_st64(r12_cb + 8u, stg_ps_va, 0);
+    }
+
+    if (need_xform) {
+        const uint64_t vs_cb = vs_buf ? stg_vs_va : se64_mf_ld64(r14_cb + 8u, 0);
+        const uint64_t dst = vs_cb + (uint64_t)vs_off50 * 4u;
+#if defined(__aarch64__)
+        float *const dp = (float *)(uintptr_t)dst;
+        vst1q_f32(dp + 0, row0);
+        vst1q_f32(dp + 4, row1);
+        vst1q_f32(dp + 8, row2);
+        se64_mf_st64(dst + 0x30u, 0u, 0);
+        se64_mf_st64(dst + 0x38u, UINT64_C(0x3f80000000000000), 0);
+#else
+        se64_mf_st32(dst + 0x00u, se64_mf_u32(a0), 0);
+        se64_mf_st32(dst + 0x04u, se64_mf_u32(a4), 0);
+        se64_mf_st32(dst + 0x08u, se64_mf_u32(a8), 0);
+        se64_mf_st32(dst + 0x0cu, se64_mf_u32(dx), 0);
+        se64_mf_st32(dst + 0x10u, se64_mf_u32(a1), 0);
+        se64_mf_st32(dst + 0x14u, se64_mf_u32(a5), 0);
+        se64_mf_st32(dst + 0x18u, se64_mf_u32(a9), 0);
+        se64_mf_st32(dst + 0x1cu, se64_mf_u32(dy), 0);
+        se64_mf_st32(dst + 0x20u, se64_mf_u32(a2), 0);
+        se64_mf_st32(dst + 0x24u, se64_mf_u32(a6), 0);
+        se64_mf_st32(dst + 0x28u, se64_mf_u32(a10), 0);
+        se64_mf_st32(dst + 0x2cu, se64_mf_u32(dz), 0);
+        se64_mf_st64(dst + 0x30u, 0u, 0);
+        se64_mf_st64(dst + 0x38u, UINT64_C(0x3f80000000000000), 0);
+#endif
+    }
+    if (__builtin_expect(is_tree_anim, 0)) {
+        const uint64_t vs_cb = vs_buf ? stg_vs_va : se64_mf_ld64(r14_cb + 8u, 0);
+        const uint64_t dst = vs_cb + (uint64_t)se64_mf_ld8(vs + 0x56u, 0) * 4u;
+        se64_mf_st32(dst + 0u,  ta_out[0], 0);
+        se64_mf_st32(dst + 4u,  ta_out[1], 0);
+        se64_mf_st32(dst + 8u,  ta_out[2], 0);
+        se64_mf_st32(dst + 12u, ta_out[3], 0);
+    }
+
+    if (do_bit20_tex) {
+        if (se64_mf_ld64(SE64_MF_REND_PSSRV_ADDR, 0) != bit20_srv) {
+            se64_mf_st64(SE64_MF_REND_PSSRV_ADDR, bit20_srv, 0);
+            se64_mf_st32(SE64_MF_REND_DIRTY0_ADDR + 4u, se64_mf_ld32(SE64_MF_REND_DIRTY0_ADDR + 4u, 0) | 1u, 0);
+        }
+        uint32_t smpd = se64_mf_ld32(SE64_MF_REND_DIRTY0_ADDR + 8u, 0);
+        int smp_chg = 0;
+        if (se64_mf_ld32(SE64_MF_REND_PSSMP_A_ADDR, 0) != 3u) { se64_mf_st32(SE64_MF_REND_PSSMP_A_ADDR, 3u, 0); smpd |= 1u; smp_chg = 1; }
+        if (se64_mf_ld32(SE64_MF_REND_PSSMP_B_ADDR, 0) != 3u) { se64_mf_st32(SE64_MF_REND_PSSMP_B_ADDR, 3u, 0); smpd |= 1u; smp_chg = 1; }
+        if (smp_chg) se64_mf_st32(SE64_MF_REND_DIRTY0_ADDR + 8u, smpd, 0);
+        uint32_t d0 = se64_mf_ld32(SE64_MF_REND_DIRTY0_ADDR, 0);
+        int d0_chg = 0;
+        if (se64_mf_ld32(SE64_MF_USG_STATE_BC10, 0) != 1u) { se64_mf_st32(SE64_MF_USG_STATE_BC10, 1u, 0); d0 |= 0x40u; d0_chg = 1; }
+        const uint32_t r9d = se64_mf_ld32(SE64_MF_USG_STATE_BBFC, 0);
+        if (se64_mf_ld32(SE64_MF_USG_STATE_BBF8, 0) != 3u) {
+            se64_mf_st32(SE64_MF_USG_STATE_BBF8, 3u, 0);
+            d0 = (r9d != 3u) ? (d0 | 4u) : (d0 & ~4u);
+            d0_chg = 1;
+        }
+        const uint32_t prev_bc20 = se64_mf_ld32(SE64_MF_USG_STATE_BC20, 0);
+        se64_mf_st32(SE64_MF_USG_STATE_36900, prev_bc20, 0);
+        if (prev_bc20 != 0u) { se64_mf_st32(SE64_MF_USG_STATE_BC20, 0u, 0); d0 |= 0x80u; d0_chg = 1; }
+        if (d0_chg) se64_mf_st32(SE64_MF_REND_DIRTY0_ADDR, d0, 0);
+    }
+
+    if (alpha_cond) {
+        const uint64_t ps_cb = ps_buf ? stg_ps_va : se64_mf_ld64(r12_cb + 8u, 0);
+        const uint32_t off40 = (uint32_t)se64_mf_ld8(ps + 0x40u, 0);
+        if (flags & UINT32_C(0x20000000)) {
+            const uint64_t dst = ps_cb + (uint64_t)se64_mf_ld8(ps + 0x44u, 0) * 4u;
+            if (tint_ptr != 0u) {
+                se64_mf_st32(dst + 0u, se64_mf_ld32(tint_ptr + 0u, 0), 0);
+                se64_mf_st32(dst + 4u, se64_mf_ld32(tint_ptr + 4u, 0), 0);
+                se64_mf_st32(dst + 8u, se64_mf_ld32(tint_ptr + 8u, 0), 0);
+            } else {
+                se64_mf_st32(dst + 0u, UINT32_C(0x3f800000), 0);
+                se64_mf_st32(dst + 4u, UINT32_C(0x3f800000), 0);
+                se64_mf_st32(dst + 8u, UINT32_C(0x3f800000), 0);
+            }
+            se64_mf_st32(dst + 12u, se64_mf_ld32(prop + 0x30u, 0), 0);
+        }
+        if (write_alpha_ref) se64_mf_st32(ps_cb + (uint64_t)off40 * 4u, alpha_ref_bits, 0);
+        if (do_fade) se64_mf_st32(ps_cb + (uint64_t)off40 * 4u + 12u, fade_bits, 0);
+    }
+
+    (void)se64_mf_dd_defer_upload_bind2_64(ctx0, 2u, vs_buf, stg_vs_va, stg_vs_bytes, r14_cb,
+                                           ps_buf, stg_ps_va, stg_ps_bytes, r12_cb, r12_cb != 0u, defer);
+    return 0;
 }
 
 /* Wave 66 (mn64): Ultra-lean staged non-shadow-mask BSUtilityShader::SetupGeometry fast-path
@@ -11458,6 +11921,7 @@ SE64_MF_INL int se64_mf_renderpass_render_step64(
         }
         se64_mf_st64(cur_shader_va, shader, 0);
         se64_mf_st32(cur_enum_va, pass_enum, 0);
+        if (mb != NULL) mb->mxcsr_ok = se64_mf_mxcsr_ok(C) ? 1u : 0u;
     }
 
     /* Step 2: Material cache check (Wave 45+54+63: exact-pool staged UPLOAD_CB + Bind into MultiBatch!) */
@@ -11479,10 +11943,19 @@ SE64_MF_INL int se64_mf_renderpass_render_step64(
         if (mat != se64_mf_ld64(cur_mat_va, 0)) {
             if (mat != 0u) {
                 const uint64_t vfn = se64_mf_ld64(shader_vt0 + 0x20u, 0);
-                C->r[0] = shader_vt0; C->r[1] = shader; C->r[2] = mat;
                 int did_mat = 0;
-                if (__builtin_expect(is_trishape &&
+                if (__builtin_expect(is_trishape && vfn == UINT64_C(0x1414fbad0) &&
+                                     mb != NULL && mb->vt_upload_ok && mb->mxcsr_ok, 1)) {
+                    if (__builtin_expect(se64_mf_util_setup_mat_pure64(shader, mat, &defer, mb) == 0, 1)) {
+                        did_mat = 1;
+                    } else {
+                        defer.n = 0u;
+                        defer.stage_used = 0u;
+                    }
+                }
+                if (!did_mat && __builtin_expect(is_trishape &&
                                      (vfn == UINT64_C(0x1414dd380) || vfn == UINT64_C(0x1414fbad0)), 1)) {
+                    C->r[0] = shader_vt0; C->r[1] = shader; C->r[2] = mat;
                     se64_mf_st64(call_rsp, UINT64_C(0x1414f4efe), 0);
                     C->r[4] = call_rsp;
                     const int drc = (vfn == UINT64_C(0x1414dd380))
@@ -11547,7 +12020,19 @@ SE64_MF_INL int se64_mf_renderpass_render_step64(
     if (__builtin_expect(direct_ok, 1)) {
         const uint64_t vfn = se64_mf_ld64(shader_vt0 + 0x30u, 0);
         int did_setup = 0;
-        if (__builtin_expect(is_trishape &&
+        if (__builtin_expect(is_trishape && vfn == UINT64_C(0x1414fbeb0) &&
+                             mb != NULL && mb->vt_upload_ok && mb->mxcsr_ok, 1)) {
+            const uint32_t mat_defer_n = defer.n;
+            const uint32_t mat_stage_used = defer.stage_used;
+            const uint64_t prop_u = se64_mf_ld64(pass + 0x08u, 0);
+            if (__builtin_expect(se64_mf_util_setup_geom_pure64(shader, pass, geom, prop_u, &defer, mb) == 0, 1)) {
+                did_setup = 1;
+            } else {
+                defer.n = mat_defer_n;
+                defer.stage_used = mat_stage_used;
+            }
+        }
+        if (!did_setup && __builtin_expect(is_trishape &&
                              (vfn == UINT64_C(0x1414de0b0) || vfn == UINT64_C(0x1414fbeb0) || vfn == UINT64_C(0x1414edf60)), 1)) {
             const uint32_t mat_defer_n = defer.n;
             const uint32_t mat_stage_used = defer.stage_used;
@@ -11629,13 +12114,57 @@ SE64_MF_INL int se64_mf_renderpass_render_step64(
             const uint32_t num_tris = (uint32_t)se64_mf_ld16(cur_geom + 0x158u, 0);
             if (__builtin_expect(tri != 0u, 1)) {
                 if (mb != NULL) {
-                    if (__builtin_expect(se64_mf_draw_indexed_collect_mb_wrap64(
-                            tri, 0u, num_tris, defer.n ? &defer : NULL, mb) == 0, 1)) {
-                        did_draw = 1;
-                        defer.n = 0u;
-                    } else if (mb->nops > 0u) {
-                        rc = se64_mf_multibatch_flush64(C, SE64_MF_REND_CTX_ADDR, rsp_sub, mb, bridge_call);
-                        if (__builtin_expect(rc != 0, 0)) { se64_mf_st32(tls_slot, old_tls, 0); return rc; }
+                    /* Wave 75 (mn71): Inline zero-dirty fast-path (skips noinline call, tags[48] stack, & thunk checks!) */
+                    const uint32_t pref_n = defer.n;
+                    const uint32_t def_stage = defer.stage_used;
+                    const uint64_t ctx0 = mb->cached_ctx;
+                    if (__builtin_expect(mb->vt_draw_ok && !se64_mf_wraps64(tri, 0x18u) &&
+                                         se64_mf_ld64(SE64_MF_REND_CTX_ADDR, 0) == ctx0 &&
+                                         (mb->nops == 0u || mb->ctx == ctx0) &&
+                                         (pref_n == 0u || (pref_n <= SE64_MF_DEFER_CAP && defer.ctx == ctx0)) &&
+                                         mb->nops + pref_n + 3u <= SE64_MF_MB_MAX_OPS &&
+                                         mb->stage_used + def_stage <= mb->stage_cap, 1)) {
+                        const uint32_t d_any = se64_mf_ld32(SE64_MF_REND_DIRTY0_ADDR, 0) |
+                                               se64_mf_ld32(SE64_MF_REND_DIRTY0_ADDR + 0x04u, 0) |
+                                               se64_mf_ld32(SE64_MF_REND_DIRTY0_ADDR + 0x08u, 0) |
+                                               se64_mf_ld32(SE64_MF_REND_DIRTY0_ADDR + 0x0cu, 0) |
+                                               se64_mf_ld32(SE64_MF_REND_DIRTY0_ADDR + 0x10u, 0) |
+                                               se64_mf_ld32(SE64_MF_REND_DIRTY0_ADDR + 0x14u, 0);
+                        const uint64_t vdesc = se64_mf_ld64(tri + 0x10u, 0);
+                        if (__builtin_expect(d_any == 0u &&
+                                             se64_mf_ld64(SE64_MF_CUR_VDESC_ADDR, 0) == vdesc &&
+                                             se64_mf_ld32(SE64_MF_CUR_TOPO_ADDR, 0) == 4u, 1)) {
+                            const uint32_t base = mb->nops;
+                            if (base == 0u) mb->ctx = ctx0;
+                            SeMfDdBatchOp64 *const bops = (SeMfDdBatchOp64 *)(uintptr_t)mb->ops_va;
+                            for (uint32_t k = 0u; k < pref_n; ++k) {
+                                bops[base + k] = defer.ops[k];
+                                mb->cb_hdr[base + k] = defer.cb_hdr[k];
+                            }
+                            const uint64_t ib = se64_mf_ld64(tri + 0x08u, 0);
+                            const uint64_t vb0 = se64_mf_ld64(tri + 0x00u, 0);
+                            const uint32_t stride = (uint32_t)((vdesc << 2) & UINT64_C(0x3c));
+                            bops[base + pref_n + 0u] = (SeMfDdBatchOp64){ SE64_MF_BOP_IB, 0u, ib, 0x39u, 0u };
+                            bops[base + pref_n + 1u] = (SeMfDdBatchOp64){ SE64_MF_BOP_VB0, 0u, vb0, (uint64_t)stride, 0u };
+                            bops[base + pref_n + 2u] = (SeMfDdBatchOp64){ SE64_MF_BOP_DRAW_IDX, 0u, (uint64_t)(num_tris * 3u), 0u, 0u };
+                            mb->cb_hdr[base + pref_n + 0u] = 0u;
+                            mb->cb_hdr[base + pref_n + 1u] = 0u;
+                            mb->cb_hdr[base + pref_n + 2u] = 0u;
+                            mb->nops = base + pref_n + 3u;
+                            mb->stage_used += def_stage;
+                            did_draw = 1;
+                            defer.n = 0u;
+                        }
+                    }
+                    if (!did_draw) {
+                        if (__builtin_expect(se64_mf_draw_indexed_collect_mb_wrap64(
+                                tri, 0u, num_tris, defer.n ? &defer : NULL, mb) == 0, 1)) {
+                            did_draw = 1;
+                            defer.n = 0u;
+                        } else if (mb->nops > 0u) {
+                            rc = se64_mf_multibatch_flush64(C, SE64_MF_REND_CTX_ADDR, rsp_sub, mb, bridge_call);
+                            if (__builtin_expect(rc != 0, 0)) { se64_mf_st32(tls_slot, old_tls, 0); return rc; }
+                        }
                     }
                 }
                 if (!did_draw) {
@@ -12332,7 +12861,7 @@ SE64_MF_INL int se64_mf_render_pass_list_fused_at64(
         uint64_t pass_rsp_eff = pass_rsp_sub;
         SeMfMultiBatch64 mb;
         SeMfMultiBatch64 *mb_ptr = NULL;
-        if (__builtin_expect(tls_slot != 0u && pass_rsp_sub >= UINT64_C(0x2800), 1)) {
+        if (__builtin_expect(tls_slot != 0u && pass_rsp_sub >= UINT64_C(0x3000), 1)) {
             /* Wave 70: zero_va is a sentinel for SE64_MF_BOP_UPLOAD_ZERO_CB (never read by memcpy!) — kills 384B memset per RenderPassList! */
             zero_va = (pass_rsp_sub - UINT64_C(0x10)) & ~UINT64_C(15);
             mb.ops_va = (zero_va - (uint64_t)SE64_MF_MB_MAX_OPS * sizeof(SeMfDdBatchOp64)) & ~UINT64_C(15);
@@ -12341,10 +12870,13 @@ SE64_MF_INL int se64_mf_render_pass_list_fused_at64(
             mb.stage_used = 0u;
             mb.nops = 0u;
             mb.ctx = 0u;
+            se64_mf_mb_init_cache64(C, SE64_MF_REND_CTX_ADDR, &mb);
             pass_rsp_eff = mb.stage_base - UINT64_C(0x80);
             mb_ptr = &mb;
         }
         do {
+            const uint64_t next_rbx = se64_mf_ld64(rbx + 0x30u, 0);
+            if (__builtin_expect(next_rbx != 0u, 1)) __builtin_prefetch((const void *)(uintptr_t)next_rbx, 0, 3);
             const uint32_t pass_enum = se64_mf_ld32(r13, 0);
             int step_rc = -1;
             if (__builtin_expect(tls_slot != 0u && !se64_mf_wraps64(rbx, 0x38u), 1)) {
@@ -12382,6 +12914,7 @@ SE64_MF_INL int se64_mf_render_pass_list_fused_at64(
                     C->r[12] = sv_r12; C->r[13] = sv_r13; C->r[14] = sv_r14; C->r[15] = sv_r15;
                     return rc ? rc : SE_TARGET;
                 }
+                if (mb_ptr != NULL) se64_mf_mb_init_cache64(C, SE64_MF_REND_CTX_ADDR, mb_ptr);
             }
             rbx = se64_mf_ld64(rbx + 0x30u, 0);
         } while (rbx != 0u);
@@ -14196,9 +14729,9 @@ typedef struct {
     SeMfBridgeCallFn64 bridge_call;
 } SeMfRegObjOps64;
 
-/* Wave 70+71 (mn69): 6-arg ARM64 register-only pure-C core (x0..x5 = ZERO stack spills!) for
- * BSShaderAccumulator::RegisterObject (0x1414b3b00, ord==0) shared by nt_1414b3b00 & nt_1414b31e0. */
-static __attribute__((noinline)) int se64_mf_reg_obj_shader_core64(
+/* Wave 70+71+78 (mn74): Inlined pure-C core for BSShaderAccumulator::RegisterObject (0x1414b3b00, ord==0)
+ * shared by nt_1414b3b00 & nt_1414b31e0 (eliminates noinline call + SeMfRegObjOps64 stack struct!). */
+SE64_MF_INL int se64_mf_reg_obj_shader_core64(
     SeCpu *C, uint64_t self, uint64_t geom, uint64_t sprop, uint64_t rsp_sub,
     const SeMfRegObjOps64 *ops) {
     if (__builtin_expect(!self || !geom || !sprop || rsp_sub < UINT64_C(0x100) ||
@@ -14259,9 +14792,10 @@ got_list:
     se64_mf_st32(sprop + 0x80u, se64_mf_ld32(ops->frame_va, 0), 0);
     if (list_p != 0u) {
         uint64_t pass = se64_mf_ld64(list_p, 0);
+        const uint64_t batch0 = se64_mf_ld64(self + 0x130u, 0);
         while (pass != 0u) {
             const uint8_t kind = se64_mf_ld8(pass + 0x1cu, 0);
-            const uint64_t batch = se64_mf_ld64(self + 0x130u, 0);
+            const uint64_t batch = batch0;
             uint32_t grp = 0u;
             uint64_t ret_va = 0u;
             if (kind == 0xbu)      { grp = 9u;   ret_va = UINT64_C(0x1414b3bce); }
@@ -14447,7 +14981,8 @@ static __attribute__((noinline, cold)) int se64_mf_reg_obj_inner_ord1_64(
                                       regobj_fn, lookup_fn, bridge_call);
 }
 
-/* Wave 70 (mn68): Fused 0x1414b31e0 -> 0x1414b3b00 -> 0x1414b00d0 direct C chain (all in u0086!). */
+/* Wave 70+78 (mn74): Fused 0x1414b31e0 -> 0x1414b3b00 -> 0x1414b00d0 direct C chain (all in u0086!).
+ * Zero C->r[3/5/6/7] save/restore on the 98% hot path (only saved on cold external-call branches)! */
 SE64_MF_INL int se64_mf_reg_obj_inner_fused_at64(
     SeCpu *C, uint64_t rtti_va, uint64_t tbl_va, uint64_t frame_va,
     SeMfNtFn64 regobj_fn, SeMfNtFn64 getpasses_fn, SeMfNtFn64 addpass_fn, SeMfNtFn64 clear_fn,
@@ -14462,39 +14997,45 @@ SE64_MF_INL int se64_mf_reg_obj_inner_fused_at64(
 
     const uint64_t rsp_sub = rsp0 - 0x28u;
     const uint64_t call_rsp = rsp_sub - 8u;
-    const uint64_t sv_r3 = C->r[3], sv_r5 = C->r[5], sv_r6 = C->r[6], sv_r7 = C->r[7];
     int rc = 0;
 
     const uint64_t eff = se64_mf_ld64(geom + 0x130u, 0);
     if (__builtin_expect(eff != 0u, 0)) {
+        const uint64_t sv_r3 = C->r[3], sv_r5 = C->r[5], sv_r6 = C->r[6], sv_r7 = C->r[7];
         const uint64_t evt = se64_mf_ld64(eff, 0);
         const uint64_t efn = se64_mf_ld64(evt + 0x10u, 0);
         C->r[0] = evt; C->r[1] = eff;
         rc = se64_mf_call_target64(C, efn, UINT64_C(0x1414b3212), UINT64_C(0x1414b320f),
                                    rsp_sub, lookup_fn, bridge_call, 0);
-        if (__builtin_expect(rc != 0, 0)) goto err_out;
+        C->r[3] = sv_r3; C->r[5] = sv_r5; C->r[6] = sv_r6; C->r[7] = sv_r7;
+        if (__builtin_expect(rc != 0, 0)) return rc;
         if (C->r[0] == rtti_va && se64_mf_ld8(eff + 0x98u, 0) == 0u) {
             C->r[0] = (C->r[0] & ~UINT64_C(0xff)) | 1u;
-            goto ok_out;
+            se64_mf_fence_rel(0);
+            return se64_mf_finish(C, rsp0, 0);
         }
     }
 
     const uint64_t sprop = se64_mf_ld64(geom + 0x128u, 0);
     if (__builtin_expect(sprop == 0u, 0)) {
         C->r[0] = (C->r[0] & ~UINT64_C(0xff)) | 1u;
-        goto ok_out;
+        se64_mf_fence_rel(0);
+        return se64_mf_finish(C, rsp0, 0);
     }
 
     if (__builtin_expect(se64_mf_ld64(geom + 0x138u, 0) == 0u && se64_mf_ld64(geom + 0x130u, 0) == 0u, 0)) {
+        const uint64_t sv_r3 = C->r[3], sv_r5 = C->r[5], sv_r6 = C->r[6], sv_r7 = C->r[7];
         const uint64_t gvt = se64_mf_ld64(geom, 0);
         const uint64_t gfn = se64_mf_ld64(gvt + 0x80u, 0);
         C->r[0] = gvt; C->r[1] = geom;
         rc = se64_mf_call_target64(C, gfn, UINT64_C(0x1414b325b), UINT64_C(0x1414b3255),
                                    rsp_sub, lookup_fn, bridge_call, 0);
-        if (__builtin_expect(rc != 0, 0)) goto err_out;
+        C->r[3] = sv_r3; C->r[5] = sv_r5; C->r[6] = sv_r6; C->r[7] = sv_r7;
+        if (__builtin_expect(rc != 0, 0)) return rc;
         if (C->r[0] == 0u && se64_mf_ld8(geom + 0x150u, 0) != 0xbu) {
             C->r[0] = (C->r[0] & ~UINT64_C(0xff)) | 1u;
-            goto ok_out;
+            se64_mf_fence_rel(0);
+            return se64_mf_finish(C, rsp0, 0);
         }
     }
 
@@ -14507,31 +15048,34 @@ SE64_MF_INL int se64_mf_reg_obj_inner_fused_at64(
             C->r[0] = (C->r[0] & ~UINT64_C(0xff)) | 1u;
             goto post_reg;
         }
-        if (__builtin_expect(src > 0, 0)) { rc = src; goto err_out; }
+        if (__builtin_expect(src > 0, 0)) return src;
     }
 
-    C->r[1] = accum;
-    C->r[2] = geom;
-    C->r[8] = sprop;
-    C->r[9] = arg3;
-    if (dfn == UINT64_C(0x1414b3b00) && regobj_fn != NULL) {
-        se64_mf_st64(call_rsp, UINT64_C(0x1414b3287), 0);
-        C->r[4] = call_rsp;
-        rc = regobj_fn(C);
-        if (__builtin_expect(rc != 0 || C->rip != UINT64_C(0x1414b3287), 0)) {
-            rc = rc ? rc : SE_TARGET;
-            goto err_out;
+    {
+        const uint64_t sv_r3 = C->r[3], sv_r5 = C->r[5], sv_r6 = C->r[6], sv_r7 = C->r[7];
+        C->r[1] = accum;
+        C->r[2] = geom;
+        C->r[8] = sprop;
+        C->r[9] = arg3;
+        if (dfn == UINT64_C(0x1414b3b00) && regobj_fn != NULL) {
+            se64_mf_st64(call_rsp, UINT64_C(0x1414b3287), 0);
+            C->r[4] = call_rsp;
+            rc = regobj_fn(C);
+            C->r[3] = sv_r3; C->r[5] = sv_r5; C->r[6] = sv_r6; C->r[7] = sv_r7;
+            if (__builtin_expect(rc != 0 || C->rip != UINT64_C(0x1414b3287), 0))
+                return rc ? rc : SE_TARGET;
+        } else {
+            rc = se64_mf_call_target64(C, dfn, UINT64_C(0x1414b3287), UINT64_C(0x1414b3283),
+                                       rsp_sub, lookup_fn, bridge_call, 0);
+            C->r[3] = sv_r3; C->r[5] = sv_r5; C->r[6] = sv_r6; C->r[7] = sv_r7;
+            if (__builtin_expect(rc != 0, 0)) return rc;
         }
-    } else {
-        rc = se64_mf_call_target64(C, dfn, UINT64_C(0x1414b3287), UINT64_C(0x1414b3283),
-                                   rsp_sub, lookup_fn, bridge_call, 0);
-        if (__builtin_expect(rc != 0, 0)) goto err_out;
     }
 
 post_reg:;
     const uint32_t r8d = se64_mf_ld32(accum + 0x160u, 0);
-    const uint32_t r9d = se64_mf_ld32(accum + 0x164u, 0);
     if (__builtin_expect(r8d != 0u, 0)) {
+        const uint32_t r9d = se64_mf_ld32(accum + 0x164u, 0);
         const uint64_t p = se64_mf_ld64(geom + 0x128u, 0);
         const uint64_t d = se64_mf_ld64(p + 0x70u, 0);
         if (d != 0u) {
@@ -14540,13 +15084,8 @@ post_reg:;
         }
     }
 
-ok_out:
-    C->r[3] = sv_r3; C->r[5] = sv_r5; C->r[6] = sv_r6; C->r[7] = sv_r7;
     se64_mf_fence_rel(0);
     return se64_mf_finish(C, rsp0, 0);
-err_out:
-    C->r[3] = sv_r3; C->r[5] = sv_r5; C->r[6] = sv_r6; C->r[7] = sv_r7;
-    return rc;
 }
 
 SE64_MF_INL int se64_mf_reg_obj_inner_fused64(
@@ -16980,8 +17519,10 @@ SE64_MF_INL void se64_mf_cull_walk0_refresh_cull(SeMfCullWalk0Ctx64 *W) {
         W->fast_arr_ok = (W->append_vfn == SE64_MF_APPENDVIRT_ADDR)
             ? (d5 ? 3u : (W->append2_vfn == UINT64_C(0x140e2a290)) ? 1u : (W->append2_vfn == UINT64_C(0x140e31f40)) ? 2u : 0u)
             : 0u;
-        W->fast_noncf = (W->proc_vfn == SE64_MF_BSCULL_PROCESS_ADDR && W->cmode == 0u && W->bpl != 0u &&
-                         (!W->cf || se64_mf_wraps64(W->cf, 0xc8u) || se64_mf_ld32(W->cf + 0xbcu, 0) == 0u)) ? 1u : 0u;
+        W->fast_noncf = (W->proc_vfn == SE64_MF_BSCULL_PROCESS_ADDR && W->bpl != 0u &&
+                         (W->cmode == 3u ||
+                          ((W->cmode == 0u || W->cmode == 4u) &&
+                           (!W->cf || se64_mf_wraps64(W->cf, 0xc8u) || se64_mf_ld32(W->cf + 0xbcu, 0) == 0u)))) ? 1u : 0u;
     } else {
         W->fast_arr_ok = 0u;
         W->fast_noncf = 0u;
@@ -17042,21 +17583,60 @@ SE64_MF_INL void se64_mf_cull_walk0_frustum6(
 #endif
 }
 
+/* Wave 74 (mn70): Single 128-bit NEON bound load + split gt6/ge6 frustum6 visibility test.
+ * Skips ge6 comparison & horizontal reduction completely on culled nodes (~70%) and when !W->upd_planes!
+ * Bit-identical IEEE-754 evaluation order: (((p1 * by) + (p0 * bx)) + (bz * p2)) - p3. */
+SE64_MF_INL int se64_mf_cull_walk0_frustum6_vis(
+    const SeMfCullWalk0Ctx64 *W, uint64_t bound_va, uint32_t rad_u, uint32_t am, uint32_t *ge6_out) {
+#if defined(__aarch64__) && defined(__ARM_NEON)
+    const float32x4_t b = vld1q_f32((const float *)(uintptr_t)bound_va);
+    const float32x4_t d03 = vsubq_f32(
+        vaddq_f32(
+            vaddq_f32(vmulq_laneq_f32(W->p03.val[1], b, 1),
+                      vmulq_laneq_f32(W->p03.val[0], b, 0)),
+            vmulq_laneq_f32(W->p03.val[2], b, 2)),
+        W->p03.val[3]);
+    const float32x2_t d45 = vsub_f32(
+        vadd_f32(
+            vadd_f32(vmul_laneq_f32(W->p45.val[1], b, 1),
+                     vmul_laneq_f32(W->p45.val[0], b, 0)),
+            vmul_laneq_f32(W->p45.val[2], b, 2)),
+        W->p45.val[3]);
+    const uint32x4_t b03 = { 1u, 2u, 4u, 8u };
+    const uint32x2_t b45 = { 16u, 32u };
+    const float neg_r = se64_mf_f32(rad_u ^ UINT32_C(0x80000000));
+    const uint32_t gt6 = vaddvq_u32(vandq_u32(vcgtq_f32(d03, vdupq_n_f32(neg_r)), b03)) |
+                         vaddv_u32(vand_u32(vcgt_f32(d45, vdup_n_f32(neg_r)), b45));
+    if ((am & ~gt6) != 0u) return 0;
+    if (W->upd_planes != 0u) {
+        const float32x4_t br4 = vdupq_laneq_f32(b, 3);
+        *ge6_out = vaddvq_u32(vandq_u32(vcgeq_f32(d03, br4), b03)) |
+                   vaddv_u32(vand_u32(vcge_f32(d45, vget_low_f32(br4)), b45));
+    }
+    return 1;
+#else
+    const float bx = se64_mf_f32(se64_mf_ld32(bound_va + 0u, 0));
+    const float by = se64_mf_f32(se64_mf_ld32(bound_va + 4u, 0));
+    const float bz = se64_mf_f32(se64_mf_ld32(bound_va + 8u, 0));
+    const float br = se64_mf_f32(rad_u);
+    const float neg_r = se64_mf_f32(rad_u ^ UINT32_C(0x80000000));
+    uint32_t gt6 = 0u, ge6 = 0u;
+    se64_mf_cull_walk0_frustum6(W, bx, by, bz, br, neg_r, &gt6, &ge6);
+    if ((am & ~gt6) != 0u) return 0;
+    if (W->upd_planes != 0u) *ge6_out = ge6;
+    return 1;
+#endif
+}
+
 /* Wave 66: Read-only frustum6 test on failure (skips dead cull+0x9c store when caller restores saved_base_mask!) */
 SE64_MF_INL int se64_mf_cull_walk0_test_base_fast(const SeMfCullWalk0Ctx64 *W, uint64_t bound_va, uint32_t *new_mask_out) {
     const uint32_t orig_mask = se64_mf_ld32(W->cull + 0x9cu, 0);
     *new_mask_out = orig_mask;
     const uint32_t am = orig_mask & 0x3fu;
     if (am == 0u) return 1;
-    const float bx = se64_mf_f32(se64_mf_ld32(bound_va + 0u, 0));
-    const float by = se64_mf_f32(se64_mf_ld32(bound_va + 4u, 0));
-    const float bz = se64_mf_f32(se64_mf_ld32(bound_va + 8u, 0));
     const uint32_t r_u = se64_mf_ld32(bound_va + 12u, 0);
-    const float br = se64_mf_f32(r_u);
-    const float neg_r = se64_mf_f32(r_u ^ UINT32_C(0x80000000));
-    uint32_t gt6 = 0u, ge6 = 0u;
-    se64_mf_cull_walk0_frustum6(W, bx, by, bz, br, neg_r, &gt6, &ge6);
-    if ((am & ~gt6) != 0u) return 0;
+    uint32_t ge6 = 0u;
+    if (!se64_mf_cull_walk0_frustum6_vis(W, bound_va, r_u, am, &ge6)) return 0;
     if (W->upd_planes != 0u) *new_mask_out = orig_mask & ~(am & ge6);
     return 1;
 }
@@ -17348,6 +17928,10 @@ static __attribute__((noinline)) int se64_mf_cull_walk0_ninode_children(
             cur_mask = se64_mf_ld32(cull + 0x9cu, 0);
             seq = W->ext_seq;
         }
+        if (__builtin_expect(i + 1u < n, 1)) {
+            const uint64_t next_ch = se64_mf_ld64(arr + (uint64_t)(i + 1u) * 8u, 0);
+            if (next_ch) __builtin_prefetch((const void *)(uintptr_t)(next_ch + 0xe0u), 0, 3);
+        }
         const uint64_t child = se64_mf_ld64(arr + (uint64_t)i * 8u, 0);
         if (!child) continue;
         const uint32_t cf4 = se64_mf_ld32(child + 0xf4u, 0);
@@ -17360,15 +17944,9 @@ static __attribute__((noinline)) int se64_mf_cull_walk0_ninode_children(
             uint32_t child_mask = cur_mask;
             const uint32_t am = cur_mask & 0x3fu;
             if (am != 0u) {
-                const float bx = se64_mf_f32(se64_mf_ld32(child + 0xe4u, 0));
-                const float by = se64_mf_f32(se64_mf_ld32(child + 0xe8u, 0));
-                const float bz = se64_mf_f32(se64_mf_ld32(child + 0xecu, 0));
-                const float br = se64_mf_f32(rad_u);
-                const float neg_r = se64_mf_f32(rad_u ^ UINT32_C(0x80000000));
-                uint32_t gt6 = 0u, ge6 = 0u;
-                se64_mf_cull_walk0_frustum6(W, bx, by, bz, br, neg_r, &gt6, &ge6);
-                if ((am & ~gt6) != 0u) {
-                    if (W->flag_11d != 0u)
+                uint32_t ge6 = 0u;
+                if (!se64_mf_cull_walk0_frustum6_vis(W, child + 0xe4u, rad_u, am, &ge6)) {
+                    if (W->flag_11d != 0u && (cf4 & UINT32_C(0x04000000)))
                         se64_mf_st32(child + 0xf4u, cf4 & UINT32_C(0xfbffffff), 0);
                     continue;
                 }
@@ -17378,8 +17956,11 @@ static __attribute__((noinline)) int se64_mf_cull_walk0_ninode_children(
             if (__builtin_expect(!vt || se64_mf_wraps64(vt, 0x1a8u), 0)) return SE_TARGET;
             const uint64_t vfn = se64_mf_ld64(vt + 0x1a0u, 0);
             if (__builtin_expect(se64_mf_cull_walk0_leaf_fast_vfn(W, child, alpha, vfn), 1)) {
-                if (W->flag_11d != 0u)
-                    se64_mf_st32(child + 0xf4u, se64_mf_ld32(child + 0xf4u, 0) | UINT32_C(0x04000000), 0);
+                if (W->flag_11d != 0u) {
+                    const uint32_t f_now = se64_mf_ld32(child + 0xf4u, 0);
+                    if (!(f_now & UINT32_C(0x04000000)))
+                        se64_mf_st32(child + 0xf4u, f_now | UINT32_C(0x04000000), 0);
+                }
                 continue;
             }
             if (child_mask != cur_mask) se64_mf_st32(cull + 0x9cu, child_mask, 0);
@@ -17395,8 +17976,11 @@ static __attribute__((noinline)) int se64_mf_cull_walk0_ninode_children(
                 if (child_mask != cur_mask) se64_mf_st32(cull + 0x9cu, cur_mask, 0);
                 return rc;
             }
-            if (W->flag_11d != 0u)
-                se64_mf_st32(child + 0xf4u, se64_mf_ld32(child + 0xf4u, 0) | UINT32_C(0x04000000), 0);
+            if (W->flag_11d != 0u) {
+                const uint32_t f_now = se64_mf_ld32(child + 0xf4u, 0);
+                if (!(f_now & UINT32_C(0x04000000)))
+                    se64_mf_st32(child + 0xf4u, f_now | UINT32_C(0x04000000), 0);
+            }
             if (child_mask != cur_mask) se64_mf_st32(cull + 0x9cu, cur_mask, 0);
             continue;
         }
@@ -17538,14 +18122,8 @@ static __attribute__((noinline)) int se64_mf_cull_walk0_nicull(
     uint32_t mask = saved_mask;
     const uint32_t am = mask & 0x3fu;
     if (am != 0u) {
-        const float bx = se64_mf_f32(se64_mf_ld32(obj + 0xe4u, 0));
-        const float by = se64_mf_f32(se64_mf_ld32(obj + 0xe8u, 0));
-        const float bz = se64_mf_f32(se64_mf_ld32(obj + 0xecu, 0));
-        const float br = se64_mf_f32(rad_u);
-        const float neg_r = se64_mf_f32(rad_u ^ UINT32_C(0x80000000));
-        uint32_t gt6 = 0u, ge6 = 0u;
-        se64_mf_cull_walk0_frustum6(W, bx, by, bz, br, neg_r, &gt6, &ge6);
-        if ((am & ~gt6) != 0u) {
+        uint32_t ge6 = 0u;
+        if (!se64_mf_cull_walk0_frustum6_vis(W, obj + 0xe4u, rad_u, am, &ge6)) {
             if (W->flag_11d != 0u) {
                 se64_mf_st32(obj + 0xf4u, se64_mf_ld32(obj + 0xf4u, 0) & UINT32_C(0xfbffffff), 0);
             }
@@ -17823,15 +18401,9 @@ static __attribute__((noinline)) int se64_mf_cull_walk0_process2(
         const uint32_t am = saved_mask & 0x3fu;
         if (am != 0u) {
             if (rad_u == 0u) return 0;
-            const float bx = se64_mf_f32(se64_mf_ld32(obj + 0xe4u, 0));
-            const float by = se64_mf_f32(se64_mf_ld32(obj + 0xe8u, 0));
-            const float bz = se64_mf_f32(se64_mf_ld32(obj + 0xecu, 0));
-            const float br = se64_mf_f32(rad_u);
-            const float neg_r = se64_mf_f32(rad_u ^ UINT32_C(0x80000000));
-            uint32_t gt6 = 0u, ge6 = 0u;
-            se64_mf_cull_walk0_frustum6(W, bx, by, bz, br, neg_r, &gt6, &ge6);
-            if ((am & ~gt6) != 0u) {
-                if (W->flag_11d != 0u)
+            uint32_t ge6 = 0u;
+            if (!se64_mf_cull_walk0_frustum6_vis(W, obj + 0xe4u, rad_u, am, &ge6)) {
+                if (W->flag_11d != 0u && (flags & UINT32_C(0x04000000)))
                     se64_mf_st32(obj + 0xf4u, flags & UINT32_C(0xfbffffff), 0);
                 return 0;
             }
@@ -17843,8 +18415,11 @@ static __attribute__((noinline)) int se64_mf_cull_walk0_process2(
     if (__builtin_expect(!vt || se64_mf_wraps64(vt, 0x1a8u), 0)) return SE_TARGET;
     const uint64_t vfn = se64_mf_ld64(vt + 0x1a0u, 0);
     if (__builtin_expect(se64_mf_cull_walk0_leaf_fast_vfn(W, obj, alpha, vfn), 1)) {
-        if (W->flag_11d != 0u)
-            se64_mf_st32(obj + 0xf4u, se64_mf_ld32(obj + 0xf4u, 0) | UINT32_C(0x04000000), 0);
+        if (W->flag_11d != 0u) {
+            const uint32_t f_now = se64_mf_ld32(obj + 0xf4u, 0);
+            if (!(f_now & UINT32_C(0x04000000)))
+                se64_mf_st32(obj + 0xf4u, f_now | UINT32_C(0x04000000), 0);
+        }
         return 0;
     }
     if (mask != saved_mask) se64_mf_st32(cull + 0x9cu, mask, 0);
@@ -17859,8 +18434,11 @@ static __attribute__((noinline)) int se64_mf_cull_walk0_process2(
         if (mask != saved_mask) se64_mf_st32(cull + 0x9cu, saved_mask, 0);
         return rc;
     }
-    if (W->flag_11d != 0u)
-        se64_mf_st32(obj + 0xf4u, se64_mf_ld32(obj + 0xf4u, 0) | UINT32_C(0x04000000), 0);
+    if (W->flag_11d != 0u) {
+        const uint32_t f_now = se64_mf_ld32(obj + 0xf4u, 0);
+        if (!(f_now & UINT32_C(0x04000000)))
+            se64_mf_st32(obj + 0xf4u, f_now | UINT32_C(0x04000000), 0);
+    }
     if (mask != saved_mask) se64_mf_st32(cull + 0x9cu, saved_mask, 0);
     return 0;
 }
@@ -17897,8 +18475,10 @@ SE64_MF_INL int se64_mf_bscull_process2_w61_64(
         active->cmode = se64_mf_ld32(cull + UINT64_C(0x30198), 0);
         active->cf    = se64_mf_ld64(cull + UINT64_C(0x301a0), 0);
         active->bpl   = se64_mf_ld8(cull + UINT64_C(0x301d4), 0);
-        active->fast_noncf = (active->proc_vfn == SE64_MF_BSCULL_PROCESS_ADDR && active->cmode == 0u && active->bpl != 0u &&
-                              (!active->cf || se64_mf_wraps64(active->cf, 0xc8u) || se64_mf_ld32(active->cf + 0xbcu, 0) == 0u)) ? 1u : 0u;
+        active->fast_noncf = (active->proc_vfn == SE64_MF_BSCULL_PROCESS_ADDR && active->bpl != 0u &&
+                              (active->cmode == 3u ||
+                               ((active->cmode == 0u || active->cmode == 4u) &&
+                                (!active->cf || se64_mf_wraps64(active->cf, 0xc8u) || se64_mf_ld32(active->cf + 0xbcu, 0) == 0u)))) ? 1u : 0u;
         const int rc = se64_mf_cull_walk0_process2(active, obj, alpha, 1u);
         active->call_rsp = sv_crsp;
         active->cmode = sv_cmode;
@@ -18069,16 +18649,67 @@ SE64_MF_INL int se64_mf_cull_process_array_w61_64(
 
         uint64_t arr = se64_mf_ld64(arr_hdr, 0);
         uint32_t seq = W.ext_seq;
+        uint32_t cur_mask = se64_mf_ld32(self + 0x9cu, 0);
         for (uint32_t i = 1u; i < cnt; ++i) {
             if (__builtin_expect(W.ext_seq != seq, 0)) {
                 arr = se64_mf_ld64(arr_hdr, 0);
+                cur_mask = se64_mf_ld32(self + 0x9cu, 0);
                 seq = W.ext_seq;
+            }
+            if (__builtin_expect(i + 1u < cnt, 1)) {
+                const uint64_t next_pi = se64_mf_ld64(arr + (uint64_t)(i + 1u) * 8u, 0);
+                if (next_pi) __builtin_prefetch((const void *)(uintptr_t)(next_pi + 0xe0u), 0, 3);
             }
             const uint64_t pi = se64_mf_ld64(arr + (uint64_t)i * 8u, 0);
             if (!pi) continue;
             const uint32_t pf4 = se64_mf_ld32(pi + 0xf4u, 0);
             if (skip_bit0 && (pf4 & 1u) != 0u) continue;
-            if (se64_mf_ld32(pi + 0xf0u, 0) == 0u && !(pf4 & 0x800u)) continue;
+            const uint32_t rad_u = se64_mf_ld32(pi + 0xf0u, 0);
+            if (rad_u == 0u && !(pf4 & 0x800u)) continue;
+            if (__builtin_expect(W.fast_noncf != 0u && (pf4 & 0x1800u) == 0u, 1)) {
+                if (__builtin_expect((++W.nodes_visited & 63u) == 0u, 0)) se64_mnfix_tick_repoll64(W.C);
+                uint32_t child_mask = cur_mask;
+                const uint32_t am = cur_mask & 0x3fu;
+                if (am != 0u) {
+                    uint32_t ge6 = 0u;
+                    if (!se64_mf_cull_walk0_frustum6_vis(&W, pi + 0xe4u, rad_u, am, &ge6)) {
+                        if (W.flag_11d != 0u && (pf4 & UINT32_C(0x04000000)))
+                            se64_mf_st32(pi + 0xf4u, pf4 & UINT32_C(0xfbffffff), 0);
+                        continue;
+                    }
+                    if (W.upd_planes != 0u) child_mask &= ~(am & ge6);
+                }
+                const uint64_t vt = se64_mf_ld64(pi, 0);
+                if (__builtin_expect(!vt || se64_mf_wraps64(vt, 0x1a8u), 0)) { rc = SE_TARGET; se64_mf_tls_cull_w64 = prev_w; goto out_err; }
+                const uint64_t vfn = se64_mf_ld64(vt + 0x1a0u, 0);
+                if (__builtin_expect(se64_mf_cull_walk0_leaf_fast_vfn(&W, pi, UINT32_C(0xffffffff), vfn), 1)) {
+                    if (W.flag_11d != 0u) {
+                        const uint32_t f_now = se64_mf_ld32(pi + 0xf4u, 0);
+                        if (!(f_now & UINT32_C(0x04000000)))
+                            se64_mf_st32(pi + 0xf4u, f_now | UINT32_C(0x04000000), 0);
+                    }
+                    continue;
+                }
+                if (child_mask != cur_mask) se64_mf_st32(self + 0x9cu, child_mask, 0);
+                if (vfn == SE64_MF_NINODE_ONVIS_ADDR)
+                    rc = se64_mf_cull_walk0_ninode_children(&W, pi, UINT32_C(0xffffffff), 0u);
+                else if (vfn == SE64_MF_BSFADE_ONVIS_ADDR)
+                    rc = se64_mf_cull_walk0_bsfade(&W, pi, UINT32_C(0xffffffff), am ? UINT64_C(0x140d41a03) : UINT64_C(0x140e2a051), 0u, vt);
+                else
+                    rc = se64_mf_cull_walk0_onvis_vfn(&W, pi, UINT32_C(0xffffffff), am ? UINT64_C(0x140d41a03) : UINT64_C(0x140e2a051), 0u, vt, vfn);
+                if (__builtin_expect(rc != 0, 0)) {
+                    if (child_mask != cur_mask) se64_mf_st32(self + 0x9cu, cur_mask, 0);
+                    se64_mf_tls_cull_w64 = prev_w;
+                    goto out_err;
+                }
+                if (W.flag_11d != 0u) {
+                    const uint32_t f_now = se64_mf_ld32(pi + 0xf4u, 0);
+                    if (!(f_now & UINT32_C(0x04000000)))
+                        se64_mf_st32(pi + 0xf4u, f_now | UINT32_C(0x04000000), 0);
+                }
+                if (child_mask != cur_mask) se64_mf_st32(self + 0x9cu, cur_mask, 0);
+                continue;
+            }
             if (__builtin_expect(W.proc_vfn == SE64_MF_BSCULL_PROCESS_ADDR, 1)) {
                 rc = se64_mf_cull_walk0_process2(&W, pi, UINT32_C(0xffffffff), 0u);
             } else if (W.proc_vfn == UINT64_C(0x140d41930)) {
@@ -18919,6 +19550,577 @@ SE64_MF_INL int se64_mf_bsfade_onvis64(
     return se64_mf_bsfade_onvis_at64(
         C, 0, SE64_MF_BSFADE_ENABLE_ADDR, UINT64_C(0x14332b624), UINT64_C(0x142033e70),
         update_dist_fn, ninode_fn);
+}
+
+/* ============================================================================
+ * Wave 77 (mn73):
+ *   - K101: 0x140e46200 (214B, u58) Present + 61fps limiter wrapper:
+ *           When SE64_PRESENT_FPS_CAP is active in [1..60] (shipped default 60),
+ *           bypass Skyrim's redundant pre-Present 16.393ms Sleep(0) double-limiter
+ *           (which added +0.27ms Present + ~0.28ms limsleep overshoot = 16.95ms / 59.0fps)
+ *           so SE64_PRESENT_FPS_CAP paces directly on its exact 16.666666ms absolute grid!
+ *           Opt-out: SE64_SKIP_GUEST_LIMITER=0 or unset/cap>60 -> exact original path.
+ *   - K102: 0x1414f2a40 (603B, u87) BSBatchRenderer::GeometryGroup::Render with MultiBatch!
+ * ============================================================================ */
+static __attribute__((noinline, cold)) int se64_mf_present_pacer_enabled_slow64(void) {
+    const char *skip = getenv("SE64_SKIP_GUEST_LIMITER");
+    if (skip && skip[0] == '0' && skip[1] == '\0') return 0;
+    const char *s = getenv("SE64_PRESENT_FPS_CAP");
+    if (!s || !*s || s[0] == '0') return 0;
+    unsigned v = 0u;
+    for (const char *p = s; *p; ++p) {
+        if (*p < '0' || *p > '9' || (p - s) >= 3) return 0;
+        v = v * 10u + (unsigned)(*p - '0');
+    }
+    if (v < 1u || v > 60u) return 0;
+    fprintf(stderr, "nt64 mnfix present_pacer64 active (cap=%u, guest 61fps double-limiter bypassed)\n", v);
+    return 1;
+}
+
+static inline int se64_mf_present_pacer_active64(void) {
+    static int cached = -1;
+    int v = __atomic_load_n(&cached, __ATOMIC_RELAXED);
+    if (__builtin_expect(v < 0, 0)) {
+        v = se64_mf_present_pacer_enabled_slow64();
+        __atomic_store_n(&cached, v, __ATOMIC_RELAXED);
+    }
+    return v;
+}
+
+#define SE64_MF_UI_SLOT_ADDR      UINT64_C(0x1420f7e00)
+#define SE64_MF_HUDMENU_VTBL      UINT64_C(0x1418f9230)
+#define SE64_MF_LOADINGMENU_VTBL  UINT64_C(0x1418fb7f0)
+
+SE64_MF_INL int se64_mf_present_pacer_at64(
+    SeCpu *C,
+    uint64_t ui_slot_va,
+    uint64_t lock_flag_va, uint64_t rend_data_va, uint64_t disp_cfg_va,
+    uint64_t last_qpc_va, uint64_t frame_cnt_va, uint64_t clear_flag_va,
+    SeMfNtFn64 pre_fn, SeMfNtFn64 qpc_fn, SeMfNtFn64 post_tail_fn,
+    SeMfLookupFn64 lookup_fn, SeMfBridgeCallFn64 bridge_call) {
+    if (__builtin_expect(!C || C->error || !ui_slot_va || !pre_fn || !qpc_fn || !post_tail_fn ||
+                         !lookup_fn || !bridge_call, 0))
+        return -1;
+    const uint64_t rsp0 = C->r[4];
+    if (__builtin_expect(!rsp0 || rsp0 < UINT64_C(0x100) || se64_mf_wraps64(rsp0, 8u), 0))
+        return -1;
+    se64_mf_fence_acq(0);
+
+    /* Wave 78 boot/load guard: only bypass Skyrim's 61fps double-limiter during active
+     * in-world gameplay (HUDMenu on UI::menuStack AND LoadingMenu absent). During early
+     * 260-plugin boot, MainMenu, and LoadingMenu, decline (-1) to run verbatim nt_140e46200_orig
+     * so DataHandler / background loads keep exact fast boot (73s) & load (33s) timing! */
+    const uint64_t ui = se64_mf_ld64(ui_slot_va, 0);
+    if (__builtin_expect(!ui || se64_mf_wraps64(ui, 0x128u), 0)) return -1;
+    const uint32_t mcnt = se64_mf_ld32(ui + 0x120u, 0);
+    const uint64_t mdata = se64_mf_ld64(ui + 0x110u, 0);
+    if (__builtin_expect(!mcnt || mcnt > 64u || !mdata || se64_mf_wraps64(mdata, (uint64_t)mcnt * 8u), 0))
+        return -1;
+    int has_hud = 0;
+    for (uint32_t i = 0u; i < mcnt; ++i) {
+        const uint64_t m = se64_mf_ld64(mdata + (uint64_t)i * 8u, 0);
+        if (!m || se64_mf_wraps64(m, 8u)) continue;
+        const uint64_t mvt = se64_mf_ld64(m, 0);
+        if (mvt == SE64_MF_LOADINGMENU_VTBL) return -1;
+        if (mvt == SE64_MF_HUDMENU_VTBL) has_hud = 1;
+    }
+    if (__builtin_expect(!has_hud, 0)) return -1;
+
+    const uint64_t rsp_sub = rsp0 - 0x48u;
+    const uint64_t call_rsp = rsp_sub - 8u;
+    int rc;
+
+    /* 1. nt_141529180(1) */
+    se64_mf_st64(call_rsp, UINT64_C(0x140e4620e), 0);
+    C->r[1] = 1u;
+    C->r[4] = call_rsp;
+    rc = pre_fn(C);
+    if (__builtin_expect(rc != 0 || C->rip != UINT64_C(0x140e4620e), 0))
+        return rc ? rc : SE_TARGET;
+
+    /* 2. IDXGISwapChain::Present(sync_interval, 0) — SE64_PRESENT_FPS_CAP paces here! */
+    const uint64_t rd = se64_mf_ld64(rend_data_va, 0);
+    const uint64_t dc = se64_mf_ld64(disp_cfg_va, 0);
+    if (__builtin_expect(!rd || !dc || se64_mf_wraps64(rd, 0x20u) || se64_mf_wraps64(dc, 0x34u), 0))
+        return SE_MEMORY;
+    const uint64_t sc = se64_mf_ld64(rd + 0x18u, 0);
+    if (__builtin_expect(!sc || se64_mf_wraps64(sc, 8u), 0)) return SE_MEMORY;
+    const uint64_t vt = se64_mf_ld64(sc, 0);
+    if (__builtin_expect(!vt || se64_mf_wraps64(vt, 0x48u), 0)) return SE_MEMORY;
+    const uint32_t sync_int = se64_mf_ld32(dc + 0x30u, 0);
+    const uint64_t present_fn = se64_mf_ld64(vt + 0x40u, 0);
+
+    C->r[0] = dc;
+    C->r[1] = sc;
+    C->r[2] = (uint64_t)sync_int;
+    C->r[8] = 0u;
+    C->r[9] = vt;
+    rc = se64_mf_call_target64(C, present_fn, UINT64_C(0x140e462a6), UINT64_C(0x140e462a2),
+                               rsp_sub, lookup_fn, bridge_call, 0);
+    if (__builtin_expect(rc != 0, 0)) return rc;
+
+    /* 3. Update last_qpc if bLockFramerate != 0 */
+    if (se64_mf_ld8(lock_flag_va, 0) != 0u) {
+        se64_mf_st64(call_rsp, UINT64_C(0x140e462b4), 0);
+        C->r[4] = call_rsp;
+        rc = qpc_fn(C);
+        if (__builtin_expect(rc != 0 || C->rip != UINT64_C(0x140e462b4), 0))
+            return rc ? rc : SE_TARGET;
+        se64_mf_st64(last_qpc_va, C->r[0], 0);
+    }
+
+    /* 4. ++frame_counter; clear_flag = 0; tail-call nt_141529130(1) */
+    se64_mf_st32(frame_cnt_va, se64_mf_ld32(frame_cnt_va, 0) + 1u, 0);
+    se64_mf_st8(clear_flag_va, 0u, 0);
+    C->r[1] = 1u;
+    C->r[4] = rsp0;
+    se64_mf_fence_rel(0);
+    return post_tail_fn(C);
+}
+
+SE64_MF_INL int se64_mf_present_pacer64(
+    SeCpu *C, int mode,
+    SeMfNtFn64 pre_fn, SeMfNtFn64 qpc_fn, SeMfNtFn64 post_tail_fn,
+    SeMfLookupFn64 lookup_fn, SeMfBridgeCallFn64 bridge_call) {
+    if (__builtin_expect(mode != 2 || !se64_mf_present_pacer_active64(), 0))
+        return -1;
+    return se64_mf_present_pacer_at64(
+        C, SE64_MF_UI_SLOT_ADDR,
+        UINT64_C(0x14202c170), UINT64_C(0x143287e18), UINT64_C(0x143287e08),
+        UINT64_C(0x14328c3f8), UINT64_C(0x14328e06c), UINT64_C(0x14328e074),
+        pre_fn, qpc_fn, post_tail_fn, lookup_fn, bridge_call);
+}
+
+/* ---- K102: 0x1414f2a40 (u87, 603B) BSBatchRenderer::GeometryGroup::Render (MultiBatch!) ----
+ * Replaces standalone nt_1414f2a40 -> nt_1414f4e30 per-pass dispatch with the exact same
+ * SeMfMultiBatch64 + se64_mf_renderpass_render_step64 loop used by nt_1414f4a30! */
+#define SE64_MF_GG_FREELIST_HEAD_ADDR UINT64_C(0x1435eb3c0)
+#define SE64_MF_GG_FREELIST_LOCK_ADDR UINT64_C(0x1435eb3c8)
+
+SE64_MF_INL int se64_mf_geom_group_render_fused_at64(
+    SeCpu *C,
+    uint64_t dirty0_va, uint64_t bc0c_va, uint64_t rend_ctx_va,
+    uint64_t cur_sh_va, uint64_t cur_en_va, uint64_t cur_mat_va,
+    uint64_t pass_enum_va, uint64_t altest_glb_va, uint64_t skip_shader_va,
+    uint64_t tls_idx_va, uint64_t fl_head_va, uint64_t fl_lock_va,
+    SeMfNtFn64 render_fn, SeMfNtFn64 lock_fn, SeMfNtFn64 get_tid_imp,
+    SeMfNtFn64 setup_wrap_fn, SeMfNtFn64 draw_fn,
+    SeMfNtFn64 lsh_mat_fn, SeMfNtFn64 lsh_geom_fn, SeMfNtFn64 lsh_rest_fn,
+    SeMfNtFn64 ush_mat_fn, SeMfNtFn64 ush_geom_fn, SeMfNtFn64 ush_rest_fn,
+    SeMfNtFn64 wvscb_geom_fn,
+    SeMfNtFn64 commit_fn, SeMfNtFn64 inv_fn, SeMfNtFn64 ptlights_fn, SeMfNtFn64 shadmask_fn,
+    SeMfNtFn64 usg_sm_tex_fn, SeMfNtFn64 usg_sm_cb_fn,
+    SeMfLookupFn64 lookup_fn, SeMfBridgeCallFn64 bridge_call) {
+    if (__builtin_expect(!C || C->error || !render_fn || !lock_fn || !setup_wrap_fn || !draw_fn ||
+                         !commit_fn || !lsh_mat_fn || !lsh_geom_fn || !lsh_rest_fn ||
+                         !ush_mat_fn || !ush_geom_fn || !ush_rest_fn || !wvscb_geom_fn ||
+                         !inv_fn || !ptlights_fn || !shadmask_fn || !lookup_fn || !bridge_call, 0))
+        return -1;
+    const uint64_t r15 = C->r[1], rsp0 = C->r[4];
+    const uint32_t flags = (uint32_t)C->r[2];
+    if (__builtin_expect(!r15 || !rsp0 || rsp0 < UINT64_C(0x3200) ||
+                         se64_mf_wraps64(r15, 0x28u) || se64_mf_wraps64(rsp0, 8u), 0))
+        return -1;
+    /* Only accelerate the hot non-sorted pass-list path (byte[+0x26]&1 == 0 && head != NULL). */
+    if (__builtin_expect((se64_mf_ld8(r15 + 0x26u, 0) & 1u) != 0u, 0)) return -1;
+    uint64_t pass = se64_mf_ld64(r15 + 0x08u, 0);
+    if (__builtin_expect(pass == 0u, 0)) return -1;
+    se64_mf_fence_acq(0);
+
+    /* Original prologue: push r6,r7,r12,r14,r15 (0x28) + sub rsp, 0x30 => rsp_sub = rsp0 - 0x58. */
+    const uint64_t rsp_sub = rsp0 - 0x58u;
+    const uint64_t call_rsp = rsp_sub - 8u;
+    const uint64_t sv_r3 = C->r[3], sv_r5 = C->r[5], sv_r6 = C->r[6], sv_r7 = C->r[7];
+    const uint64_t sv_r12 = C->r[12], sv_r14 = C->r[14], sv_r15 = C->r[15];
+    int rc = 0;
+
+    /* Pre-loop EndPass on current shader */
+    {
+        const uint64_t cur_sh = se64_mf_ld64(cur_sh_va, 0);
+        if (cur_sh != 0u) {
+            const uint64_t svt = se64_mf_ld64(cur_sh, 0);
+            const uint64_t vfn = se64_mf_ld64(svt + 0x18u, 0);
+            if (!se64_mf_is_ret_leaf64(vfn, 0)) {
+                C->r[0] = svt; C->r[1] = cur_sh; C->r[2] = (uint64_t)se64_mf_ld32(cur_en_va, 0);
+                rc = se64_mf_call_target64(C, vfn, UINT64_C(0x1414f2a94), UINT64_C(0x1414f2a91),
+                                           rsp_sub, lookup_fn, bridge_call, 0);
+                if (__builtin_expect(rc != 0, 0)) goto restore_err;
+            }
+        }
+        se64_mf_st64(cur_sh_va, 0u, 0);
+        se64_mf_st32(cur_en_va, 0u, 0);
+        se64_mf_st64(cur_mat_va, 0u, 0);
+    }
+
+    /* Hoist TLS slot & MultiBatch arena once for the whole GeometryGroup */
+    uint64_t tls_slot = 0u;
+    const uint64_t pass_rsp_sub = call_rsp - 0xa8u;
+    {
+        const uint64_t gs = C->gs_base;
+        if (__builtin_expect(gs && !se64_mf_wraps64(gs, 0x60u), 1)) {
+            const uint32_t tls_idx = se64_mf_ld32(tls_idx_va, 0);
+            const uint64_t tls_arr = se64_mf_ld64(gs + 0x58u, 0);
+            const uint64_t tls_ent = tls_arr + (uint64_t)tls_idx * 8u;
+            if (__builtin_expect(tls_arr && tls_idx <= 0x1000u && !se64_mf_wraps64(tls_ent, 8u), 1)) {
+                const uint64_t tls_base = se64_mf_ld64(tls_ent, 0);
+                if (__builtin_expect(tls_base && !se64_mf_wraps64(tls_base, 0x770u), 1)) {
+                    const uint64_t ts = tls_base + 0x768u;
+                    if (__builtin_expect(!se64_mf_overlap64(ts, 4u, call_rsp, 8u), 1))
+                        tls_slot = ts;
+                }
+            }
+        }
+    }
+
+    uint64_t zero_va = 0u;
+    uint64_t pass_rsp_eff = pass_rsp_sub;
+    SeMfMultiBatch64 mb;
+    SeMfMultiBatch64 *mb_ptr = NULL;
+    if (__builtin_expect(tls_slot != 0u && pass_rsp_sub >= UINT64_C(0x3000) && (pass_rsp_sub & 15u) == 0u, 1)) {
+        zero_va = (pass_rsp_sub - UINT64_C(0x10)) & ~UINT64_C(15);
+        mb.ops_va = (zero_va - (uint64_t)SE64_MF_MB_MAX_OPS * sizeof(SeMfDdBatchOp64)) & ~UINT64_C(15);
+        mb.stage_base = (mb.ops_va - (uint64_t)SE64_MF_MB_STAGE_CAP) & ~UINT64_C(15);
+        mb.stage_cap = SE64_MF_MB_STAGE_CAP;
+        mb.stage_used = 0u;
+        mb.nops = 0u;
+        mb.ctx = 0u;
+        se64_mf_mb_init_cache64(C, rend_ctx_va, &mb);
+        pass_rsp_eff = mb.stage_base - UINT64_C(0x80);
+        mb_ptr = &mb;
+    }
+
+    const uint32_t no_cull_upd = flags & 0x108u;
+    pass = se64_mf_ld64(r15 + 0x08u, 0);
+    while (pass != 0u) {
+        const uint64_t next_pass = se64_mf_ld64(pass + 0x30u, 0);
+        if (__builtin_expect(next_pass != 0u, 1)) __builtin_prefetch((const void *)(uintptr_t)next_pass, 0, 3);
+        const uint32_t pass_enum = se64_mf_ld32(pass + 0x18u, 0);
+        const uint64_t geom = se64_mf_ld64(pass + 0x10u, 0);
+        if (__builtin_expect(geom != 0u, 1)) {
+            if (!no_cull_upd) {
+                const uint64_t prop = se64_mf_ld64(pass + 0x08u, 0);
+                const uint32_t want_cull = (se64_mf_ld64(prop + 0x38u, 0) & UINT64_C(0x1000000000)) ? 0u : 1u;
+                if (se64_mf_ld32(bc0c_va, 0) != want_cull) {
+                    se64_mf_st32(bc0c_va, want_cull, 0);
+                    se64_mf_st32(dirty0_va, se64_mf_ld32(dirty0_va, 0) | 0x20u, 0);
+                }
+            }
+            const uint64_t al_prop = se64_mf_ld64(geom + 0x120u, 0);
+            const uint8_t alpha_test = (al_prop && (((se64_mf_ld16(al_prop + 0x30u, 0) >> 9) & 1u) != 0u)) ? 1u : 0u;
+            int step_rc = -1;
+            if (__builtin_expect(tls_slot != 0u && (pass_rsp_sub & 15u) == 0u && !se64_mf_wraps64(pass, 0x38u), 1)) {
+                step_rc = se64_mf_renderpass_render_step64(
+                    C, pass, pass_enum, alpha_test, flags, pass_rsp_eff, tls_slot,
+                    cur_sh_va, cur_en_va, cur_mat_va, pass_enum_va, altest_glb_va, skip_shader_va,
+                    setup_wrap_fn, draw_fn, lsh_mat_fn, lsh_geom_fn, lsh_rest_fn,
+                    ush_mat_fn, ush_geom_fn, ush_rest_fn, wvscb_geom_fn,
+                    commit_fn, inv_fn, ptlights_fn, shadmask_fn, usg_sm_tex_fn, usg_sm_cb_fn,
+                    lookup_fn, bridge_call, mb_ptr, zero_va);
+            }
+            if (__builtin_expect(step_rc != 0, 0)) {
+                if (__builtin_expect(step_rc > 0, 0)) { rc = step_rc; goto restore_err; }
+                if (mb_ptr != NULL && mb_ptr->nops > 0u) {
+                    rc = se64_mf_multibatch_flush64(C, rend_ctx_va, pass_rsp_eff, mb_ptr, bridge_call);
+                    if (__builtin_expect(rc != 0, 0)) goto restore_err;
+                }
+                se64_mf_st64(call_rsp, UINT64_C(0x1414f2b42), 0);
+                C->r[1] = pass;
+                C->r[2] = (uint64_t)pass_enum;
+                C->r[4] = call_rsp;
+                C->r[8] = (uint64_t)alpha_test;
+                C->r[9] = (uint64_t)flags;
+                rc = render_fn(C);
+                if (__builtin_expect(rc != 0 || C->rip != UINT64_C(0x1414f2b42), 0)) {
+                    rc = rc ? rc : SE_TARGET;
+                    goto restore_err;
+                }
+                if (mb_ptr != NULL) se64_mf_mb_init_cache64(C, rend_ctx_va, mb_ptr);
+            }
+        }
+        pass = se64_mf_ld64(pass + 0x30u, 0);
+    }
+
+    if (mb_ptr != NULL && mb_ptr->nops > 0u) {
+        rc = se64_mf_multibatch_flush64(C, rend_ctx_va, pass_rsp_eff, mb_ptr, bridge_call);
+        if (__builtin_expect(rc != 0, 0)) goto restore_err;
+    }
+
+    if (!no_cull_upd && se64_mf_ld32(bc0c_va, 0) != 1u) {
+        se64_mf_st32(bc0c_va, 1u, 0);
+        se64_mf_st32(dirty0_va, se64_mf_ld32(dirty0_va, 0) | 0x20u, 0);
+    }
+
+    se64_mf_st64(r15 + 0x08u, 0u, 0);
+    se64_mf_st64(r15 + 0x10u, 0u, 0);
+
+    {
+        const uint64_t cur_sh = se64_mf_ld64(cur_sh_va, 0);
+        if (cur_sh != 0u) {
+            const uint64_t svt = se64_mf_ld64(cur_sh, 0);
+            const uint64_t vfn = se64_mf_ld64(svt + 0x18u, 0);
+            if (!se64_mf_is_ret_leaf64(vfn, 0)) {
+                C->r[0] = svt; C->r[1] = cur_sh; C->r[2] = (uint64_t)se64_mf_ld32(cur_en_va, 0);
+                rc = se64_mf_call_target64(C, vfn, UINT64_C(0x1414f2b89), UINT64_C(0x1414f2b86),
+                                           rsp_sub, lookup_fn, bridge_call, 0);
+                if (__builtin_expect(rc != 0, 0)) goto restore_err;
+            }
+        }
+        se64_mf_st64(cur_sh_va, 0u, 0);
+        se64_mf_st32(cur_en_va, 0u, 0);
+        se64_mf_st64(cur_mat_va, 0u, 0);
+    }
+
+    /* Post-loop L_1414f2bc0: free queued extra nodes & reset count */
+    {
+        const uint64_t r6 = se64_mf_ld64(r15, 0);
+        if (r6 == 0u) {
+            se64_mf_st16(r15 + 0x24u, 0u, 0);
+        } else if (se64_mf_ld8(r6 + 0x6cu, 0) != 0u) {
+            uint64_t node = se64_mf_ld64(r6 + 0x60u, 0);
+            if (node != 0u) {
+                if (__builtin_expect(tls_slot == 0u, 0)) { rc = SE_MEMORY; goto restore_err; }
+                const uint64_t lock_out_va = rsp_sub + 0x60u;
+                while (node != 0u) {
+                    const uint64_t nxt = se64_mf_ld64(node + 0x08u, 0);
+                    se64_mf_st64(node + 0x08u, 0u, 0);
+                    const uint64_t head_node = se64_mf_ld64(r6 + 0x60u, 0);
+                    const uint32_t old_t = se64_mf_ld32(tls_slot, 0);
+                    se64_mf_st32(tls_slot, 0x20u, 0);
+                    se64_mf_st64(call_rsp, UINT64_C(0x1414f2c29), 0);
+                    C->r[1] = lock_out_va;
+                    C->r[2] = fl_lock_va;
+                    C->r[4] = call_rsp;
+                    rc = lock_fn(C);
+                    if (__builtin_expect(rc != 0 || C->rip != UINT64_C(0x1414f2c29), 0)) {
+                        rc = rc ? rc : SE_TARGET;
+                        goto restore_err;
+                    }
+                    const uint64_t cur_fl = se64_mf_ld64(fl_head_va, 0);
+                    se64_mf_st64(head_node + 0x08u, cur_fl, 0);
+                    se64_mf_st64(fl_head_va, head_node, 0);
+                    const uint64_t lk = se64_mf_ld64(lock_out_va, 0);
+                    if (lk != 0u) {
+                        __atomic_thread_fence(__ATOMIC_ACQ_REL);
+                        rc = se64_mf_call_imp64(C, rsp_sub, UINT64_C(0x1414f2c48), UINT64_C(0x1414f2c4e),
+                                                get_tid_imp, UINT64_C(0x7001000840), bridge_call);
+                        if (__builtin_expect(rc != 0, 0)) goto restore_err;
+                        const uint32_t tid = (uint32_t)C->r[0];
+                        if (se64_mf_ld32(lk, 0) == tid) {
+                            if (se64_mf_ld32(lk + 4u, 0) == 1u) {
+                                se64_mf_st32(lk, 0u, 0);
+                                __atomic_thread_fence(__ATOMIC_RELEASE);
+                                uint32_t exp = 1u;
+                                (void)__atomic_compare_exchange_n((uint32_t *)(uintptr_t)(lk + 4u),
+                                                                  &exp, 0u, 0, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST);
+                            } else {
+                                __atomic_fetch_add((uint32_t *)(uintptr_t)(lk + 4u), UINT32_MAX, __ATOMIC_SEQ_CST);
+                            }
+                        }
+                    }
+                    se64_mf_st32(tls_slot, old_t, 0);
+                    se64_mf_st64(r6 + 0x60u, nxt, 0);
+                    node = nxt;
+                }
+            }
+            se64_mf_st32(r6 + 0x58u, 0u, 0);
+            se64_mf_st16(r15 + 0x24u, 0u, 0);
+        }
+    }
+
+    C->r[3] = sv_r3; C->r[5] = sv_r5; C->r[6] = sv_r6; C->r[7] = sv_r7;
+    C->r[12] = sv_r12; C->r[14] = sv_r14; C->r[15] = sv_r15;
+    se64_mf_fence_rel(0);
+    return se64_mf_finish(C, rsp0, 0);
+
+restore_err:
+    C->r[3] = sv_r3; C->r[5] = sv_r5; C->r[6] = sv_r6; C->r[7] = sv_r7;
+    C->r[12] = sv_r12; C->r[14] = sv_r14; C->r[15] = sv_r15;
+    return rc;
+}
+
+SE64_MF_INL int se64_mf_geom_group_render_fused64(
+    SeCpu *C, int mode,
+    SeMfNtFn64 render_fn, SeMfNtFn64 lock_fn, SeMfNtFn64 get_tid_imp,
+    SeMfNtFn64 setup_wrap_fn, SeMfNtFn64 draw_fn,
+    SeMfNtFn64 lsh_mat_fn, SeMfNtFn64 lsh_geom_fn, SeMfNtFn64 lsh_rest_fn,
+    SeMfNtFn64 ush_mat_fn, SeMfNtFn64 ush_geom_fn, SeMfNtFn64 ush_rest_fn,
+    SeMfNtFn64 wvscb_geom_fn,
+    SeMfNtFn64 commit_fn, SeMfNtFn64 inv_fn, SeMfNtFn64 ptlights_fn, SeMfNtFn64 shadmask_fn,
+    SeMfNtFn64 usg_sm_tex_fn, SeMfNtFn64 usg_sm_cb_fn,
+    SeMfLookupFn64 lookup_fn, SeMfBridgeCallFn64 bridge_call) {
+    if (__builtin_expect(mode != 2, 0)) return -1;
+    return se64_mf_geom_group_render_fused_at64(
+        C, SE64_MF_REND_DIRTY0_ADDR, SE64_MF_REND_RS_B_ADDR, SE64_MF_REND_CTX_ADDR,
+        SE64_MF_RP_CUR_SHADER_ADDR, SE64_MF_RP_CUR_ENUM_ADDR, SE64_MF_RP_CUR_MAT_ADDR,
+        SE64_MF_RP_PASS_ENUM_ADDR, SE64_MF_RP_ALTEST_GLB_ADDR, SE64_MF_RP_SKIP_SHADER_ADDR,
+        SE64_MF_TLS_INDEX_ADDR, SE64_MF_GG_FREELIST_HEAD_ADDR, SE64_MF_GG_FREELIST_LOCK_ADDR,
+        render_fn, lock_fn, get_tid_imp,
+        setup_wrap_fn, draw_fn, lsh_mat_fn, lsh_geom_fn, lsh_rest_fn,
+        ush_mat_fn, ush_geom_fn, ush_rest_fn, wvscb_geom_fn,
+        commit_fn, inv_fn, ptlights_fn, shadmask_fn, usg_sm_tex_fn, usg_sm_cb_fn,
+        lookup_fn, bridge_call);
+}
+
+/* ============================================================================
+ * Wave 78 (mn74): K103 0x1414cfa40 (302B, u86, 0.93% Main)
+ * Recursive scene-graph translation/prev-translation shift + bound-invalidating walk!
+ * Exact IEEE-754 scalar float additions + 16-entry direct-mapped vtable cache for
+ * AsNode (+0x18) / AsGeometry (+0x38) with exact fallback on unknown vtables or depth>=64.
+ * ============================================================================ */
+typedef struct {
+    uint64_t vt;
+    uint8_t  kind; /* 0 = empty, 1 = AsNode(obj)==obj, 2 = AsGeometry(obj)==obj, 3 = neither */
+} SeMfShiftVtEnt64;
+
+typedef struct {
+    SeCpu *C;
+    uint64_t vec1_va;
+    uint64_t vec2_va;
+    float v1x, v1y, v1z;
+    float v2x, v2y, v2z;
+    uint64_t rsp_sub;
+    SeMfLookupFn64 lookup_fn;
+    SeMfBridgeCallFn64 bridge_call;
+    SeMfShiftVtEnt64 vtc[16];
+} SeMfShiftCtx64;
+
+static __attribute__((noinline)) int se64_mf_shift_node_tree_rec64(
+    SeMfShiftCtx64 *S, uint64_t obj, unsigned depth) {
+    if (!obj) return 0;
+    if (__builtin_expect(depth >= 64u || se64_mf_wraps64(obj, 0x128u), 0))
+        return SE_MEMORY;
+
+    /* Exact IEEE-754 scalar float adds matching 0x1414cfa58..0x1414cfae8 */
+    const float ax = S->v1x + se64_mf_f32(se64_mf_ld32(obj + 0xa0u, 0));
+    const float ay = se64_mf_f32(se64_mf_ld32(obj + 0xa4u, 0)) + S->v1y;
+    const float az = se64_mf_f32(se64_mf_ld32(obj + 0xa8u, 0)) + S->v1z;
+    se64_mf_st32(obj + 0xa0u, se64_mf_u32(ax), 0);
+    se64_mf_st32(obj + 0xa4u, se64_mf_u32(ay), 0);
+    se64_mf_st32(obj + 0xa8u, se64_mf_u32(az), 0);
+
+    const float dx = se64_mf_f32(se64_mf_ld32(obj + 0xd4u, 0)) + S->v2x;
+    const float dy = se64_mf_f32(se64_mf_ld32(obj + 0xd8u, 0)) + S->v2y;
+    const float dz = se64_mf_f32(se64_mf_ld32(obj + 0xdcu, 0)) + S->v2z;
+    se64_mf_st32(obj + 0xd4u, se64_mf_u32(dx), 0);
+    se64_mf_st32(obj + 0xd8u, se64_mf_u32(dy), 0);
+    se64_mf_st32(obj + 0xdcu, se64_mf_u32(dz), 0);
+
+    const uint64_t vt = se64_mf_ld64(obj, 0);
+    if (__builtin_expect(!vt || se64_mf_wraps64(vt, 0x40u), 0)) return SE_MEMORY;
+
+    SeMfShiftVtEnt64 *const ent = &S->vtc[(unsigned)(((vt >> 4) ^ (vt >> 9)) & 15u)];
+    uint64_t node = 0u;
+    uint64_t geom = 0u;
+    if (__builtin_expect(ent->vt == vt && ent->kind != 0u, 1)) {
+        if (ent->kind == 1u) node = obj;
+        else if (ent->kind == 2u) geom = obj;
+    } else {
+        uint64_t n_out = 0u;
+        if (__builtin_expect(se64_mf_vtable_cast64(obj, 0x18u, &n_out, 0), 1)) {
+            if (n_out == obj) {
+                ent->vt = vt; ent->kind = 1u;
+                node = obj;
+            } else if (n_out == 0u) {
+                uint64_t g_out = 0u;
+                if (__builtin_expect(se64_mf_vtable_cast64(obj, 0x38u, &g_out, 0), 1)) {
+                    ent->vt = vt;
+                    ent->kind = (g_out == obj) ? 2u : (g_out == 0u ? 3u : 0u);
+                    geom = g_out;
+                } else {
+                    SeCpu *const C = S->C;
+                    C->r[0] = vt; C->r[1] = obj;
+                    const int rc = se64_mf_call_target64(C, se64_mf_ld64(vt + 0x38u, 0),
+                                                         UINT64_C(0x1414cfb40), UINT64_C(0x1414cfb3d),
+                                                         S->rsp_sub, S->lookup_fn, S->bridge_call, 0);
+                    if (__builtin_expect(rc != 0, 0)) return rc;
+                    geom = C->r[0];
+                }
+            } else {
+                node = n_out;
+            }
+        } else {
+            SeCpu *const C = S->C;
+            C->r[0] = vt; C->r[1] = obj;
+            int rc = se64_mf_call_target64(C, se64_mf_ld64(vt + 0x18u, 0),
+                                           UINT64_C(0x1414cfaeb), UINT64_C(0x1414cfae8),
+                                           S->rsp_sub, S->lookup_fn, S->bridge_call, 0);
+            if (__builtin_expect(rc != 0, 0)) return rc;
+            node = C->r[0];
+            if (!node) {
+                const uint64_t vt2 = se64_mf_ld64(obj, 0);
+                C->r[0] = vt2; C->r[1] = obj;
+                rc = se64_mf_call_target64(C, se64_mf_ld64(vt2 + 0x38u, 0),
+                                           UINT64_C(0x1414cfb40), UINT64_C(0x1414cfb3d),
+                                           S->rsp_sub, S->lookup_fn, S->bridge_call, 0);
+                if (__builtin_expect(rc != 0, 0)) return rc;
+                geom = C->r[0];
+            }
+        }
+    }
+
+    if (node != 0u) {
+        se64_mf_st32(obj + 0xf4u, se64_mf_ld32(obj + 0xf4u, 0) | 0x800u, 0);
+        se64_mf_st32(obj + 0xf0u, UINT32_C(0x3f800000), 0);
+        uint32_t nch = (uint32_t)se64_mf_ld16(node + 0x122u, 0);
+        for (uint32_t i = 0u; i < nch; ++i) {
+            const uint64_t arr = se64_mf_ld64(node + 0x118u, 0);
+            const uint64_t child = se64_mf_ld64(arr + (uint64_t)i * 8u, 0);
+            if (child != 0u) {
+                const int rc = se64_mf_shift_node_tree_rec64(S, child, depth + 1u);
+                if (__builtin_expect(rc != 0, 0)) return rc;
+            }
+            nch = (uint32_t)se64_mf_ld16(node + 0x122u, 0);
+        }
+    } else if (geom != 0u) {
+        se64_mf_st32(obj + 0xf4u, se64_mf_ld32(obj + 0xf4u, 0) | 0x800u, 0);
+        se64_mf_st32(obj + 0xf0u, UINT32_C(0x3f800000), 0);
+    }
+    return 0;
+}
+
+SE64_MF_INL int se64_mf_shift_node_tree_at64(
+    SeCpu *C, SeMfLookupFn64 lookup_fn, SeMfBridgeCallFn64 bridge_call) {
+    if (__builtin_expect(!C || C->error || !lookup_fn || !bridge_call, 0)) return -1;
+    const uint64_t rsp0 = C->r[4];
+    if (__builtin_expect(!rsp0 || rsp0 < UINT64_C(0x100) || se64_mf_wraps64(rsp0, 8u), 0)) return -1;
+    const uint64_t root = C->r[1];
+    if (__builtin_expect(root == 0u, 0)) {
+        se64_mf_fence_acq(0);
+        se64_mf_fence_rel(0);
+        return se64_mf_finish(C, rsp0, 0);
+    }
+    if (__builtin_expect(!se64_mf_mxcsr_ok(C), 0)) return -1;
+    const uint64_t vec1_va = C->r[2], vec2_va = C->r[8];
+    if (__builtin_expect(!vec1_va || !vec2_va ||
+                         se64_mf_wraps64(vec1_va, 12u) || se64_mf_wraps64(vec2_va, 12u), 0))
+        return -1;
+    se64_mf_fence_acq(0);
+
+    SeMfShiftCtx64 S;
+    S.C = C;
+    S.vec1_va = vec1_va;
+    S.vec2_va = vec2_va;
+    S.v1x = se64_mf_f32(se64_mf_ld32(vec1_va + 0u, 0));
+    S.v1y = se64_mf_f32(se64_mf_ld32(vec1_va + 4u, 0));
+    S.v1z = se64_mf_f32(se64_mf_ld32(vec1_va + 8u, 0));
+    S.v2x = se64_mf_f32(se64_mf_ld32(vec2_va + 0u, 0));
+    S.v2y = se64_mf_f32(se64_mf_ld32(vec2_va + 4u, 0));
+    S.v2z = se64_mf_f32(se64_mf_ld32(vec2_va + 8u, 0));
+    S.rsp_sub = rsp0 - 0x28u;
+    S.lookup_fn = lookup_fn;
+    S.bridge_call = bridge_call;
+    memset(S.vtc, 0, sizeof S.vtc);
+
+    const int rc = se64_mf_shift_node_tree_rec64(&S, root, 0u);
+    if (__builtin_expect(rc != 0, 0)) return rc;
+    se64_mf_fence_rel(0);
+    return se64_mf_finish(C, rsp0, 0);
+}
+
+SE64_MF_INL int se64_mf_shift_node_tree64(
+    SeCpu *C, int mode, SeMfLookupFn64 lookup_fn, SeMfBridgeCallFn64 bridge_call) {
+    if (__builtin_expect(mode != 2, 0)) return -1;
+    return se64_mf_shift_node_tree_at64(C, lookup_fn, bridge_call);
 }
 #ifdef __cplusplus
 }

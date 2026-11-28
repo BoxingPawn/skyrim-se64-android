@@ -4562,6 +4562,36 @@ MNFIX_MAIN_SPECS = {
             (0x14147aff0, 512, '9b72c4016437ca6b306975b7f49a751a808f7e6245cef02bcde8544812a693b2'),
         ),
     ),
+    # Wave 77 (mn73): K101 0x140e46200 Present pacer (bypass double-limiter when SE64_PRESENT_FPS_CAP<=60)
+    # and K102 0x1414f2a40 BSBatchRenderer::GeometryGroup::Render (MultiBatch!)
+    0x140e46200: (
+        {
+            'mode': 'full_wrap_expr',
+            'call': 'se64_mf_present_pacer64(C,_mf,nt_141529180,nt_140ccbd00,nt_141529130,nt_lookup_fast64,se64_mf_nt_bridge_call64)',
+        },
+        (
+            (0x140e46200, 214, '742c6e9e98c0fff0419b9f45b939718a3000e504219e44f6d5899a42cefbceae'),
+        ),
+    ),
+    0x1414f2a40: (
+        {
+            'mode': 'full_wrap_expr',
+            'call': 'se64_mf_geom_group_render_fused64(C,_mf,nt_1414f4e30,nt_1401947e0,se64_nt_import64(132u),nt_1414f6d60,nt_1414f3b40,nt_1414dd380,nt_1414de0b0,nt_1414df440,nt_1414fbad0,nt_1414fbeb0,nt_1414fd460,nt_1414edf60,nt_140e4d070,nt_140e1b440,nt_1414e06c0,nt_1414e1130,nt_1414fcb20,nt_1414fcda0,nt_lookup_fast64,se64_mf_nt_bridge_call64)',
+        },
+        (
+            (0x1414f2a40, 603, '416b948e2ae53cf0793f502ca84f9bf31a669bea8a0770a0e5140c2c7171fc54'),
+        ),
+    ),
+    # Wave 78 (mn74): K103 0x1414cfa40 (302B, u86, 0.93% Main) recursive translation/bound shift walk
+    0x1414cfa40: (
+        {
+            'mode': 'full_wrap_expr',
+            'call': 'se64_mf_shift_node_tree64(C,_mf,nt_lookup_fast64,se64_mf_nt_bridge_call64)',
+        },
+        (
+            (0x1414cfa40, 302, '5303578c97f9cddce94561bf895d97514406ffa000b1c0dee0ddc870a2d7cb9b'),
+        ),
+    ),
 }
 
 

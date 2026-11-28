@@ -69,6 +69,37 @@ typedef struct SeDdBatchOp64 {
     uint64_t a2;
     uint64_t a3;
 } SeDdBatchOp64;
+/* Wave 74 (dxvk73 + bfdd38): Single-lock multi-op DXVK batch ABI (1 cross-DSO call + 1 LockContext per MultiBatch). */
+enum {
+    SE64_DXVK_CMD_UPLOAD_CB   = 1u,  /* p0=D3D11Buffer*, p1=src(or NULL for zero), u0=bytes */
+    SE64_DXVK_CMD_VSCB1       = 2u,  /* u0=slot, p0=D3D11Buffer* */
+    SE64_DXVK_CMD_PSCB1       = 3u,  /* u0=slot, p0=D3D11Buffer* */
+    SE64_DXVK_CMD_PSSRV1      = 4u,  /* u0=slot, p0=D3D11ShaderResourceView* */
+    SE64_DXVK_CMD_PSSMP1      = 5u,  /* u0=slot, p0=D3D11SamplerState* */
+    SE64_DXVK_CMD_IB_VB0_DRAW = 6u,  /* p0=IB, p1=VB0, u0=flags(1=ib,2=vb0)|(fmt<<8), u1=ib_off, u2=vb_stride, u3=vb_off, u4=idx_cnt, u5=start_idx, i0=base_vtx */
+    SE64_DXVK_CMD_IB          = 7u,  /* p0=IB, u0=fmt, u1=ib_off */
+    SE64_DXVK_CMD_VB0         = 8u,  /* p0=VB0, u0=vb_stride, u1=vb_off */
+    SE64_DXVK_CMD_VS_SH       = 9u,  /* p0=VS */
+    SE64_DXVK_CMD_PS_SH       = 10u, /* p0=PS */
+    SE64_DXVK_CMD_IL          = 11u, /* p0=IL */
+    SE64_DXVK_CMD_TOPO        = 12u, /* u0=topo */
+    SE64_DXVK_CMD_RS          = 13u, /* p0=RS */
+    SE64_DXVK_CMD_DS          = 14u, /* p0=DS, u0=stencil_ref */
+    SE64_DXVK_CMD_SCISSOR1    = 15u, /* u0=left, u1=top, u2=right, u3=bottom */
+    SE64_DXVK_CMD_BLEND       = 16u  /* p0=BlendState*, u0..u3=factor_bits, u4=sample_mask, u5=has_factor */
+};
+typedef struct Se64DxvkCmd64 {
+    uint32_t kind;
+    uint32_t u0;
+    uint32_t u1;
+    uint32_t u2;
+    uint32_t u3;
+    uint32_t u4;
+    uint32_t u5;
+    int32_t  i0;
+    void *p0;
+    const void *p1;
+} Se64DxvkCmd64;
 /* host pointer of [a,a+n) if one window covers it (identity: the pointer IS the guest address), else record
  * the miss and return 0. n >= 1. */
 static inline __attribute__((always_inline)) const uint8_t *se64_dd_span64(SeDdWin64 *w, uint64_t a, uint64_t n) {

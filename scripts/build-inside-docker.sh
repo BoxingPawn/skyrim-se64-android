@@ -103,7 +103,8 @@ if want_stage "deps" || [ "$STAGE" = "all" ]; then
     (
       cd "$DXVK_PATCHED"
       for pf in dxvk-se64-dxvkopt.patch dxvk-se64-dxvkslice.patch dxvk-se64-fbds-copy.patch \
-                dxvk-se64-presentcb.patch dxvk-se64-qdeadlock.patch dxvk-se64-fused72.patch; do
+                dxvk-se64-presentcb.patch dxvk-se64-qdeadlock.patch dxvk-se64-fused72.patch \
+                dxvk-se64-fused73.patch; do
         [ -f "$ENG/d3d11/$pf" ] && patch -p1 --no-backup-if-mismatch -i "$ENG/d3d11/$pf"
       done
     )

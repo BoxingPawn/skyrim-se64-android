@@ -26,6 +26,7 @@
  }
  static inline __attribute__((always_inline)) uint64_t dd_ld64(const uint8_t*p){uint64_t v;__builtin_memcpy(&v,p,8);return v;}
  void dd_set_dxvk_fused_hooks64(DdDxvkIbVb0DrawFn fdraw,DdDxvkUploadCbFn fcb){dd_dxvk_fused_draw=fdraw;dd_dxvk_upload_cb=fcb;}
+ void dd_set_dxvk_exec_batch_hook64(DdDxvkExecBatchFn fbatch){dd_dxvk_exec_batch=fbatch;}
 
  __attribute__((noinline, cold)) uint8_t dd_map_ready_resolve64(){
   /* Wave 11 bitmask: bit7=resolved, bit0=id+mapping (Unmap ok), bit1=chunks_armed (Map ok), bit2=direct context->Map */
@@ -457,7 +458,7 @@
   }
  }
 
- inline __attribute__((always_inline)) bool dd_serve_upload_cb_miss64(
+ __attribute__((noinline, cold)) bool dd_serve_upload_cb_miss64(
   ID3D11DeviceContext*context,const Object&obj,unsigned resource,
   const uint8_t*src,uint64_t cbytes,bool is_zero,bool cb_dedup_ok,bool shadowopt_on){
   auto*native=static_cast<ID3D11Buffer*>(obj.native);
@@ -549,8 +550,9 @@
   return 0;
  }
 
- /* Wave 39+41+69 (bfdd35): Fused multi-call direct D3D11 batch executor (SE64_DD_SLOT_BATCH64=120).
-  * Outlined cold Map and upload-CB miss helper keep the hot batch loop compact and low-spill in L1I! */
+ /* Wave 39+41+69+74 (bfdd38+dxvk73): Fused multi-call direct D3D11 batch executor (SE64_DD_SLOT_BATCH64=120).
+  * When dd_dxvk_exec_batch is present, batches resolved native DXVK cmds and executes them under 1 single
+  * cross-DSO call + 1 LockContext, fusing CB invalidations directly into each draw's EmitCs! */
  __attribute__((noinline)) int dd_serve_batch64(SeCpu*c,ID3D11DeviceContext*context,SeDdWin64*w){
   w->carry[0]=0;w->carry[1]=0;
   if(__builtin_expect(!dd_batch_on,0)){c->r[0]=0;return 0;}
@@ -562,12 +564,40 @@
   const uint8_t dd_on=dd_dedup_on;
   const bool tileopt_on=tileopt.enabled();
   const bool shadowopt_on=shadowopt.enabled();
+  const DdDxvkExecBatchFn exec_batch=dd_dxvk_exec_batch;
   uint8_t mr=dd_map_ready;
   if(__builtin_expect(!(mr&0x80u),0))mr=dd_map_ready_resolve64();
   const bool aligned8=(((uintptr_t)raw&7u)==0u);
   const SeDdBatchOp64*const ops_p=aligned8?reinterpret_cast<const SeDdBatchOp64*>(raw):nullptr;
   const uint64_t w_lo0=w->n?w->lo[0]:0u,w_sz0=w->n?w->size[0]:0u;
   uint32_t done=0u,maps_done=0u,unmaps_done=0u;
+  uint32_t flushed_done=0u,flushed_maps=0u,flushed_unmaps=0u,pending_draws=0u,ncmd=0u;
+  Se64DxvkCmd64 dxvk_cmds[SE64_DD_BATCH_MAX_OPS];
+  uint16_t dxvk_end_done[SE64_DD_BATCH_MAX_OPS];
+  uint16_t dxvk_end_maps[SE64_DD_BATCH_MAX_OPS];
+  uint16_t dxvk_end_unmaps[SE64_DD_BATCH_MAX_OPS];
+  auto flush_dxvk=[&]()->bool{
+   if(!ncmd)return true;
+   const int got=exec_batch(context,dxvk_cmds,ncmd);
+   if(__builtin_expect(got==(int)ncmd,1)){
+    draws+=pending_draws;pending_draws=0u;
+    ncmd=0u;flushed_done=done;flushed_maps=maps_done;flushed_unmaps=unmaps_done;
+    return true;
+   }
+   dd_cache.invalidate();
+   if(got>0&&(uint32_t)got<ncmd){
+    uint32_t ed=0u;
+    for(uint32_t q=0u;q<(uint32_t)got;++q)if(dxvk_cmds[q].kind==SE64_DXVK_CMD_IB_VB0_DRAW)++ed;
+    draws+=ed;
+    done=dxvk_end_done[(uint32_t)got-1u];
+    maps_done=dxvk_end_maps[(uint32_t)got-1u];
+    unmaps_done=dxvk_end_unmaps[(uint32_t)got-1u];
+   }else{
+    done=flushed_done;maps_done=flushed_maps;unmaps_done=flushed_unmaps;
+   }
+   pending_draws=0u;ncmd=0u;
+   return false;
+  };
   int miss_first=0;
   for(uint32_t i=0u;i<nops;++i){
    SeDdBatchOp64 op_tmp;
@@ -577,12 +607,14 @@
    const SeDdBatchOp64&op=*opp;
    switch(op.kind){
    case SE64_DD_BOP_MAP:{
+    if(ncmd&&!flush_dxvk())goto done_batch;
     const int mrc=dd_serve_batch_map_cold64(c,context,w,mr,op);
     if(__builtin_expect(mrc!=0,0)){if(mrc==-2&&done==0u)miss_first=1;goto stop_batch;}
     ++maps_done;
     break;
    }
    case SE64_DD_BOP_UNMAP:{
+    if(ncmd&&!flush_dxvk())goto done_batch;
     if(__builtin_expect(!(mr&1u),0))goto stop_batch;
     const int resource=bfl_object(op.a1);
     if(resource<0)goto stop_batch;
@@ -603,7 +635,12 @@
     if(__builtin_expect(dd_on&&(dd_cache.vs_cb_valid&(1u<<start))&&dd_cache.vs_cb[start]==g,1))break;
     ID3D11Buffer*nat=nullptr;
     if(g){const int idx=bfl_object(g);if(idx<0)goto stop_batch;const Object&obj=objects[idx];if(!((idx>=4&&idx<8)||obj.role==18))goto stop_batch;nat=static_cast<ID3D11Buffer*>(obj.native);}
-    context->VSSetConstantBuffers(start,1u,&nat);
+    if(__builtin_expect(exec_batch!=nullptr,1)){
+     Se64DxvkCmd64&dc=dxvk_cmds[ncmd];dc.kind=SE64_DXVK_CMD_VSCB1;dc.u0=start;dc.p0=nat;
+     dxvk_end_done[ncmd]=(uint16_t)(i+1u);dxvk_end_maps[ncmd]=(uint16_t)maps_done;dxvk_end_unmaps[ncmd]=(uint16_t)unmaps_done;++ncmd;
+    }else{
+     context->VSSetConstantBuffers(start,1u,&nat);
+    }
     if(__builtin_expect(dd_on,1)){dd_cache.vs_cb[start]=g;dd_cache.vs_cb_valid|=(1u<<start);}
     break;
    }
@@ -613,15 +650,20 @@
     if(__builtin_expect(dd_on&&(dd_cache.ps_cb_valid&(1u<<start))&&dd_cache.ps_cb[start]==g,1))break;
     ID3D11Buffer*nat=nullptr;
     if(g){const int idx=bfl_object(g);if(idx<0)goto stop_batch;const Object&obj=objects[idx];if(!((idx>=4&&idx<8)||obj.role==18))goto stop_batch;nat=static_cast<ID3D11Buffer*>(obj.native);}
-    context->PSSetConstantBuffers(start,1u,&nat);
+    if(__builtin_expect(exec_batch!=nullptr,1)){
+     Se64DxvkCmd64&dc=dxvk_cmds[ncmd];dc.kind=SE64_DXVK_CMD_PSCB1;dc.u0=start;dc.p0=nat;
+     dxvk_end_done[ncmd]=(uint16_t)(i+1u);dxvk_end_maps[ncmd]=(uint16_t)maps_done;dxvk_end_unmaps[ncmd]=(uint16_t)unmaps_done;++ncmd;
+    }else{
+     context->PSSetConstantBuffers(start,1u,&nat);
+    }
     if(__builtin_expect(dd_on,1)){dd_cache.ps_cb[start]=g;dd_cache.ps_cb_valid|=(1u<<start);}
     break;
    }
    case SE64_DD_BOP_IB:{
     const uint64_t g=op.a1;const uint32_t fmt=(uint32_t)op.a2,off=(uint32_t)op.a3;
     const bool ib_hit=dd_on&&(dd_cache.scalar_valid&32u)&&dd_cache.ib==g&&dd_cache.ib_fmt==fmt&&dd_cache.ib_off==off;
-    /* Wave 72 (bfdd37+dxvk72): fuse [IB, VB0, DRAW_IDX] or [IB, DRAW_IDX] into 1 DXVK lock + 1 EmitCs! */
-    if(__builtin_expect(ops_p!=nullptr&&dd_dxvk_fused_draw!=nullptr&&!shadowopt_on,1)){
+    /* Wave 72+74: fuse [IB, VB0, DRAW_IDX] or [IB, DRAW_IDX] into 1 DXVK cmd (or 1 fused call)! */
+    if(__builtin_expect(ops_p!=nullptr&&(exec_batch!=nullptr||dd_dxvk_fused_draw!=nullptr)&&!shadowopt_on,1)){
      const bool has_vb_draw=(i+2u<nops&&ops_p[i+1u].kind==SE64_DD_BOP_VB0&&ops_p[i+2u].kind==SE64_DD_BOP_DRAW_IDX);
      const bool has_draw=(!has_vb_draw&&i+1u<nops&&ops_p[i+1u].kind==SE64_DD_BOP_DRAW_IDX);
      if(__builtin_expect(has_vb_draw||has_draw,1)){
@@ -649,6 +691,23 @@
        }
        if(__builtin_expect(ok,1)){
         const uint32_t flags=(ib_hit?0u:1u)|(vb_hit?0u:2u);
+        const uint32_t adv=has_vb_draw?2u:1u;
+        if(__builtin_expect(exec_batch!=nullptr,1)){
+         if(__builtin_expect((tileopt_on&&tileopt.is_deferred())||gputime.recording(),0)){
+          if(ncmd&&!flush_dxvk())goto done_batch;
+          tileopt.before_draw(context,false);
+          if(gputime.recording())gputime.on_draw(context,cnt,1);
+         }
+         dxvk_cmds[ncmd]=Se64DxvkCmd64{SE64_DXVK_CMD_IB_VB0_DRAW,flags|(fmt<<8),off,vs0,vf0,cnt,dstart,bv,ib_nat,vb_nat};
+         dxvk_end_done[ncmd]=(uint16_t)(i+adv+1u);dxvk_end_maps[ncmd]=(uint16_t)maps_done;dxvk_end_unmaps[ncmd]=(uint16_t)unmaps_done;++ncmd;
+         ++pending_draws;
+         if(__builtin_expect(dd_on,1)){
+          if(!ib_hit){dd_cache.ib=g;dd_cache.ib_fmt=fmt;dd_cache.ib_off=off;dd_cache.scalar_valid|=32u;}
+          if(has_vb_draw&&!vb_hit){dd_cache.vb0=vg;dd_cache.vb0_stride=vs0;dd_cache.vb0_off=vf0;dd_cache.scalar_valid|=64u;}
+         }
+         i+=adv;done+=adv;
+         break;
+        }
         tileopt.before_draw(context,false);
         if(__builtin_expect(gputime.recording(),0))gputime.on_draw(context,cnt,1);
         if(__builtin_expect(dd_dxvk_fused_draw(context,flags,ib_nat,(DXGI_FORMAT)fmt,off,vb_nat,vs0,vf0,cnt,dstart,bv)==0,1)){
@@ -657,7 +716,6 @@
           if(has_vb_draw&&!vb_hit){dd_cache.vb0=vg;dd_cache.vb0_stride=vs0;dd_cache.vb0_off=vf0;dd_cache.scalar_valid|=64u;}
          }
          ++draws;
-         const uint32_t adv=has_vb_draw?2u:1u;
          i+=adv;done+=adv;
          break;
         }
@@ -668,14 +726,19 @@
     if(__builtin_expect(ib_hit,0))break;
     ID3D11Buffer*nat=nullptr;
     if(g){const int idx=bfl_object(g);if(idx<0)goto stop_batch;const Object&obj=objects[idx];if(!((idx>=4&&idx<8)||obj.role==18))goto stop_batch;if(fmt!=DXGI_FORMAT_R16_UINT&&fmt!=DXGI_FORMAT_R32_UINT)goto stop_batch;nat=static_cast<ID3D11Buffer*>(obj.native);}
-    context->IASetIndexBuffer(nat,(DXGI_FORMAT)fmt,off);
+    if(__builtin_expect(exec_batch!=nullptr,1)){
+     dxvk_cmds[ncmd]=Se64DxvkCmd64{SE64_DXVK_CMD_IB,fmt,off,0,0,0,0,0,nat,nullptr};
+     dxvk_end_done[ncmd]=(uint16_t)(i+1u);dxvk_end_maps[ncmd]=(uint16_t)maps_done;dxvk_end_unmaps[ncmd]=(uint16_t)unmaps_done;++ncmd;
+    }else{
+     context->IASetIndexBuffer(nat,(DXGI_FORMAT)fmt,off);
+    }
     if(__builtin_expect(dd_on,1)){dd_cache.ib=g;dd_cache.ib_fmt=fmt;dd_cache.ib_off=off;dd_cache.scalar_valid|=32u;}
     break;
    }
    case SE64_DD_BOP_VB0:{
     const uint64_t g=op.a1;UINT s0=(UINT)op.a2,f0=(UINT)op.a3;
     const bool vb_hit=dd_on&&(dd_cache.scalar_valid&64u)&&dd_cache.vb0==g&&dd_cache.vb0_stride==s0&&dd_cache.vb0_off==f0;
-    if(__builtin_expect(ops_p!=nullptr&&dd_dxvk_fused_draw!=nullptr&&!shadowopt_on&&i+1u<nops&&ops_p[i+1u].kind==SE64_DD_BOP_DRAW_IDX,1)){
+    if(__builtin_expect(ops_p!=nullptr&&(exec_batch!=nullptr||dd_dxvk_fused_draw!=nullptr)&&!shadowopt_on&&i+1u<nops&&ops_p[i+1u].kind==SE64_DD_BOP_DRAW_IDX,1)){
      const SeDdBatchOp64&dop=ops_p[i+1u];
      const uint32_t cnt=(uint32_t)dop.a1,dstart=(uint32_t)dop.a2;const int32_t bv=(int32_t)(uint32_t)dop.a3;
      if(__builtin_expect(cnt<=UINT32_C(0x1000000)&&ge1p_mode>=0&&(ge1p_mode==0||(vp_narrow_known&&!vp_narrow))&&!draw_diag_needed(),1)){
@@ -687,6 +750,19 @@
       }
       if(__builtin_expect(ok,1)){
        const uint32_t flags=vb_hit?0u:2u;
+       if(__builtin_expect(exec_batch!=nullptr,1)){
+        if(__builtin_expect((tileopt_on&&tileopt.is_deferred())||gputime.recording(),0)){
+         if(ncmd&&!flush_dxvk())goto done_batch;
+         tileopt.before_draw(context,false);
+         if(gputime.recording())gputime.on_draw(context,cnt,1);
+        }
+        dxvk_cmds[ncmd]=Se64DxvkCmd64{SE64_DXVK_CMD_IB_VB0_DRAW,flags,0,s0,f0,cnt,dstart,bv,nullptr,vb_nat};
+        dxvk_end_done[ncmd]=(uint16_t)(i+2u);dxvk_end_maps[ncmd]=(uint16_t)maps_done;dxvk_end_unmaps[ncmd]=(uint16_t)unmaps_done;++ncmd;
+        ++pending_draws;
+        if(__builtin_expect(dd_on&&!vb_hit,1)){dd_cache.vb0=g;dd_cache.vb0_stride=s0;dd_cache.vb0_off=f0;dd_cache.scalar_valid|=64u;}
+        i+=1u;done+=1u;
+        break;
+       }
        tileopt.before_draw(context,false);
        if(__builtin_expect(gputime.recording(),0))gputime.on_draw(context,cnt,1);
        if(__builtin_expect(dd_dxvk_fused_draw(context,flags,nullptr,DXGI_FORMAT_UNKNOWN,0,vb_nat,s0,f0,cnt,dstart,bv)==0,1)){
@@ -701,7 +777,12 @@
     if(__builtin_expect(vb_hit,0))break;
     ID3D11Buffer*nat=nullptr;
     if(g){const int idx=bfl_object(g);if(idx<0)goto stop_batch;const Object&obj=objects[idx];if(!((idx>=4&&idx<8)||obj.role==18))goto stop_batch;nat=static_cast<ID3D11Buffer*>(obj.native);}
-    context->IASetVertexBuffers(0u,1u,&nat,&s0,&f0);
+    if(__builtin_expect(exec_batch!=nullptr,1)){
+     dxvk_cmds[ncmd]=Se64DxvkCmd64{SE64_DXVK_CMD_VB0,s0,f0,0,0,0,0,0,nat,nullptr};
+     dxvk_end_done[ncmd]=(uint16_t)(i+1u);dxvk_end_maps[ncmd]=(uint16_t)maps_done;dxvk_end_unmaps[ncmd]=(uint16_t)unmaps_done;++ncmd;
+    }else{
+     context->IASetVertexBuffers(0u,1u,&nat,&s0,&f0);
+    }
     if(__builtin_expect(dd_on,1)){dd_cache.vb0=g;dd_cache.vb0_stride=s0;dd_cache.vb0_off=f0;dd_cache.scalar_valid|=64u;}
     break;
    }
@@ -710,6 +791,17 @@
     if(cnt>UINT32_C(0x1000000))goto stop_batch;
     if(__builtin_expect(shadowopt.should_skip_draw(),0))break;
     if(__builtin_expect(!(ge1p_mode>=0&&(ge1p_mode==0||(vp_narrow_known&&!vp_narrow))&&!draw_diag_needed()),0))goto stop_batch;
+    if(__builtin_expect(exec_batch!=nullptr,1)){
+     if(__builtin_expect((tileopt_on&&tileopt.is_deferred())||gputime.recording(),0)){
+      if(ncmd&&!flush_dxvk())goto done_batch;
+      tileopt.before_draw(context,false);
+      if(gputime.recording())gputime.on_draw(context,cnt,1);
+     }
+     dxvk_cmds[ncmd]=Se64DxvkCmd64{SE64_DXVK_CMD_IB_VB0_DRAW,0u,0,0,0,cnt,start,bv,nullptr,nullptr};
+     dxvk_end_done[ncmd]=(uint16_t)(i+1u);dxvk_end_maps[ncmd]=(uint16_t)maps_done;dxvk_end_unmaps[ncmd]=(uint16_t)unmaps_done;++ncmd;
+     ++pending_draws;
+     break;
+    }
     ++draws;
     tileopt.before_draw(context,false);
     if(__builtin_expect(gputime.recording(),0))gputime.on_draw(context,cnt,1);
@@ -721,7 +813,12 @@
     if(__builtin_expect(dd_on&&(dd_cache.scalar_valid&1u)&&dd_cache.vs_sh==sh,0))break;
     ID3D11VertexShader*nat=nullptr;
     if(sh){const int idx=bfl_object(sh);if(idx<0||objects[idx].role!=21u)goto stop_batch;nat=static_cast<ID3D11VertexShader*>(objects[idx].native);}
-    context->VSSetShader(nat,nullptr,0);
+    if(__builtin_expect(exec_batch!=nullptr,1)){
+     dxvk_cmds[ncmd]=Se64DxvkCmd64{SE64_DXVK_CMD_VS_SH,0,0,0,0,0,0,0,nat,nullptr};
+     dxvk_end_done[ncmd]=(uint16_t)(i+1u);dxvk_end_maps[ncmd]=(uint16_t)maps_done;dxvk_end_unmaps[ncmd]=(uint16_t)unmaps_done;++ncmd;
+    }else{
+     context->VSSetShader(nat,nullptr,0);
+    }
     if(__builtin_expect(dd_on,1)){dd_cache.vs_sh=sh;dd_cache.scalar_valid|=1u;}
     break;
    }
@@ -730,7 +827,12 @@
     if(__builtin_expect(dd_on&&(dd_cache.scalar_valid&2u)&&dd_cache.ps_sh==sh,0))break;
     ID3D11PixelShader*nat=nullptr;
     if(sh){const int idx=bfl_object(sh);if(idx<0||objects[idx].role!=22u)goto stop_batch;nat=static_cast<ID3D11PixelShader*>(objects[idx].native);}
-    context->PSSetShader(nat,nullptr,0);
+    if(__builtin_expect(exec_batch!=nullptr,1)){
+     dxvk_cmds[ncmd]=Se64DxvkCmd64{SE64_DXVK_CMD_PS_SH,0,0,0,0,0,0,0,nat,nullptr};
+     dxvk_end_done[ncmd]=(uint16_t)(i+1u);dxvk_end_maps[ncmd]=(uint16_t)maps_done;dxvk_end_unmaps[ncmd]=(uint16_t)unmaps_done;++ncmd;
+    }else{
+     context->PSSetShader(nat,nullptr,0);
+    }
     if(__builtin_expect(dd_on,1)){dd_cache.ps_sh=sh;dd_cache.scalar_valid|=2u;}
     break;
    }
@@ -738,10 +840,16 @@
     const uint32_t start=(uint32_t)op.a1;const uint64_t g=op.a2;
     if(start>=D3D11_COMMONSHADER_SAMPLER_SLOT_COUNT)goto stop_batch;
     if(__builtin_expect(dd_on&&(dd_cache.ps_smp_valid&(1u<<start))&&dd_cache.ps_smp[start]==g,1))break;
-    ID3D11SamplerState*nats[D3D11_COMMONSHADER_SAMPLER_SLOT_COUNT];
-    uint64_t gs[D3D11_COMMONSHADER_SAMPLER_SLOT_COUNT];
     ID3D11SamplerState*nat0=nullptr;
     if(g){const int idx=bfl_object(g);if(idx<0||objects[idx].role!=14u)goto stop_batch;nat0=static_cast<ID3D11SamplerState*>(objects[idx].native);}
+    if(__builtin_expect(exec_batch!=nullptr,1)){
+     Se64DxvkCmd64&dc=dxvk_cmds[ncmd];dc.kind=SE64_DXVK_CMD_PSSMP1;dc.u0=start;dc.p0=nat0;
+     dxvk_end_done[ncmd]=(uint16_t)(i+1u);dxvk_end_maps[ncmd]=(uint16_t)maps_done;dxvk_end_unmaps[ncmd]=(uint16_t)unmaps_done;++ncmd;
+     if(__builtin_expect(dd_on,1)){dd_cache.ps_smp[start]=g;dd_cache.ps_smp_valid|=(1u<<start);}
+     break;
+    }
+    ID3D11SamplerState*nats[D3D11_COMMONSHADER_SAMPLER_SLOT_COUNT];
+    uint64_t gs[D3D11_COMMONSHADER_SAMPLER_SLOT_COUNT];
     nats[0]=nat0;gs[0]=g;
     uint32_t run=1u;
     while(ops_p&&i+run<nops&&start+run<D3D11_COMMONSHADER_SAMPLER_SLOT_COUNT){
@@ -764,9 +872,22 @@
     const uint32_t start=(uint32_t)op.a1;const uint64_t g=op.a2;
     if(start>=D3D11_COMMONSHADER_INPUT_RESOURCE_SLOT_COUNT)goto stop_batch;
     if(__builtin_expect(dd_on&&start<16u&&(dd_cache.ps_srv_valid&(1u<<start))&&dd_cache.ps_srv[start]==g,1))break;
-    ID3D11ShaderResourceView*nats[16];ID3D11Resource*sres[16];uint64_t gs[16];
     ID3D11ShaderResourceView*nat0=nullptr;ID3D11Resource*sr0=nullptr;
     if(g){const int idx=bfl_object(g);if(idx<0||objects[idx].role!=11u)goto stop_batch;const Object&obj=objects[idx];nat0=static_cast<ID3D11ShaderResourceView*>(obj.native);if(__builtin_expect(tileopt_on,0))sr0=static_cast<ID3D11Resource*>(obj.parent);}
+    if(__builtin_expect(exec_batch!=nullptr,1)){
+     const bool was_def=tileopt_on&&tileopt.is_deferred();
+     if(__builtin_expect(tileopt_on,0)){
+      if(__builtin_expect(was_def,0)&&ncmd&&!flush_dxvk())goto done_batch;
+      if(__builtin_expect(start<16u,1))tileopt.on_set_ps_srvs_fast(context,start,1u,&nat0,&sr0);
+      else tileopt.on_set_gfx_srvs(context,se64_fastdisp::srv_slot_to_stage(8),start,1u,&nat0,&sr0);
+     }
+     Se64DxvkCmd64&dc=dxvk_cmds[ncmd];dc.kind=SE64_DXVK_CMD_PSSRV1;dc.u0=start;dc.p0=nat0;
+     dxvk_end_done[ncmd]=(uint16_t)(i+1u);dxvk_end_maps[ncmd]=(uint16_t)maps_done;dxvk_end_unmaps[ncmd]=(uint16_t)unmaps_done;++ncmd;
+     if(__builtin_expect(was_def&&!tileopt.is_deferred(),0)){dd_cache.ps_srv_valid=0;}
+     else if(__builtin_expect(dd_on&&start<16u,1)){dd_cache.ps_srv[start]=g;dd_cache.ps_srv_valid|=(1u<<start);}
+     break;
+    }
+    ID3D11ShaderResourceView*nats[16];ID3D11Resource*sres[16];uint64_t gs[16];
     nats[0]=nat0;sres[0]=sr0;gs[0]=g;
     uint32_t run=1u;
     while(ops_p&&run<16u&&i+run<nops&&start+run<D3D11_COMMONSHADER_INPUT_RESOURCE_SLOT_COUNT){
@@ -796,7 +917,12 @@
     if(__builtin_expect(dd_on&&(dd_cache.scalar_valid&4u)&&dd_cache.il==g,1))break;
     ID3D11InputLayout*nat=nullptr;
     if(g){const int idx=bfl_object(g);if(idx<0||objects[idx].role!=26u)goto stop_batch;nat=static_cast<ID3D11InputLayout*>(objects[idx].native);}
-    context->IASetInputLayout(nat);
+    if(__builtin_expect(exec_batch!=nullptr,1)){
+     dxvk_cmds[ncmd]=Se64DxvkCmd64{SE64_DXVK_CMD_IL,0,0,0,0,0,0,0,nat,nullptr};
+     dxvk_end_done[ncmd]=(uint16_t)(i+1u);dxvk_end_maps[ncmd]=(uint16_t)maps_done;dxvk_end_unmaps[ncmd]=(uint16_t)unmaps_done;++ncmd;
+    }else{
+     context->IASetInputLayout(nat);
+    }
     if(__builtin_expect(dd_on,1)){dd_cache.il=g;dd_cache.scalar_valid|=4u;}
     break;
    }
@@ -804,7 +930,12 @@
     const uint32_t topo=(uint32_t)op.a1;
     if(!topo||topo>D3D11_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP_ADJ)goto stop_batch;
     if(__builtin_expect(dd_on&&(dd_cache.scalar_valid&16u)&&dd_cache.topo==topo,1))break;
-    context->IASetPrimitiveTopology((D3D11_PRIMITIVE_TOPOLOGY)topo);
+    if(__builtin_expect(exec_batch!=nullptr,1)){
+     dxvk_cmds[ncmd]=Se64DxvkCmd64{SE64_DXVK_CMD_TOPO,topo,0,0,0,0,0,0,nullptr,nullptr};
+     dxvk_end_done[ncmd]=(uint16_t)(i+1u);dxvk_end_maps[ncmd]=(uint16_t)maps_done;dxvk_end_unmaps[ncmd]=(uint16_t)unmaps_done;++ncmd;
+    }else{
+     context->IASetPrimitiveTopology((D3D11_PRIMITIVE_TOPOLOGY)topo);
+    }
     if(__builtin_expect(dd_on,1)){dd_cache.topo=topo;dd_cache.scalar_valid|=16u;}
     break;
    }
@@ -813,7 +944,12 @@
     if(__builtin_expect(dd_on&&(dd_cache.scalar_valid&8u)&&dd_cache.rs==g,1))break;
     ID3D11RasterizerState*nat=nullptr;
     if(g){const int idx=bfl_object(g);if(idx<0||objects[idx].role!=17u)goto stop_batch;nat=static_cast<ID3D11RasterizerState*>(objects[idx].native);}
-    context->RSSetState(nat);
+    if(__builtin_expect(exec_batch!=nullptr,1)){
+     dxvk_cmds[ncmd]=Se64DxvkCmd64{SE64_DXVK_CMD_RS,0,0,0,0,0,0,0,nat,nullptr};
+     dxvk_end_done[ncmd]=(uint16_t)(i+1u);dxvk_end_maps[ncmd]=(uint16_t)maps_done;dxvk_end_unmaps[ncmd]=(uint16_t)unmaps_done;++ncmd;
+    }else{
+     context->RSSetState(nat);
+    }
     if(__builtin_expect(dd_on,1)){dd_cache.rs=g;dd_cache.scalar_valid|=8u;}
     break;
    }
@@ -827,7 +963,12 @@
                         dd_cache.blend_factor_bits[2]==fb[2]&&dd_cache.blend_factor_bits[3]==fb[3],1))break;
     ID3D11BlendState*nat=nullptr;
     if(g){const int idx=bfl_object(g);if(idx<0||objects[idx].role!=15u)goto stop_batch;nat=static_cast<ID3D11BlendState*>(objects[idx].native);}
-    context->OMSetBlendState(nat,factor?f:nullptr,mask);
+    if(__builtin_expect(exec_batch!=nullptr,1)){
+     dxvk_cmds[ncmd]=Se64DxvkCmd64{SE64_DXVK_CMD_BLEND,fb[0],fb[1],fb[2],fb[3],mask,factor?1u:0u,0,nat,nullptr};
+     dxvk_end_done[ncmd]=(uint16_t)(i+1u);dxvk_end_maps[ncmd]=(uint16_t)maps_done;dxvk_end_unmaps[ncmd]=(uint16_t)unmaps_done;++ncmd;
+    }else{
+     context->OMSetBlendState(nat,factor?f:nullptr,mask);
+    }
     if(__builtin_expect(dd_on,1)){dd_cache.blend=g;dd_cache.blend_mask=mask;__builtin_memcpy(dd_cache.blend_factor_bits,fb,16);dd_cache.scalar_valid|=128u;}
     break;
    }
@@ -839,13 +980,18 @@
     ID3D11DepthStencilState*nat=nullptr;
     if(g){const int idx=bfl_object(g);if(idx<0||objects[idx].role!=16u)goto stop_batch;nat=static_cast<ID3D11DepthStencilState*>(objects[idx].native);}
     tileopt.on_om_set_ds_state(nat);
-    context->OMSetDepthStencilState(nat,ref);
+    if(__builtin_expect(exec_batch!=nullptr,1)){
+     dxvk_cmds[ncmd]=Se64DxvkCmd64{SE64_DXVK_CMD_DS,ref,0,0,0,0,0,0,nat,nullptr};
+     dxvk_end_done[ncmd]=(uint16_t)(i+1u);dxvk_end_maps[ncmd]=(uint16_t)maps_done;dxvk_end_unmaps[ncmd]=(uint16_t)unmaps_done;++ncmd;
+    }else{
+     context->OMSetDepthStencilState(nat,ref);
+    }
     if(__builtin_expect(dd_on,1)){dd_cache.ds=g;dd_cache.ds_ref=ref;dd_cache.scalar_valid|=256u;}
     break;
    }
    case SE64_DD_BOP_UPLOAD_ZERO_CB:
    case SE64_DD_BOP_UPLOAD_CB:{
-    /* Wave 69 (bfdd35): Unified UPLOAD_CB + O(1) UPLOAD_ZERO_CB with outlined miss helper -> compact L1I hot loop! */
+    /* Wave 69+74 (bfdd38+dxvk73): Unified UPLOAD_CB + O(1) UPLOAD_ZERO_CB queued directly into Se64ExecBatch! */
     if(__builtin_expect((mr&5u)!=5u,0))goto stop_batch;
     const bool is_zero=(op.kind==SE64_DD_BOP_UPLOAD_ZERO_CB);
     const uint64_t src_va=op.a2,cbytes=op.a3;
@@ -880,6 +1026,21 @@
       }
      }
     }
+    if(__builtin_expect(exec_batch!=nullptr&&!shadowopt_on,1)){
+     Se64DxvkCmd64&dc=dxvk_cmds[ncmd];dc.kind=SE64_DXVK_CMD_UPLOAD_CB;dc.u0=(uint32_t)cbytes;dc.p0=obj.native;dc.p1=is_zero?nullptr:src;
+     ++maps_done;++unmaps_done;
+     dxvk_end_done[ncmd]=(uint16_t)(i+1u);dxvk_end_maps[ncmd]=(uint16_t)maps_done;dxvk_end_unmaps[ncmd]=(uint16_t)unmaps_done;++ncmd;
+     if(__builtin_expect(cb_dedup_ok,1)){
+      auto&ce=dd_cache.cb_cache[(unsigned)resource&63u];
+      ce.gen=dd_cache.cb_gen;ce.resource=(uint32_t)resource;ce.bytes=(uint32_t)cbytes;ce.is_zero=is_zero?1u:0u;
+      if(is_zero)__builtin_memset(ce.data,0,(size_t)cbytes);
+      else __builtin_memcpy(ce.data,src,(size_t)cbytes);
+     }else{
+      dd_cache.invalidate_cb((unsigned)resource);
+     }
+     break;
+    }
+    if(ncmd&&!flush_dxvk())goto done_batch;
     if(__builtin_expect(!dd_serve_upload_cb_miss64(context,obj,(unsigned)resource,src,cbytes,is_zero,cb_dedup_ok,shadowopt_on),0))
      goto stop_batch;
     ++maps_done;++unmaps_done;
@@ -890,8 +1051,13 @@
     const int32_t ri=(int32_t)(uint32_t)op.a2,bo=(int32_t)(uint32_t)(op.a2>>32);
     if(__builtin_expect(dd_on&&(dd_cache.scalar_valid&512u)&&dd_cache.sc_rect[0]==l&&dd_cache.sc_rect[1]==t&&
                         dd_cache.sc_rect[2]==ri&&dd_cache.sc_rect[3]==bo,1))break;
-    D3D11_RECT r{l,t,ri,bo};
-    context->RSSetScissorRects(1u,&r);
+    if(__builtin_expect(exec_batch!=nullptr,1)){
+     dxvk_cmds[ncmd]=Se64DxvkCmd64{SE64_DXVK_CMD_SCISSOR1,(uint32_t)l,(uint32_t)t,(uint32_t)ri,(uint32_t)bo,0,0,0,nullptr,nullptr};
+     dxvk_end_done[ncmd]=(uint16_t)(i+1u);dxvk_end_maps[ncmd]=(uint16_t)maps_done;dxvk_end_unmaps[ncmd]=(uint16_t)unmaps_done;++ncmd;
+    }else{
+     D3D11_RECT r{l,t,ri,bo};
+     context->RSSetScissorRects(1u,&r);
+    }
     if(__builtin_expect(dd_on,1)){
      dd_cache.sc_rect[0]=l;dd_cache.sc_rect[1]=t;dd_cache.sc_rect[2]=ri;dd_cache.sc_rect[3]=bo;
      dd_cache.scalar_valid|=512u;
@@ -902,8 +1068,11 @@
     goto stop_batch;
    }
    ++done;
+   if(!ncmd){flushed_done=done;flushed_maps=maps_done;flushed_unmaps=unmaps_done;}
   }
  stop_batch:
+  if(ncmd)(void)flush_dxvk();
+ done_batch:
   c->r[0]=(uint64_t)done;
   w->carry[0]=(uint64_t)maps_done;
   w->carry[1]=(uint64_t)unmaps_done;

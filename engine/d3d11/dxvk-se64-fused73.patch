@@ -1,0 +1,649 @@
+--- a/src/d3d11/d3d11_device_child.h
++++ b/src/d3d11/d3d11_device_child.h
+@@ -74,24 +74,25 @@
+     }
+ 
+     ULONG STDMETHODCALLTYPE AddRef() {
+-      uint32_t refCount = this->m_refCount++;
++      uint32_t refCount = this->m_refCount.fetch_add(1u, std::memory_order_relaxed);
+       if (unlikely(!refCount)) {
+         this->AddRefPrivate();
+         this->GetParentInterface()->AddRef();
+       }
+ 
+       return refCount + 1;
+     }
+     
+     ULONG STDMETHODCALLTYPE Release() {
+-      uint32_t refCount = --this->m_refCount;
++      uint32_t refCount = this->m_refCount.fetch_sub(1u, std::memory_order_release) - 1u;
+       if (unlikely(!refCount)) {
++        std::atomic_thread_fence(std::memory_order_acquire);
+         auto* parent = this->GetParentInterface();
+         this->ReleasePrivate();
+         parent->Release();
+       }
+       return refCount;
+     }
+     
+   };
+ 
+@@ -106,18 +108,20 @@
+     }
+ 
+     ULONG STDMETHODCALLTYPE AddRef() {
+-      uint32_t refCount = this->m_refCount++;
++      uint32_t refCount = this->m_refCount.fetch_add(1u, std::memory_order_relaxed);
+       if (unlikely(!refCount))
+         this->GetParentInterface()->AddRef();
+ 
+       return refCount + 1;
+     }
+     
+     ULONG STDMETHODCALLTYPE Release() {
+-      uint32_t refCount = --this->m_refCount;
+-      if (unlikely(!refCount))
++      uint32_t refCount = this->m_refCount.fetch_sub(1u, std::memory_order_release) - 1u;
++      if (unlikely(!refCount)) {
++        std::atomic_thread_fence(std::memory_order_acquire);
+         this->GetParentInterface()->Release();
++      }
+ 
+       return refCount;
+     }
+ 
+--- a/src/d3d11/d3d11_context.h
++++ b/src/d3d11/d3d11_context.h
+@@ -1006,6 +1006,24 @@
+     
+     virtual void EmitCsChunk(DxvkCsChunkRef&& chunk) = 0;
+     
++  public:
++
++    /* SE64 Wave 74+75+78: single-lock multi-op batch executor (matches d3d11/dd64.h Se64DxvkCmd64) */
++    struct Se64DxvkCmd64 {
++      uint32_t kind;
++      uint32_t u0;
++      uint32_t u1;
++      uint32_t u2;
++      uint32_t u3;
++      uint32_t u4;
++      uint32_t u5;
++      int32_t  i0;
++      void*    p0;
++      const void* p1;
++    };
++
++    int Se64ExecBatch(const Se64DxvkCmd64* pCmds, uint32_t Count);
++
+   };
+   
+ }
+--- a/src/d3d11/d3d11_context.cpp
++++ b/src/d3d11/d3d11_context.cpp
+@@ -4450,4 +4450,545 @@
+     pMsState->enableAlphaToCoverage = VK_FALSE;
+   }
+ 
++
++  int D3D11DeviceContext::Se64ExecBatch(const Se64DxvkCmd64* pCmds, uint32_t Count) {
++    D3D10DeviceLock lock = LockContext();
++
++    Rc<DxvkBuffer> invBuf[4];
++    DxvkBufferSliceHandle invSlice[4];
++    uint32_t nInv = 0u;
++
++    /* Wave 78: multi-slot EmitCs batching for CBs, Samplers, and SRVs (up to 4x fewer EmitCs lambdas!) */
++    uint32_t cbSlot[4];
++    DxvkBufferSlice cbSlice[4];
++    uint32_t nCb = 0u;
++
++    uint32_t smpSlot[4];
++    Rc<DxvkSampler> smpObj[4];
++    uint32_t nSmp = 0u;
++
++    uint32_t srvSlot[4];
++    Rc<DxvkImageView> srvImg[4];
++    Rc<DxvkBufferView> srvBuf[4];
++    uint32_t nSrv = 0u;
++
++    auto flushInv = [&] () {
++      if (nInv == 1u) {
++        EmitCs([
++          cB0 = std::move(invBuf[0]), cS0 = invSlice[0]
++        ] (DxvkContext* ctx) {
++          ctx->invalidateBuffer(cB0, cS0);
++        });
++      } else if (nInv == 2u) {
++        EmitCs([
++          cB0 = std::move(invBuf[0]), cS0 = invSlice[0],
++          cB1 = std::move(invBuf[1]), cS1 = invSlice[1]
++        ] (DxvkContext* ctx) {
++          ctx->invalidateBuffer(cB0, cS0);
++          ctx->invalidateBuffer(cB1, cS1);
++        });
++      } else if (nInv == 3u) {
++        EmitCs([
++          cB0 = std::move(invBuf[0]), cS0 = invSlice[0],
++          cB1 = std::move(invBuf[1]), cS1 = invSlice[1],
++          cB2 = std::move(invBuf[2]), cS2 = invSlice[2]
++        ] (DxvkContext* ctx) {
++          ctx->invalidateBuffer(cB0, cS0);
++          ctx->invalidateBuffer(cB1, cS1);
++          ctx->invalidateBuffer(cB2, cS2);
++        });
++      } else if (nInv == 4u) {
++        EmitCs([
++          cB0 = std::move(invBuf[0]), cS0 = invSlice[0],
++          cB1 = std::move(invBuf[1]), cS1 = invSlice[1],
++          cB2 = std::move(invBuf[2]), cS2 = invSlice[2],
++          cB3 = std::move(invBuf[3]), cS3 = invSlice[3]
++        ] (DxvkContext* ctx) {
++          ctx->invalidateBuffer(cB0, cS0);
++          ctx->invalidateBuffer(cB1, cS1);
++          ctx->invalidateBuffer(cB2, cS2);
++          ctx->invalidateBuffer(cB3, cS3);
++        });
++      }
++      nInv = 0u;
++    };
++
++    auto flushCb = [&] () {
++      if (nCb == 1u) {
++        EmitCs([
++          s0 = cbSlot[0], b0 = std::move(cbSlice[0])
++        ] (DxvkContext* ctx) {
++          ctx->bindResourceBuffer(s0, b0);
++        });
++      } else if (nCb == 2u) {
++        EmitCs([
++          s0 = cbSlot[0], b0 = std::move(cbSlice[0]),
++          s1 = cbSlot[1], b1 = std::move(cbSlice[1])
++        ] (DxvkContext* ctx) {
++          ctx->bindResourceBuffer(s0, b0);
++          ctx->bindResourceBuffer(s1, b1);
++        });
++      } else if (nCb == 3u) {
++        EmitCs([
++          s0 = cbSlot[0], b0 = std::move(cbSlice[0]),
++          s1 = cbSlot[1], b1 = std::move(cbSlice[1]),
++          s2 = cbSlot[2], b2 = std::move(cbSlice[2])
++        ] (DxvkContext* ctx) {
++          ctx->bindResourceBuffer(s0, b0);
++          ctx->bindResourceBuffer(s1, b1);
++          ctx->bindResourceBuffer(s2, b2);
++        });
++      } else if (nCb == 4u) {
++        EmitCs([
++          s0 = cbSlot[0], b0 = std::move(cbSlice[0]),
++          s1 = cbSlot[1], b1 = std::move(cbSlice[1]),
++          s2 = cbSlot[2], b2 = std::move(cbSlice[2]),
++          s3 = cbSlot[3], b3 = std::move(cbSlice[3])
++        ] (DxvkContext* ctx) {
++          ctx->bindResourceBuffer(s0, b0);
++          ctx->bindResourceBuffer(s1, b1);
++          ctx->bindResourceBuffer(s2, b2);
++          ctx->bindResourceBuffer(s3, b3);
++        });
++      }
++      nCb = 0u;
++    };
++
++    auto flushSmp = [&] () {
++      if (nSmp == 1u) {
++        EmitCs([
++          s0 = smpSlot[0], o0 = std::move(smpObj[0])
++        ] (DxvkContext* ctx) {
++          ctx->bindResourceSampler(s0, o0);
++        });
++      } else if (nSmp == 2u) {
++        EmitCs([
++          s0 = smpSlot[0], o0 = std::move(smpObj[0]),
++          s1 = smpSlot[1], o1 = std::move(smpObj[1])
++        ] (DxvkContext* ctx) {
++          ctx->bindResourceSampler(s0, o0);
++          ctx->bindResourceSampler(s1, o1);
++        });
++      } else if (nSmp == 3u) {
++        EmitCs([
++          s0 = smpSlot[0], o0 = std::move(smpObj[0]),
++          s1 = smpSlot[1], o1 = std::move(smpObj[1]),
++          s2 = smpSlot[2], o2 = std::move(smpObj[2])
++        ] (DxvkContext* ctx) {
++          ctx->bindResourceSampler(s0, o0);
++          ctx->bindResourceSampler(s1, o1);
++          ctx->bindResourceSampler(s2, o2);
++        });
++      } else if (nSmp == 4u) {
++        EmitCs([
++          s0 = smpSlot[0], o0 = std::move(smpObj[0]),
++          s1 = smpSlot[1], o1 = std::move(smpObj[1]),
++          s2 = smpSlot[2], o2 = std::move(smpObj[2]),
++          s3 = smpSlot[3], o3 = std::move(smpObj[3])
++        ] (DxvkContext* ctx) {
++          ctx->bindResourceSampler(s0, o0);
++          ctx->bindResourceSampler(s1, o1);
++          ctx->bindResourceSampler(s2, o2);
++          ctx->bindResourceSampler(s3, o3);
++        });
++      }
++      nSmp = 0u;
++    };
++
++    auto flushSrv = [&] () {
++      if (nSrv == 1u) {
++        EmitCs([
++          s0 = srvSlot[0], i0 = std::move(srvImg[0]), b0 = std::move(srvBuf[0])
++        ] (DxvkContext* ctx) {
++          ctx->bindResourceView(s0, i0, b0);
++        });
++      } else if (nSrv == 2u) {
++        EmitCs([
++          s0 = srvSlot[0], i0 = std::move(srvImg[0]), b0 = std::move(srvBuf[0]),
++          s1 = srvSlot[1], i1 = std::move(srvImg[1]), b1 = std::move(srvBuf[1])
++        ] (DxvkContext* ctx) {
++          ctx->bindResourceView(s0, i0, b0);
++          ctx->bindResourceView(s1, i1, b1);
++        });
++      } else if (nSrv == 3u) {
++        EmitCs([
++          s0 = srvSlot[0], i0 = std::move(srvImg[0]), b0 = std::move(srvBuf[0]),
++          s1 = srvSlot[1], i1 = std::move(srvImg[1]), b1 = std::move(srvBuf[1]),
++          s2 = srvSlot[2], i2 = std::move(srvImg[2]), b2 = std::move(srvBuf[2])
++        ] (DxvkContext* ctx) {
++          ctx->bindResourceView(s0, i0, b0);
++          ctx->bindResourceView(s1, i1, b1);
++          ctx->bindResourceView(s2, i2, b2);
++        });
++      } else if (nSrv == 4u) {
++        EmitCs([
++          s0 = srvSlot[0], i0 = std::move(srvImg[0]), b0 = std::move(srvBuf[0]),
++          s1 = srvSlot[1], i1 = std::move(srvImg[1]), b1 = std::move(srvBuf[1]),
++          s2 = srvSlot[2], i2 = std::move(srvImg[2]), b2 = std::move(srvBuf[2]),
++          s3 = srvSlot[3], i3 = std::move(srvImg[3]), b3 = std::move(srvBuf[3])
++        ] (DxvkContext* ctx) {
++          ctx->bindResourceView(s0, i0, b0);
++          ctx->bindResourceView(s1, i1, b1);
++          ctx->bindResourceView(s2, i2, b2);
++          ctx->bindResourceView(s3, i3, b3);
++        });
++      }
++      nSrv = 0u;
++    };
++
++    auto flushRes = [&] () {
++      if (nCb != 0u) flushCb();
++      if (nSmp != 0u) flushSmp();
++      if (nSrv != 0u) flushSrv();
++    };
++
++    for (uint32_t i = 0u; i < Count; ++i) {
++      const Se64DxvkCmd64& cmd = pCmds[i];
++      switch (cmd.kind) {
++      case 1u: { /* SE64_DXVK_CMD_UPLOAD_CB */
++        auto* pBuffer = static_cast<D3D11Buffer*>(cmd.p0);
++        if (unlikely(!pBuffer || pBuffer->GetMapMode() == D3D11_COMMON_BUFFER_MAP_MODE_NONE)) {
++          if (unlikely(nInv != 0u)) flushInv();
++          flushRes();
++          return int(i);
++        }
++        auto physSlice = pBuffer->DiscardSlice();
++        if (unlikely(!physSlice.mapPtr)) {
++          if (unlikely(nInv != 0u)) flushInv();
++          flushRes();
++          return int(i);
++        }
++        if (cmd.p1)
++          std::memcpy(physSlice.mapPtr, cmd.p1, cmd.u0);
++        else
++          std::memset(physSlice.mapPtr, 0, cmd.u0);
++        if (unlikely(nInv == 4u))
++          flushInv();
++        invBuf[nInv] = pBuffer->GetBuffer();
++        invSlice[nInv] = physSlice;
++        ++nInv;
++        break;
++      }
++      case 2u: { /* SE64_DXVK_CMD_VSCB1 (Wave 78: batched multi-slot EmitCs!) */
++        const uint32_t slot = cmd.u0;
++        if (unlikely(slot >= D3D11_COMMONSHADER_CONSTANT_BUFFER_API_SLOT_COUNT)) break;
++        auto* newBuffer = static_cast<D3D11Buffer*>(cmd.p0);
++        UINT constantCount = 0u;
++        if (likely(newBuffer != nullptr))
++          constantCount = std::min(newBuffer->Desc()->ByteWidth / 16u, UINT(D3D11_REQ_CONSTANT_BUFFER_ELEMENT_COUNT));
++        auto& b = m_state.vs.constantBuffers[slot];
++        if (b.buffer != newBuffer || b.constantCount != constantCount) {
++          b.buffer         = newBuffer;
++          b.constantOffset = 0u;
++          b.constantCount  = constantCount;
++          b.constantBound  = constantCount;
++          if (unlikely(nCb == 4u)) flushCb();
++          cbSlot[nCb]  = computeConstantBufferBinding(DxbcProgramType::VertexShader, slot);
++          cbSlice[nCb] = constantCount ? newBuffer->GetBufferSlice(0u, 16u * constantCount) : DxvkBufferSlice();
++          ++nCb;
++        }
++        break;
++      }
++      case 3u: { /* SE64_DXVK_CMD_PSCB1 (Wave 78: batched multi-slot EmitCs!) */
++        const uint32_t slot = cmd.u0;
++        if (unlikely(slot >= D3D11_COMMONSHADER_CONSTANT_BUFFER_API_SLOT_COUNT)) break;
++        auto* newBuffer = static_cast<D3D11Buffer*>(cmd.p0);
++        UINT constantCount = 0u;
++        if (likely(newBuffer != nullptr))
++          constantCount = std::min(newBuffer->Desc()->ByteWidth / 16u, UINT(D3D11_REQ_CONSTANT_BUFFER_ELEMENT_COUNT));
++        auto& b = m_state.ps.constantBuffers[slot];
++        if (b.buffer != newBuffer || b.constantCount != constantCount) {
++          b.buffer         = newBuffer;
++          b.constantOffset = 0u;
++          b.constantCount  = constantCount;
++          b.constantBound  = constantCount;
++          if (unlikely(nCb == 4u)) flushCb();
++          cbSlot[nCb]  = computeConstantBufferBinding(DxbcProgramType::PixelShader, slot);
++          cbSlice[nCb] = constantCount ? newBuffer->GetBufferSlice(0u, 16u * constantCount) : DxvkBufferSlice();
++          ++nCb;
++        }
++        break;
++      }
++      case 4u: { /* SE64_DXVK_CMD_PSSRV1 (Wave 78: batched multi-slot EmitCs!) */
++        const uint32_t slot = cmd.u0;
++        if (unlikely(slot >= D3D11_COMMONSHADER_INPUT_RESOURCE_SLOT_COUNT)) break;
++        auto* resView = static_cast<D3D11ShaderResourceView*>(cmd.p0);
++        if (m_state.ps.shaderResources.views[slot] != resView) {
++          if (unlikely(resView && resView->TestHazards())) {
++            if (TestSrvHazards<DxbcProgramType::PixelShader>(resView))
++              resView = nullptr;
++            m_state.ps.shaderResources.hazardous.set(slot, resView);
++          }
++          m_state.ps.shaderResources.views[slot] = resView;
++          if (unlikely(nSrv == 4u)) flushSrv();
++          srvSlot[nSrv] = computeSrvBinding(DxbcProgramType::PixelShader, slot);
++          srvImg[nSrv]  = resView != nullptr ? resView->GetImageView()  : nullptr;
++          srvBuf[nSrv]  = resView != nullptr ? resView->GetBufferView() : nullptr;
++          ++nSrv;
++        }
++        break;
++      }
++      case 5u: { /* SE64_DXVK_CMD_PSSMP1 (Wave 78: batched multi-slot EmitCs!) */
++        const uint32_t slot = cmd.u0;
++        if (unlikely(slot >= D3D11_COMMONSHADER_SAMPLER_SLOT_COUNT)) break;
++        auto* sampler = static_cast<D3D11SamplerState*>(cmd.p0);
++        if (m_state.ps.samplers[slot] != sampler) {
++          m_state.ps.samplers[slot] = sampler;
++          if (unlikely(nSmp == 4u)) flushSmp();
++          smpSlot[nSmp] = computeSamplerBinding(DxbcProgramType::PixelShader, slot);
++          smpObj[nSmp]  = sampler != nullptr ? sampler->GetDXVKSampler() : nullptr;
++          ++nSmp;
++        }
++        break;
++      }
++      case 6u: { /* SE64_DXVK_CMD_IB_VB0_DRAW (Wave 75+78: flushes batched binds + fuses up to 4 CB invs!) */
++        flushRes();
++        const uint32_t flags = cmd.u0 & 3u;
++        const DXGI_FORMAT ibFmt = static_cast<DXGI_FORMAT>(cmd.u0 >> 8);
++        bool bindIb = false;
++        DxvkBufferSlice ibSlice;
++        VkIndexType ibType = VK_INDEX_TYPE_UINT16;
++        if (flags & 1u) {
++          auto* pIb = static_cast<D3D11Buffer*>(cmd.p0);
++          bool upd = m_state.ia.indexBuffer.buffer != pIb;
++          if (upd)
++            m_state.ia.indexBuffer.buffer = pIb;
++          upd |= m_state.ia.indexBuffer.offset != cmd.u1
++              || m_state.ia.indexBuffer.format != ibFmt;
++          if (upd) {
++            m_state.ia.indexBuffer.offset = cmd.u1;
++            m_state.ia.indexBuffer.format = ibFmt;
++            ibType = ibFmt == DXGI_FORMAT_R16_UINT ? VK_INDEX_TYPE_UINT16 : VK_INDEX_TYPE_UINT32;
++            if (pIb != nullptr)
++              ibSlice = pIb->GetBufferSlice(cmd.u1);
++            bindIb = true;
++          }
++        }
++        bool bindVb = false;
++        DxvkBufferSlice vbSlice;
++        if (flags & 2u) {
++          auto* pVb0 = static_cast<D3D11Buffer*>(const_cast<void*>(cmd.p1));
++          bool upd = m_state.ia.vertexBuffers[0].buffer != pVb0;
++          if (upd)
++            m_state.ia.vertexBuffers[0].buffer = pVb0;
++          upd |= m_state.ia.vertexBuffers[0].offset != cmd.u3
++              || m_state.ia.vertexBuffers[0].stride != cmd.u2;
++          if (upd) {
++            m_state.ia.vertexBuffers[0].offset = cmd.u3;
++            m_state.ia.vertexBuffers[0].stride = cmd.u2;
++            if (pVb0 != nullptr)
++              vbSlice = pVb0->GetBufferSlice(cmd.u3);
++            bindVb = true;
++          }
++        }
++        if (nInv == 1u) {
++          EmitCs([
++            cB0 = std::move(invBuf[0]), cS0 = invSlice[0],
++            cBindIb = bindIb, cIbSlice = std::move(ibSlice), cIbType = ibType,
++            cBindVb = bindVb, cVbSlice = std::move(vbSlice), cVbStride = cmd.u2,
++            cIdxCount = cmd.u4, cStartIdx = cmd.u5, cBaseVtx = cmd.i0
++          ] (DxvkContext* ctx) {
++            ctx->invalidateBuffer(cB0, cS0);
++            if (cBindIb) ctx->bindIndexBuffer(cIbSlice, cIbType);
++            if (cBindVb) ctx->bindVertexBuffer(0, cVbSlice, cVbStride);
++            ctx->drawIndexed(cIdxCount, 1, cStartIdx, cBaseVtx, 0);
++          });
++        } else if (nInv == 2u) {
++          EmitCs([
++            cB0 = std::move(invBuf[0]), cS0 = invSlice[0],
++            cB1 = std::move(invBuf[1]), cS1 = invSlice[1],
++            cBindIb = bindIb, cIbSlice = std::move(ibSlice), cIbType = ibType,
++            cBindVb = bindVb, cVbSlice = std::move(vbSlice), cVbStride = cmd.u2,
++            cIdxCount = cmd.u4, cStartIdx = cmd.u5, cBaseVtx = cmd.i0
++          ] (DxvkContext* ctx) {
++            ctx->invalidateBuffer(cB0, cS0);
++            ctx->invalidateBuffer(cB1, cS1);
++            if (cBindIb) ctx->bindIndexBuffer(cIbSlice, cIbType);
++            if (cBindVb) ctx->bindVertexBuffer(0, cVbSlice, cVbStride);
++            ctx->drawIndexed(cIdxCount, 1, cStartIdx, cBaseVtx, 0);
++          });
++        } else if (nInv == 3u) {
++          EmitCs([
++            cB0 = std::move(invBuf[0]), cS0 = invSlice[0],
++            cB1 = std::move(invBuf[1]), cS1 = invSlice[1],
++            cB2 = std::move(invBuf[2]), cS2 = invSlice[2],
++            cBindIb = bindIb, cIbSlice = std::move(ibSlice), cIbType = ibType,
++            cBindVb = bindVb, cVbSlice = std::move(vbSlice), cVbStride = cmd.u2,
++            cIdxCount = cmd.u4, cStartIdx = cmd.u5, cBaseVtx = cmd.i0
++          ] (DxvkContext* ctx) {
++            ctx->invalidateBuffer(cB0, cS0);
++            ctx->invalidateBuffer(cB1, cS1);
++            ctx->invalidateBuffer(cB2, cS2);
++            if (cBindIb) ctx->bindIndexBuffer(cIbSlice, cIbType);
++            if (cBindVb) ctx->bindVertexBuffer(0, cVbSlice, cVbStride);
++            ctx->drawIndexed(cIdxCount, 1, cStartIdx, cBaseVtx, 0);
++          });
++        } else if (nInv == 4u) {
++          EmitCs([
++            cB0 = std::move(invBuf[0]), cS0 = invSlice[0],
++            cB1 = std::move(invBuf[1]), cS1 = invSlice[1],
++            cB2 = std::move(invBuf[2]), cS2 = invSlice[2],
++            cB3 = std::move(invBuf[3]), cS3 = invSlice[3],
++            cBindIb = bindIb, cIbSlice = std::move(ibSlice), cIbType = ibType,
++            cBindVb = bindVb, cVbSlice = std::move(vbSlice), cVbStride = cmd.u2,
++            cIdxCount = cmd.u4, cStartIdx = cmd.u5, cBaseVtx = cmd.i0
++          ] (DxvkContext* ctx) {
++            ctx->invalidateBuffer(cB0, cS0);
++            ctx->invalidateBuffer(cB1, cS1);
++            ctx->invalidateBuffer(cB2, cS2);
++            ctx->invalidateBuffer(cB3, cS3);
++            if (cBindIb) ctx->bindIndexBuffer(cIbSlice, cIbType);
++            if (cBindVb) ctx->bindVertexBuffer(0, cVbSlice, cVbStride);
++            ctx->drawIndexed(cIdxCount, 1, cStartIdx, cBaseVtx, 0);
++          });
++        } else {
++          EmitCs([
++            cBindIb = bindIb, cIbSlice = std::move(ibSlice), cIbType = ibType,
++            cBindVb = bindVb, cVbSlice = std::move(vbSlice), cVbStride = cmd.u2,
++            cIdxCount = cmd.u4, cStartIdx = cmd.u5, cBaseVtx = cmd.i0
++          ] (DxvkContext* ctx) {
++            if (cBindIb) ctx->bindIndexBuffer(cIbSlice, cIbType);
++            if (cBindVb) ctx->bindVertexBuffer(0, cVbSlice, cVbStride);
++            ctx->drawIndexed(cIdxCount, 1, cStartIdx, cBaseVtx, 0);
++          });
++        }
++        nInv = 0u;
++        break;
++      }
++      case 7u: { /* SE64_DXVK_CMD_IB */
++        auto* pIb = static_cast<D3D11Buffer*>(cmd.p0);
++        const DXGI_FORMAT ibFmt = static_cast<DXGI_FORMAT>(cmd.u0);
++        bool upd = m_state.ia.indexBuffer.buffer != pIb;
++        if (upd)
++          m_state.ia.indexBuffer.buffer = pIb;
++        upd |= m_state.ia.indexBuffer.offset != cmd.u1 || m_state.ia.indexBuffer.format != ibFmt;
++        if (upd) {
++          m_state.ia.indexBuffer.offset = cmd.u1;
++          m_state.ia.indexBuffer.format = ibFmt;
++          EmitCs([
++            cIbSlice = pIb != nullptr ? pIb->GetBufferSlice(cmd.u1) : DxvkBufferSlice(),
++            cIbType  = ibFmt == DXGI_FORMAT_R16_UINT ? VK_INDEX_TYPE_UINT16 : VK_INDEX_TYPE_UINT32
++          ] (DxvkContext* ctx) {
++            ctx->bindIndexBuffer(cIbSlice, cIbType);
++          });
++        }
++        break;
++      }
++      case 8u: { /* SE64_DXVK_CMD_VB0 */
++        auto* pVb0 = static_cast<D3D11Buffer*>(cmd.p0);
++        bool upd = m_state.ia.vertexBuffers[0].buffer != pVb0;
++        if (upd)
++          m_state.ia.vertexBuffers[0].buffer = pVb0;
++        upd |= m_state.ia.vertexBuffers[0].offset != cmd.u1 || m_state.ia.vertexBuffers[0].stride != cmd.u0;
++        if (upd) {
++          m_state.ia.vertexBuffers[0].offset = cmd.u1;
++          m_state.ia.vertexBuffers[0].stride = cmd.u0;
++          EmitCs([
++            cVbSlice  = pVb0 != nullptr ? pVb0->GetBufferSlice(cmd.u1) : DxvkBufferSlice(),
++            cVbStride = cmd.u0
++          ] (DxvkContext* ctx) {
++            ctx->bindVertexBuffer(0, cVbSlice, cVbStride);
++          });
++        }
++        break;
++      }
++      case 9u: { /* SE64_DXVK_CMD_VS_SH */
++        auto* sh = static_cast<D3D11VertexShader*>(cmd.p0);
++        if (m_state.vs.shader != sh) {
++          m_state.vs.shader = sh;
++          BindShader<DxbcProgramType::VertexShader>(GetCommonShader(sh));
++        }
++        break;
++      }
++      case 10u: { /* SE64_DXVK_CMD_PS_SH */
++        auto* sh = static_cast<D3D11PixelShader*>(cmd.p0);
++        if (m_state.ps.shader != sh) {
++          m_state.ps.shader = sh;
++          BindShader<DxbcProgramType::PixelShader>(GetCommonShader(sh));
++        }
++        break;
++      }
++      case 11u: { /* SE64_DXVK_CMD_IL */
++        auto* il = static_cast<D3D11InputLayout*>(cmd.p0);
++        if (m_state.ia.inputLayout != il) {
++          bool equal = (m_state.ia.inputLayout != nullptr && il != nullptr)
++            ? m_state.ia.inputLayout->Compare(il) : false;
++          m_state.ia.inputLayout = il;
++          if (!equal)
++            ApplyInputLayout();
++        }
++        break;
++      }
++      case 12u: { /* SE64_DXVK_CMD_TOPO */
++        const auto topo = static_cast<D3D11_PRIMITIVE_TOPOLOGY>(cmd.u0);
++        if (m_state.ia.primitiveTopology != topo) {
++          m_state.ia.primitiveTopology = topo;
++          ApplyPrimitiveTopology();
++        }
++        break;
++      }
++      case 13u: { /* SE64_DXVK_CMD_RS */
++        auto* rs = static_cast<D3D11RasterizerState*>(cmd.p0);
++        if (m_state.rs.state != rs) {
++          const bool currSc = m_state.rs.state != nullptr ? m_state.rs.state->Desc()->ScissorEnable : false;
++          const bool nextSc = rs != nullptr ? rs->Desc()->ScissorEnable : false;
++          m_state.rs.state = rs;
++          ApplyRasterizerState();
++          if (currSc != nextSc)
++            ApplyViewportState();
++        }
++        break;
++      }
++      case 14u: { /* SE64_DXVK_CMD_DS */
++        auto* ds = static_cast<D3D11DepthStencilState*>(cmd.p0);
++        if (m_state.om.dsState != ds) {
++          m_state.om.dsState = ds;
++          ApplyDepthStencilState();
++        }
++        if (m_state.om.stencilRef != cmd.u0) {
++          m_state.om.stencilRef = cmd.u0;
++          ApplyStencilRef();
++        }
++        break;
++      }
++      case 15u: { /* SE64_DXVK_CMD_SCISSOR1 */
++        const D3D11_RECT r = { int32_t(cmd.u0), int32_t(cmd.u1), int32_t(cmd.u2), int32_t(cmd.u3) };
++        bool dirty = m_state.rs.numScissors != 1u;
++        m_state.rs.numScissors = 1u;
++        if (r.bottom >= r.top && r.right >= r.left) {
++          const D3D11_RECT& sr = m_state.rs.scissors[0];
++          dirty |= sr.top != r.top || sr.left != r.left || sr.bottom != r.bottom || sr.right != r.right;
++          m_state.rs.scissors[0] = r;
++        }
++        if (m_state.rs.state != nullptr && dirty && m_state.rs.state->Desc()->ScissorEnable)
++          ApplyViewportState();
++        break;
++      }
++      case 16u: { /* SE64_DXVK_CMD_BLEND */
++        auto* bs = static_cast<D3D11BlendState*>(cmd.p0);
++        if (m_state.om.cbState != bs || m_state.om.sampleMask != cmd.u4) {
++          m_state.om.cbState = bs;
++          m_state.om.sampleMask = cmd.u4;
++          ApplyBlendState();
++        }
++        if (cmd.u5 != 0u) {
++          uint32_t bits[4] = { cmd.u0, cmd.u1, cmd.u2, cmd.u3 };
++          for (uint32_t k = 0u; k < 4u; ++k)
++            std::memcpy(&m_state.om.blendFactor[k], &bits[k], 4u);
++          ApplyBlendFactor();
++        }
++        break;
++      }
++      default:
++        if (unlikely(nInv != 0u)) flushInv();
++        flushRes();
++        return int(i);
++      }
++    }
++
++    if (unlikely(nInv != 0u)) flushInv();
++    flushRes();
++    return int(Count);
++  }
++
+ }
+--- a/src/d3d11/d3d11_main.cpp
++++ b/src/d3d11/d3d11_main.cpp
+@@ -71,6 +71,17 @@
+   }
+ 
+ 
++  DLLEXPORT int se64_dxvk_exec_batch64(
++          ID3D11DeviceContext*  pContext,
++    const void*                 pCmds,
++          uint32_t              Count) {
++    if (unlikely(!pContext || !pCmds || pContext->GetType() != D3D11_DEVICE_CONTEXT_IMMEDIATE))
++      return -1;
++    return static_cast<D3D11ImmediateContext*>(pContext)->Se64ExecBatch(
++      static_cast<const D3D11DeviceContext::Se64DxvkCmd64*>(pCmds), Count);
++  }
++
++
+   DLLEXPORT HRESULT __stdcall D3D11CoreCreateDevice(
+           IDXGIFactory*       pFactory,
+           IDXGIAdapter*       pAdapter,
