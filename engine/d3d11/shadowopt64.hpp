@@ -184,7 +184,7 @@ inline Config parse_config_text(const char* text) {
  return cfg;
 }
 
-struct State {
+struct __attribute__((visibility("hidden"))) State {
  bool resolved = false;
  bool env_pinned = false;
  Config cfg{};
@@ -685,8 +685,11 @@ struct State {
 
  /* Intercepts Draw / DrawIndexed / DrawInstanced / DrawIndexedInstanced / DrawAuto / Draw*Indirect.
   * Fast path when OFF or non-eligible pass: single predicted-not-taken bool check! */
- bool should_skip_draw() {
+ inline __attribute__((always_inline)) bool should_skip_draw() {
   if (__builtin_expect(!cur_skip_active, 1)) return false;
+  return should_skip_draw_slow();
+ }
+ __attribute__((noinline, cold)) bool should_skip_draw_slow() {
   if (!enabled() || cur_rt_count != 0 || cur_entry_idx < 0 || (size_t)cur_entry_idx >= dsv_cache.size()) {
    cur_skip_active = false;
    return false;

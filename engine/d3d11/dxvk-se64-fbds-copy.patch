@@ -1,0 +1,27 @@
+--- a/src/dxvk/dxvk_device.cpp
++++ b/src/dxvk/dxvk_device.cpp
+@@ -277,10 +277,21 @@
+   
+   DxvkDevicePerfHints DxvkDevice::getPerfHints() {
+     DxvkDevicePerfHints hints;
++    Tristate fbDsCopy = m_instance->config().getOption<Tristate>(
++      "dxvk.preferFbDepthStencilCopy", Tristate::Auto);
++    const char* fbDsEnv = std::getenv("SE64_DXVK_FB_DS_COPY");
++    if (fbDsEnv && fbDsEnv[0] == '1' && !fbDsEnv[1])
++      fbDsCopy = Tristate::True;
++    else if (fbDsEnv && fbDsEnv[0] == '0' && !fbDsEnv[1])
++      fbDsCopy = Tristate::False;
++    bool amdDefault =
++         m_adapter->matchesDriver(DxvkGpuVendor::Amd, VK_DRIVER_ID_MESA_RADV_KHR, 0, 0)
++      || m_adapter->matchesDriver(DxvkGpuVendor::Amd, VK_DRIVER_ID_AMD_OPEN_SOURCE_KHR, 0, 0)
++      || m_adapter->matchesDriver(DxvkGpuVendor::Amd, VK_DRIVER_ID_AMD_PROPRIETARY_KHR, 0, 0);
+     hints.preferFbDepthStencilCopy = m_extensions.extShaderStencilExport
+-      && (m_adapter->matchesDriver(DxvkGpuVendor::Amd, VK_DRIVER_ID_MESA_RADV_KHR, 0, 0)
+-       || m_adapter->matchesDriver(DxvkGpuVendor::Amd, VK_DRIVER_ID_AMD_OPEN_SOURCE_KHR, 0, 0)
+-       || m_adapter->matchesDriver(DxvkGpuVendor::Amd, VK_DRIVER_ID_AMD_PROPRIETARY_KHR, 0, 0));
++      && (fbDsCopy == Tristate::True || (fbDsCopy == Tristate::Auto && amdDefault));
++    if (hints.preferFbDepthStencilCopy && fbDsCopy == Tristate::True)
++      Logger::info("DXVK: SE64 preferFbDepthStencilCopy enabled (VK_EXT_shader_stencil_export)");
+     hints.preferFbResolve = m_extensions.amdShaderFragmentMask
+       && (m_adapter->matchesDriver(DxvkGpuVendor::Amd, VK_DRIVER_ID_AMD_OPEN_SOURCE_KHR, 0, 0)
+        || m_adapter->matchesDriver(DxvkGpuVendor::Amd, VK_DRIVER_ID_AMD_PROPRIETARY_KHR, 0, 0));

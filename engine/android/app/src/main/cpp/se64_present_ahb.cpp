@@ -254,8 +254,20 @@ static void se64_ahb_frame_on_complete(void* context, ASurfaceTransactionStats* 
     Se64PresentAhbMessage m;
     int sock, prev, relfd = -1, rc;
     pthread_mutex_lock(&g_ahb.mutex);
-    if (stats && g_ahb.control)
-        relfd = ASurfaceTransactionStats_getPreviousReleaseFenceFd(stats, g_ahb.control);
+    /* The callback of a transaction applied on an OLD control can land after that control was released and
+     * a new one created (surface lifecycle / relaunch). getPreviousReleaseFenceFd() aborts the whole app
+     * ("ASurfaceControl not found", Odin 2026-11-25 08:21) when asked for a control that is not part of the
+     * stats, so query it only when the current control is in this transaction. */
+    if (stats && g_ahb.control) {
+        ASurfaceControl** ctrls = NULL;
+        size_t nctrl = 0, i;
+        int found = 0;
+        ASurfaceTransactionStats_getASurfaceControls(stats, &ctrls, &nctrl);
+        for (i = 0; ctrls && i < nctrl; ++i) if (ctrls[i] == g_ahb.control) { found = 1; break; }
+        if (ctrls) ASurfaceTransactionStats_releaseASurfaceControls(ctrls);
+        if (found) relfd = ASurfaceTransactionStats_getPreviousReleaseFenceFd(stats, g_ahb.control);
+        else LOGW("on_complete for a stale surface control (slot %d): release fence skipped", cur);
+    }
     sock = g_ahb.app_sock;
     prev = g_ahb.prev_slot;
     g_ahb.prev_slot = cur;

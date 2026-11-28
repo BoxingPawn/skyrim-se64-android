@@ -77,8 +77,17 @@ typedef struct Se64CbpcBoneSim64 {
 } Se64CbpcBoneSim64;
 
 typedef struct Se64CbpcActorSim64 {
-    uint8_t          used;
-    uint32_t         form_id;
+    uint8_t           used;
+    uint32_t          form_id;
+    /* sksefast: per-(actor, root_3d) NiNode cache (refreshed on root change or every 60 frames) */
+    uint64_t          cached_actor_va;
+    uint64_t          cached_root_va;
+    uint64_t          cached_arena_base;
+    uint32_t          cache_age;
+    uint8_t           col_valid[SE64_CBPC_MAX_COL_NODES];
+    uint64_t          col_nva[SE64_CBPC_MAX_COL_NODES];
+    uint8_t           bone_valid[SE64_CBPC_MAX_BONES];
+    uint64_t          bone_nva[SE64_CBPC_MAX_BONES];
     Se64CbpcBoneSim64 bones[SE64_CBPC_MAX_BONES];
 } Se64CbpcActorSim64;
 
@@ -438,8 +447,9 @@ static inline void se64_cbpc_destroy64(Se64CbpcStore64 *st) {
     pthread_mutex_destroy(&st->mu);
 }
 
-static inline void se64_cbpc_step_frame64(
-    Se64CbpcStore64 *st, Se64SkseScaleformCtx64 *arena, SeCpu *c, uint64_t now_ns
+static inline void se64_cbpc_step_frame_shared64(
+    Se64CbpcStore64 *st, Se64SkseScaleformCtx64 *arena, SeCpu *c, uint64_t now_ns,
+    uint64_t player_va, const Se64WhLightActor64 *snaps, uint32_t scount
 ) {
     if (!st || !st->initialized || !st->enabled || !st->active_config) return;
     if (!arena || !c || c->error != SE_OK || c->r[4] < 0x1000u + 256u) return;
@@ -458,19 +468,13 @@ static inline void se64_cbpc_step_frame64(
     if (dt < 0.004f) dt = 0.004f;
     if (dt > 0.033f) dt = 0.033f;
 
-    uint64_t player_va = 0u;
-    (void)se64_wh_try_load_u64(c, SE64_WH_VA_THE_PLAYER, &player_va);
     float ppos[3] = { 0.0f, 0.0f, 0.0f };
     if (player_va) {
         (void)se64_wh_try_load_f32(c, player_va + SE64_WH_OFF_REFR_POSITION + 0u, &ppos[0]);
         (void)se64_wh_try_load_f32(c, player_va + SE64_WH_OFF_REFR_POSITION + 4u, &ppos[1]);
         (void)se64_wh_try_load_f32(c, player_va + SE64_WH_OFF_REFR_POSITION + 8u, &ppos[2]);
     }
-
-    Se64WhActorSnap64 snaps[SE64_CBPC_MAX_ACTORS];
-    uint32_t scount = 0u;
-    int scan_rc = se64_wh_read_active_actors64(c, snaps, SE64_CBPC_MAX_ACTORS, &scount, 0);
-    if (scan_rc != SE64_WH_OK && !player_va) return;
+    if (scount == 0u && !player_va) return;
 
     uint64_t cand_vas[SE64_CBPC_MAX_ACTORS];
     uint32_t cand_fids[SE64_CBPC_MAX_ACTORS];
@@ -508,6 +512,24 @@ static inline void se64_cbpc_step_frame64(
             if (bft == SE64_WH_FORMTYPE_NPC && (bflags & 1u) != 0u) is_fem = 1;
         }
 
+        /* sksefast: skip actors that have zero eligible mapped bones BEFORE doing any Get3D/collider work
+         * (eliminates 64 guest calls/frame for every male NPC when male_physics == 0). */
+        uint32_t nbones = (st->map_count < SE64_CBPC_MAX_BONES) ? st->map_count : SE64_CBPC_MAX_BONES;
+        int any_eligible = 0;
+        for (uint32_t bi = 0u; bi < nbones; ++bi) {
+            const Se64CbpcMapNode64 *mn = &st->map_nodes[bi];
+            if (!mn->used) continue;
+            if (mn->require_female && !is_fem && !st->male_physics) continue;
+            if (mn->require_player && ava != player_va) continue;
+            any_eligible = 1;
+            break;
+        }
+        if (!any_eligible) continue;
+
+        /* Call GetCurrent3D ONCE per eligible actor instead of once per collider+bone (up to 32x). */
+        uint64_t root_va = se64_skee_get_root_3d_ctx64(c, ava);
+        if (!root_va) continue;
+
         Se64CbpcActorSim64 *asim = NULL;
         for (uint32_t k = 0u; k < SE64_CBPC_MAX_ACTORS; ++k) {
             if (st->actors[k].used && st->actors[k].form_id == afid) { asim = &st->actors[k]; break; }
@@ -516,14 +538,29 @@ static inline void se64_cbpc_step_frame64(
         if (!asim) continue;
         if (!asim->used) { memset(asim, 0, sizeof(*asim)); asim->used = 1u; asim->form_id = afid; }
 
-        /* Resolve active colliders on this actor (up to 16 world spheres) */
+        if (asim->cached_actor_va != ava || asim->cached_root_va != root_va ||
+            asim->cached_arena_base != arena->guest_arena_base || ++asim->cache_age >= 60u) {
+            memset(asim->col_valid, 0, sizeof(asim->col_valid));
+            memset(asim->bone_valid, 0, sizeof(asim->bone_valid));
+            asim->cached_actor_va = ava;
+            asim->cached_root_va = root_va;
+            asim->cached_arena_base = arena->guest_arena_base;
+            asim->cache_age = 0u;
+        }
+
+        /* Resolve active colliders on this actor (up to 16 world spheres) using cached NiNodes */
         float col_pos[16][3];
         float col_rad[16];
         uint32_t ncol = 0u;
         for (uint32_t ci = 0u; ci < st->col_count && ncol < 16u; ++ci) {
             const Se64CbpcColNode64 *cn = &st->col_nodes[ci];
             if (!cn->used || !cn->is_collider || cn->sphere_count == 0u) continue;
-            uint64_t nva = se64_skee_find_ni_node_ctx64(arena, c, ava, cn->node_name);
+            uint64_t nva = asim->col_valid[ci] ? asim->col_nva[ci] : 0u;
+            if (!asim->col_valid[ci]) {
+                nva = se64_skee_find_ni_node_from_root64(arena, c, root_va, cn->node_name);
+                asim->col_nva[ci] = nva;
+                asim->col_valid[ci] = 1u;
+            }
             if (!nva) continue;
             float wt[3] = { 0.0f, 0.0f, 0.0f };
             (void)se64_wh_try_load_f32(c, nva + SE64_SKSE_OFF_NIAVOBJ_WORLD_TRANS + 0u, &wt[0]);
@@ -536,7 +573,6 @@ static inline void se64_cbpc_step_frame64(
             ncol++;
         }
 
-        uint32_t nbones = (st->map_count < SE64_CBPC_MAX_BONES) ? st->map_count : SE64_CBPC_MAX_BONES;
         for (uint32_t bi = 0u; bi < nbones; ++bi) {
             const Se64CbpcMapNode64 *mn = &st->map_nodes[bi];
             if (!mn->used) continue;
@@ -545,7 +581,12 @@ static inline void se64_cbpc_step_frame64(
             const Se64CbpcAliasCfg64 *acfg = se64_cbpc_get_alias_unlocked64(st, mn->alias, 0);
             if (!acfg) continue;
 
-            uint64_t nva = se64_skee_find_ni_node_ctx64(arena, c, ava, mn->node_name);
+            uint64_t nva = asim->bone_valid[bi] ? asim->bone_nva[bi] : 0u;
+            if (!asim->bone_valid[bi]) {
+                nva = se64_skee_find_ni_node_from_root64(arena, c, root_va, mn->node_name);
+                asim->bone_nva[bi] = nva;
+                asim->bone_valid[bi] = 1u;
+            }
             if (!nva) continue;
 
             float lt[3] = {0}, wt[3] = {0};
@@ -601,8 +642,10 @@ static inline void se64_cbpc_step_frame64(
             float time_scale = acfg->time_step > 0.0f ? acfg->time_step : 0.8f;
             float s = step * time_scale;
 
+            int bone_moved = 0;
             for (int ax = 0; ax < 3; ++ax) {
-                float x = bs->offset[ax];
+                float prev_x = bs->offset[ax];
+                float x = prev_x;
                 float v = bs->vel[ax];
                 float spring = -acfg->stiffness * x - acfg->stiffness2 * x * fabsf(x) - acfg->damping * v;
                 if (ax == 2) spring += acfg->gravity_bias * acfg->gravity_corr;
@@ -615,17 +658,34 @@ static inline void se64_cbpc_step_frame64(
                 bs->vel[ax] = v;
                 bs->offset[ax] = x;
 
-                float new_t = bs->base_local[ax] + x * acfg->linear[ax];
-                uint32_t bits = 0u;
-                memcpy(&bits, &new_t, 4u);
-                (void)se64_coop_try_store_u32(
-                    c, nva + SE64_SKSE_OFF_NIAVOBJ_LOCAL_TRANS + (uint64_t)ax * 4u, bits);
+                if (fabsf(x) > 1e-6f || fabsf(prev_x) > 1e-6f) {
+                    bone_moved = 1;
+                    float new_t = bs->base_local[ax] + x * acfg->linear[ax];
+                    uint32_t bits = 0u;
+                    memcpy(&bits, &new_t, 4u);
+                    (void)se64_coop_try_store_u32(
+                        c, nva + SE64_SKSE_OFF_NIAVOBJ_LOCAL_TRANS + (uint64_t)ax * 4u, bits);
+                }
             }
-            se64_skee_call_update_world64(arena, c, nva);
+            if (bone_moved) se64_skee_call_update_world64(arena, c, nva);
             st->bones_stepped++;
         }
     }
     pthread_mutex_unlock(&st->mu);
+}
+
+static inline void se64_cbpc_step_frame64(
+    Se64CbpcStore64 *st, Se64SkseScaleformCtx64 *arena, SeCpu *c, uint64_t now_ns
+) {
+    if (!st || !st->initialized || !st->enabled || !st->active_config) return;
+    if (!arena || !c || c->error != SE_OK || c->r[4] < 0x1000u + 256u) return;
+    if (st->map_count == 0u || st->alias_count == 0u) return;
+    uint64_t player_va = 0u;
+    (void)se64_wh_try_load_u64(c, SE64_WH_VA_THE_PLAYER, &player_va);
+    Se64WhLightActor64 snaps[SE64_CBPC_MAX_ACTORS];
+    uint32_t scount = 0u;
+    (void)se64_wh_read_active_actors_light64(c, snaps, SE64_CBPC_MAX_ACTORS, &scount);
+    se64_cbpc_step_frame_shared64(st, arena, c, now_ns, player_va, snaps, scount);
 }
 
 #ifdef __cplusplus

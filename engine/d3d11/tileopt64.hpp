@@ -102,7 +102,7 @@ inline void unbind_gfx_srv_slot(ID3D11DeviceContext* ctx, unsigned stage, UINT s
  }
 }
 
-struct State {
+struct __attribute__((visibility("hidden"))) State {
  int mode = -1; /* -1 unresolved, 0 off, 1 on */
  std::FILE* log_out = nullptr; /* nullptr -> stderr */
  int (*switch_reader)(const char* leaf) = nullptr;
@@ -404,8 +404,7 @@ struct State {
  }
 
  /* Called right before any native Draw* call (and AFTER ge1p_pre/dseqzfill DS override!). */
- void before_draw(ID3D11DeviceContext* ctx, bool ds_overridden) {
-  if (__builtin_expect(!deferred, 1)) return;
+ __attribute__((noinline,cold)) void before_draw_slow(ID3D11DeviceContext* ctx, bool ds_overridden) {
   bool writes = true;
   if (!ds_overridden && ds_valid) {
    writes = ds_state_writes(cur_ds);
@@ -419,6 +418,10 @@ struct State {
    if (active_ds) active_ds->Release();
   }
   if (writes) materialize(ctx, FlushReason::Write);
+ }
+ inline __attribute__((always_inline)) void before_draw(ID3D11DeviceContext* ctx, bool ds_overridden) {
+  if (__builtin_expect(!deferred, 1)) return;
+  before_draw_slow(ctx, ds_overridden);
  }
 
  void before_clear_dsv(ID3D11DeviceContext* ctx, ID3D11DepthStencilView* target_dsv) {
@@ -439,8 +442,9 @@ struct State {
   materialize(ctx, FlushReason::Get);
  }
 
- void before_transfer(ID3D11DeviceContext* ctx) {
+ void before_transfer(ID3D11DeviceContext* ctx, ID3D11Resource* dst = nullptr, ID3D11Resource* src = nullptr) {
   if (__builtin_expect(!deferred, 1)) return;
+  if ((dst || src) && deferred_depth_res && dst != deferred_depth_res && src != deferred_depth_res) return;
   materialize(ctx, FlushReason::Other);
  }
 
@@ -478,6 +482,35 @@ struct State {
    if (r) srv_nonnull[stage][word] |= bit;
    else   srv_nonnull[stage][word] &= ~bit;
   }
+ }
+
+ /* Wave 65 (bfdd32): Hot always_inline PS SRV tracker for start+count<=16 with pre-resolved resources. */
+ __attribute__((always_inline)) void on_set_ps_srvs_fast(
+     ID3D11DeviceContext* ctx, uint32_t start, uint32_t count,
+     ID3D11ShaderResourceView* const* views, ID3D11Resource* const* resources) {
+  uint64_t mask = srv_nonnull[0][0];
+  ID3D11Resource** dst = srv_res[0] + start;
+  const bool def = deferred;
+  ID3D11Resource* const ddr = deferred_depth_res;
+  for (uint32_t i = 0; i < count; ++i) {
+   ID3D11ShaderResourceView* const sv = views[i];
+   ID3D11Resource* r = nullptr;
+   if (sv) {
+    r = resources[i];
+    if (__builtin_expect(!r, 0)) {
+     sv->GetResource(&r);
+     if (r) r->Release();
+    }
+    if (__builtin_expect(def && r != nullptr && r == ddr, 0)) {
+     materialize(ctx, FlushReason::Other);
+     r = nullptr;
+    }
+   }
+   dst[i] = r;
+   const uint64_t bit = UINT64_C(1) << (start + i);
+   if (r) mask |= bit; else mask &= ~bit;
+  }
+  srv_nonnull[0][0] = mask;
  }
 
  void on_clear_state() {

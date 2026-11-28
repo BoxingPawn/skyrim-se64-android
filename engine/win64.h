@@ -114,7 +114,7 @@ static inline int se_win_export(SeWin *w,const char *name,uint64_t address){
     w->exports[w->export_count++]=(SeWinExport){name,address};return 1;
 }
 static inline void se_win_error(SeCpu *c,uint32_t error){
-    c->last_error=error;if(c->gs_base)se_store(c,c->gs_base+0x68,error,4);
+    c->last_error=error;if(c->gs_base)se_crt_store4_fast64(c,c->gs_base+0x68,error);
 }
 static inline uint64_t se_win_tid(void){return (uint32_t)syscall(SYS_gettid);}
 /* gate held */

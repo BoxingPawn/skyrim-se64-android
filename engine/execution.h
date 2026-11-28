@@ -31,6 +31,7 @@
 #include "jobwake64.h" /* R21 jobwake1: opt-in se64.jobwake spin + diag (driver side only) */
 #include "nt_turnfree_ctx64.h"     /* parallel-aware guards (phase 5.2, par2) */
 #include "nt_turnfree_block64.h"   /* turn-free blocking protocol (phase 5.2, par3 step 2) */
+#include "jobpath64.h"            /* R21 jobpath: jpwait/jpsem (also pulled in by semaphore.h) */
 #include "contention64.h"
 #include "native_sched64.h"
 #include "core_plan64.h"
@@ -832,7 +833,7 @@ __attribute__((weak,noinline,visibility("default"))) int se_execution_guest_call
 }
 /* R21 jobwake1: guest return address of the current import (diag key); 0 if unreadable */
 static inline uint64_t se64_jobwake_site64(SeCpu*c){
- const void*p=se_ptr(c,c->r[4],8,0);if(!p){c->error=0;return 0;}
+ const void*p=se_crt_ptr_fast64(c,c->r[4],8,0);if(!p){c->error=0;return 0;}
  uint64_t v;memcpy(&v,p,8);return v;
 }
 /* Scaled variant (time_scale64.h): finite WaitForSingleObject timeouts are
@@ -985,7 +986,7 @@ static inline int se_execution_wait_lane64(SeCpu*c,SeExecutionTurn*t,SeEvents*ev
  if(ex&&(uint32_t)c->r[8])return SE_CS_LANE_FALLBACK; /* alertable: APC delivery stays on the full path */
  int is_sem=se_sem_range(handle),is_event=se_event_range(handle);
  if(!is_sem&&!is_event)return SE_CS_LANE_FALLBACK;
- if(!se_ptr(c,c->r[4],8,0)){c->error=0;return SE_CS_LANE_FALLBACK;}
+ if(!se_crt_ptr_fast64(c,c->r[4],8,0)){c->error=0;return SE_CS_LANE_FALLBACK;}
  ms=se_time_scale_timeout_dword64(scale,ms);
  SeCpu native={0};native.last_error=c->last_error;
  se_execution_epoch_pause64(t);
@@ -1006,7 +1007,7 @@ static inline int se_execution_signal_lane64(SeCpu*c,SeExecutionTurn*t,SeEvents*
  uint64_t handle=c->r[1];
  if(op==SE_EVENT_SET||op==SE_EVENT_RESET){if(!se_event_range(handle))return SE_CS_LANE_FALLBACK;}
  else if(!se_sem_range(handle))return SE_CS_LANE_FALLBACK;
- if(!se_ptr(c,c->r[4],8,0)){c->error=0;return SE_CS_LANE_FALLBACK;}
+ if(!se_crt_ptr_fast64(c,c->r[4],8,0)){c->error=0;return SE_CS_LANE_FALLBACK;}
  if(op==SE_EVENT_SET||op==SE_EVENT_RESET)return se_event_import(c,events,op);
  return se_sem_import(c,sems,SE_SEM_RELEASE);
 }

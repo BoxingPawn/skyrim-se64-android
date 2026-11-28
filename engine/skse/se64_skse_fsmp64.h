@@ -70,6 +70,12 @@ typedef struct Se64FsmpBoneState64 {
     float    offset[3];
     float    vel[3];
     uint8_t  base_captured;
+    /* sksefast2: per-bone NiNode cache (refreshed on root change or every 60 frames) */
+    uint64_t cached_actor_va;
+    uint64_t cached_root_va;
+    uint64_t cached_arena_base;
+    uint64_t cached_nva;
+    uint32_t cache_age;
 } Se64FsmpBoneState64;
 
 typedef struct Se64FsmpStore64 {
@@ -512,8 +518,9 @@ static inline void se64_fsmp_reset_physics64(Se64FsmpStore64 *st, uint32_t actor
     pthread_mutex_unlock(&st->mu);
 }
 
-static inline void se64_fsmp_step_frame64(
-    Se64FsmpStore64 *st, Se64SkseScaleformCtx64 *arena, SeCpu *c, uint64_t now_ns
+static inline void se64_fsmp_step_frame_shared64(
+    Se64FsmpStore64 *st, Se64SkseScaleformCtx64 *arena, SeCpu *c, uint64_t now_ns,
+    uint64_t player_va, const Se64WhLightActor64 *snaps, uint32_t scount
 ) {
     if (!st || !st->initialized || !st->enabled || st->system_count == 0u || st->binding_count == 0u) return;
     if (!arena || !c || c->error != SE_OK || c->r[4] < 0x1000u + 256u) return;
@@ -526,11 +533,8 @@ static inline void se64_fsmp_step_frame64(
     if (dt < 0.004f) dt = 0.004f;
     if (dt > 0.033f) dt = 0.033f;
 
-    uint64_t player_va = 0u;
-    (void)se64_wh_try_load_u64(c, SE64_WH_VA_THE_PLAYER, &player_va);
-    Se64WhActorSnap64 snaps[SE64_FSMP_MAX_ACTORS];
-    uint32_t scount = 0u;
-    (void)se64_wh_read_active_actors64(c, snaps, SE64_FSMP_MAX_ACTORS, &scount, 0);
+    uint32_t player_fid = 0u;
+    if (player_va) (void)se64_wh_try_load_u32(c, player_va + SE64_WH_OFF_FORM_ID, &player_fid);
 
     pthread_mutex_lock(&st->mu);
     float wind_x = st->wind_enabled ? (st->wind_strength * 0.15f * sinf((float)((now_ns / 100000000ULL) & 0xffu) * 0.25f)) : 0.0f;
@@ -538,10 +542,8 @@ static inline void se64_fsmp_step_frame64(
         const Se64FsmpBinding64 *bd = &st->bindings[bi];
         if (!bd->used) continue;
         uint64_t ava = 0u;
-        if (player_va) {
-            uint32_t pf = 0u;
-            (void)se64_wh_try_load_u32(c, player_va + SE64_WH_OFF_FORM_ID, &pf);
-            if (pf == bd->actor_fid || (bd->actor_fid == 0x14u && pf == 0x14u)) ava = player_va;
+        if (player_va && (player_fid == bd->actor_fid || (bd->actor_fid == 0x14u && player_fid == 0x14u))) {
+            ava = player_va;
         }
         for (uint32_t ai = 0u; !ava && ai < scount; ++ai) {
             if (snaps[ai].form_id == bd->actor_fid) ava = snaps[ai].actor_va;
@@ -555,6 +557,10 @@ static inline void se64_fsmp_step_frame64(
             }
         }
         if (!sys) continue;
+
+        /* Call GetCurrent3D ONCE per binding instead of once per bone */
+        uint64_t root_va = se64_skee_get_root_3d_ctx64(c, ava);
+        if (!root_va) continue;
 
         for (uint32_t k = 0u; k < sys->bone_count; ++k) {
             const Se64FsmpBoneCfg64 *bc = &sys->bones[k];
@@ -577,7 +583,16 @@ static inline void se64_fsmp_step_frame64(
             }
             if (!bs || bs->disabled) continue;
 
-            uint64_t nva = se64_skee_find_ni_node_ctx64(arena, c, ava, bc->name);
+            uint64_t nva = bs->cached_nva;
+            if (!nva || bs->cached_actor_va != ava || bs->cached_root_va != root_va ||
+                bs->cached_arena_base != arena->guest_arena_base || ++bs->cache_age >= 60u) {
+                nva = se64_skee_find_ni_node_from_root64(arena, c, root_va, bc->name);
+                bs->cached_actor_va = ava;
+                bs->cached_root_va = root_va;
+                bs->cached_arena_base = arena->guest_arena_base;
+                bs->cached_nva = nva;
+                bs->cache_age = 0u;
+            }
             if (!nva) continue;
             if (!bs->base_captured) {
                 (void)se64_wh_try_load_f32(c, nva + SE64_SKSE_OFF_NIAVOBJ_LOCAL_TRANS + 0u, &bs->base_local[0]);
@@ -585,6 +600,7 @@ static inline void se64_fsmp_step_frame64(
                 (void)se64_wh_try_load_f32(c, nva + SE64_SKSE_OFF_NIAVOBJ_LOCAL_TRANS + 8u, &bs->base_local[2]);
                 bs->base_captured = 1u;
             }
+            float prev0 = bs->offset[0], prev1 = bs->offset[1], prev2 = bs->offset[2];
             float damp = 1.0f - bc->linear_damping * dt;
             if (damp < 0.5f) damp = 0.5f;
             bs->vel[0] = bs->vel[0] * damp + (wind_x - 8.0f * bs->offset[0]) * dt;
@@ -593,6 +609,12 @@ static inline void se64_fsmp_step_frame64(
                 bs->offset[ax] += bs->vel[ax] * dt;
                 if (bs->offset[ax] > 2.5f) bs->offset[ax] = 2.5f;
                 if (bs->offset[ax] < -2.5f) bs->offset[ax] = -2.5f;
+            }
+            if (fabsf(bs->offset[0] - prev0) < 1e-5f && fabsf(bs->offset[1] - prev1) < 1e-5f &&
+                fabsf(bs->offset[2] - prev2) < 1e-5f && fabsf(bs->vel[0]) < 1e-4f && fabsf(bs->vel[2]) < 1e-4f) {
+                continue;
+            }
+            for (int ax = 0; ax < 3; ++ax) {
                 float nv = bs->base_local[ax] + bs->offset[ax];
                 uint32_t bits = 0u;
                 memcpy(&bits, &nv, 4u);
@@ -603,6 +625,19 @@ static inline void se64_fsmp_step_frame64(
         }
     }
     pthread_mutex_unlock(&st->mu);
+}
+
+static inline void se64_fsmp_step_frame64(
+    Se64FsmpStore64 *st, Se64SkseScaleformCtx64 *arena, SeCpu *c, uint64_t now_ns
+) {
+    if (!st || !st->initialized || !st->enabled || st->system_count == 0u || st->binding_count == 0u) return;
+    if (!arena || !c || c->error != SE_OK || c->r[4] < 0x1000u + 256u) return;
+    uint64_t player_va = 0u;
+    (void)se64_wh_try_load_u64(c, SE64_WH_VA_THE_PLAYER, &player_va);
+    Se64WhLightActor64 snaps[SE64_FSMP_MAX_ACTORS];
+    uint32_t scount = 0u;
+    (void)se64_wh_read_active_actors_light64(c, snaps, SE64_FSMP_MAX_ACTORS, &scount);
+    se64_fsmp_step_frame_shared64(st, arena, c, now_ns, player_va, snaps, scount);
 }
 
 #ifdef __cplusplus

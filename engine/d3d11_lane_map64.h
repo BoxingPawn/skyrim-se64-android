@@ -32,7 +32,11 @@
 #include "livectl_switch64.h"
 
 static int se_d3d11_pw_cache64=-1,se_lane_d3d11_map_cache64=-1;
+#if defined(__aarch64__) && defined(SE64_MANAGED_BACKING64) && defined(SE64_POSTPREFIX_SWAP_DEFAULT) && !defined(SE64_NO_LOCAL_EXEC_TLS)
+static __thread int se_d3d11_lane_active64 __attribute__((tls_model("local-exec"))); /* set by se_lane_d3d11_run64 around the bridge call */
+#else
 static __thread int se_d3d11_lane_active64; /* set by se_lane_d3d11_run64 around the bridge call */
+#endif
 static inline int se_d3d11_env_one64(const char*name){const char*e=getenv(name);return e&&e[0]=='1'&&!e[1];}
 __attribute__((noinline, cold))
 static int se_lane_d3d11_map_init64(void){
@@ -51,17 +55,25 @@ static int se_d3d11_pw_init64(void){
  int v=se_d3d11_env_one64("SE64_D3D11_PERMANENT_WINDOWS")||se_lane_d3d11_map_enabled64();__atomic_store_n(&se_d3d11_pw_cache64,v,__ATOMIC_RELEASE);
  return v;
 }
-/* The lane implies the permanent-window profile: lanes must never see a compacting table. */
-static inline __attribute__((always_inline)) int se_d3d11_pw_enabled64(void){
- int v=__atomic_load_n(&se_d3d11_pw_cache64,__ATOMIC_RELAXED);
+__attribute__((noinline, cold))
+static int se_d3d11_pw_slow64(int v,int o){
  if(__builtin_expect(v<0,0))v=se_d3d11_pw_init64();
  /* livectl64.h: its applier stores this pw override together with a live
   * SE64_LANE_D3D11_MAP=1, mirroring the env derivation above; like the
   * env profile it is only ever forced ON (windows appended under it must
   * keep that lifetime for the rest of the run). */
- int o=__atomic_load_n(&se64_livectl_d3d11_pw64,__ATOMIC_RELAXED);
  if(__builtin_expect((o<0?v:o)!=0,0))return 1; /*ROUTEFAST:PW_CHECK*/
  return se_lane_d3d11_map_enabled64();
+}
+/* The lane implies the permanent-window profile: lanes must never see a compacting table. */
+static inline __attribute__((always_inline)) int se_d3d11_pw_enabled64(void){
+ int v=__atomic_load_n(&se_d3d11_pw_cache64,__ATOMIC_RELAXED);
+ int lm=__atomic_load_n(&se_lane_d3d11_map_cache64,__ATOMIC_RELAXED);
+ int o=__atomic_load_n(&se64_livectl_d3d11_pw64,__ATOMIC_RELAXED);
+ int lo=__atomic_load_n(&se64_livectl_lane_d3d11_map64,__ATOMIC_RELAXED);
+ /* Wave 13+49 single-branch steady-state fast path + outlined cold fallback (cuts register spills in dd_call/batch). */
+ if(__builtin_expect((v|lm)==0&&(o&lo)<0,1))return 0;
+ return se_d3d11_pw_slow64(v,o);
 }
 static inline int se_d3d11_pw_window_ok64(uint64_t guest,uint64_t bytes){
  return guest>=SE_D3D11_GUEST_MAP_BASE&&!((guest-SE_D3D11_GUEST_MAP_BASE)%SE_D3D11_GUEST_MAP_MAX_BYTES)

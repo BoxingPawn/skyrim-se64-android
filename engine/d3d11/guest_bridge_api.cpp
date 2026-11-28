@@ -37,6 +37,25 @@ extern "C" int se_d3d11_guest_dispatch(SeCpu*c,SeD3D11GuestProvider*p,uint64_t t
  * se_d3d11_guest_dispatch. Only for calls that write no registry state (the route's cls 1 law: registry
  * writers hold the turn and the region_gate write lock, which this thread never requests inside). */
 static int se_d3d11_gate_scope_armed64=-1;
+/* R21 se64-bridgefast (bf): lean fast lane switch - run-dir file se64.bfl or SE64_BRIDGE_BFL=1; absent =
+ * the unchanged scoped dispatch. Re-polled every 2^18 scoped calls (the callers hold the driver's
+ * bridge_lock, like the fast2 poll), published relaxed (a stale value only delays the toggle). Only
+ * effective inside a gate scope this call entered (g != NULL): the lane's se_ptr calls then run the
+ * identical in-scope lookups dispatch_body would run. */
+static int se_d3d11_bfl_state64=-1;
+static unsigned se_d3d11_bfl_poll64;
+static int se_d3d11_bfl_probe64(void){const char*e=std::getenv("SE64_BRIDGE_BFL");return ((e&&e[0]=='1'&&!e[1])||se_d3d11_run_switch64("se64.bfl"))?1:0;}
+__attribute__((noinline,cold)) static int se_d3d11_bfl_repoll64(int v){
+ const int n=se_d3d11_bfl_probe64();
+ if(n!=v){__atomic_store_n(&se_d3d11_bfl_state64,n,__ATOMIC_RELAXED);std::fprintf(stderr,"d3d11 control bridge_bfl=%d (1 lean fast lane, 0 dispatch_body)\n",n);}
+ return n;
+}
+static inline int se_d3d11_bfl_on64(void){
+ const int v=__atomic_load_n(&se_d3d11_bfl_state64,__ATOMIC_RELAXED);
+ if(__builtin_expect(v<0||!(++se_d3d11_bfl_poll64&((1u<<18)-1u)),0))return se_d3d11_bfl_repoll64(v);
+ return v;
+}
+extern "C" int se_d3d11_bfl_enabled64(void){return __atomic_load_n(&se_d3d11_bfl_state64,__ATOMIC_RELAXED)>0;} /* diagnostics/contracts */
 extern "C" int se_d3d11_guest_dispatch_scoped64(SeCpu*c,SeD3D11GuestProvider*p,uint64_t thunk){
  if(!c)return SE_TARGET;
  if(!p)return c->error=SE_TARGET;
@@ -44,9 +63,37 @@ extern "C" int se_d3d11_guest_dispatch_scoped64(SeCpu*c,SeD3D11GuestProvider*p,u
  if(__builtin_expect(a<0,0)){const char*v=std::getenv("SE64_D3D11_GATE_SCOPE");a=(v&&v[0]=='1'&&!v[1])||se_d3d11_run_switch64("se64.gatescope");__atomic_store_n(&se_d3d11_gate_scope_armed64,a,__ATOMIC_RELAXED);}
  if(!a)return p->bridge.dispatch(c,thunk);
  pthread_rwlock_t*g=se_bridge_gate_scope_enter64(c);
- const int rc=p->bridge.dispatch(c,thunk);
+ int rc;
+ if(g&&se_d3d11_bfl_on64()>0){rc=p->bridge.bfl_serve(c,thunk);if(rc==SE64_BFL_DECLINE)rc=p->bridge.dispatch(c,thunk);} /*BF:LANE*/
+ else rc=p->bridge.dispatch(c,thunk);
  se_bridge_gate_scope_exit64(g);
  return rc;
+}
+/* R21 se64-d3ddirect (dd) + se64-ddcls3 (dd3): the direct-path bridge lane. Called ONLY by the driver lane
+ * (dd_driver64.h) under the driver's bridge_lock, outside any gate scope, with the identity windows it validated.
+ * se_d3d11_dd_serve2_64 uses the dd3 SeDdWin64 layout (8 windows + rw_mask + carry[10]). The legacy symbol
+ * se_d3d11_dd_serve64 is retained as a fail-closed stub so an older driver never misreads the extended struct. */
+extern "C" __attribute__((visibility("default"))) int se_d3d11_dd_serve64(SeCpu*c,SeD3D11GuestProvider*p,uint64_t thunk,SeDdWin64*w){
+ (void)c;(void)p;(void)thunk;(void)w;return SE64_DD_DECLINE;
+}
+extern "C" __attribute__((visibility("default"))) int se_d3d11_dd_serve2_64(SeCpu*c,SeD3D11GuestProvider*p,uint64_t thunk,SeDdWin64*w){
+ if(__builtin_expect(!c||!p||!w,0))return SE64_DD_DECLINE;
+ return p->bridge.dd_serve(c,thunk,w);
+}
+/* Wave 11: direct pre-decoded slot entry in (this, c, slot, w) order with dd_serve_slot inlined (0 trampoline, 0 target re-decode). */
+extern "C" __attribute__((visibility("default"))) int se_d3d11_dd_serve3_64(SeD3D11GuestProvider*p,SeCpu*c,unsigned slot,SeDdWin64*w){
+ if(__builtin_expect(!p||!c||!w||slot>=128u,0))return SE64_DD_DECLINE;
+ return p->bridge.dd_serve_slot<false>(c,slot,w);
+}
+/* Wave 20+51: CALL-form direct slot entry (shrink-wrapped zero-spill front dispatching Map/Unmap/Batch via tail calls). */
+extern "C" __attribute__((visibility("default"))) int se_d3d11_dd_serve4_64(SeD3D11GuestProvider*p,SeCpu*c,unsigned slot,SeDdWin64*w){
+ if(__builtin_expect(!p||!c||!w||slot>=128u,0))return SE64_DD_DECLINE;
+ return p->bridge.dd_serve_direct4(c,slot,w);
+}
+/* Wave 51 (bfdd27): Dedicated zero-wrapper direct batch entry (0 slot switch, 0 jump table, 0 callee-save spills). */
+extern "C" __attribute__((visibility("default"))) int se_d3d11_dd_serve_batch_64(SeD3D11GuestProvider*p,SeCpu*c,SeDdWin64*w){
+ if(__builtin_expect(!p||!c||!w,0))return SE64_DD_DECLINE;
+ return p->bridge.dd_serve_batch_direct(c,w);
 }
 #ifdef SE64_BRIDGEFAST2_CROSSCHECK64
 extern "C" unsigned long long se_d3d11_fast2_crosschecks64(void){std::fprintf(stderr,"fast2 takeover cases=%llu\n",se_bridgefast2_takeover_cases64);return se_bridgefast2_crosschecks64;}

@@ -32,10 +32,10 @@ It translates your legally owned Windows `SkyrimSE.exe` directly into native ARM
 
 ## Features
 
-- **Native ARM64 Static Recompiler (`engine/`)**: AOT-lifts `SkyrimSE.exe` into ARM64 native code (`libse64bodybaseline.so` + `libse64native.so` + `libse64_driver_exec.so`) with 16 KiB ELF page alignment for modern Android devices.
-- **Vulkan Graphics (`DXVK-Native`)**: Direct3D 11 -> Vulkan translation with Adreno-specific stability fixes (`d3d11.floatControls = False`, BGRA vertex swizzle, AHB presenter).
-- **Audio & Video**: Native SDL2 + OpenSL/AAudio output, FFmpeg static subset for Bink video and xWMA audio, optional lifted XAudio2.7 reverb (or approximate reverb fallback).
-- **Android App UI (EN / DE)**: Automatically follows your Android system language (English or German) with resolution/aspect scaling, FPS controls, touch layout editor, gamepad support, Vortex-class Mod Manager, SKSE64 toggle, and BodySlide/FNIS integration.
+- **Native ARM64 Static Recompiler (`engine/`)**: AOT-lifts `SkyrimSE.exe` into ARM64 native code (`libse64bodybaseline.so` + `libse64native.so` + `libse64_driver_exec.so`) with 16 KiB ELF page alignment, direct D3D11 multi-draw batching, and native ARM64/NEON scene-graph culling, shadow-accumulation, and job-scheduler kernels (`nt_mnfix64.h`).
+- **Vulkan Graphics (`DXVK-Native`)**: Direct3D 11 -> Vulkan translation built with `-O2 -march=armv8.2-a+lse`, fused IB+VB0+DrawIndexed and WRITE_DISCARD constant-buffer upload paths, tile/render-pass optimizations, and Adreno-specific stability fixes (`d3d11.floatControls = False`, BGRA vertex swizzle, AHB presenter).
+- **Audio & Video**: Native SDL2 + OpenSL/AAudio output, vectorized XAudio2.7 block mixer, FFmpeg static subset for Bink video and xWMA audio, optional lifted XAudio2.7 reverb (or approximate reverb fallback).
+- **Android App UI (EN / DE) & Native SKSE64**: Automatically follows your Android system language (English or German) with resolution/aspect scaling, FPS controls, touch layout editor, gamepad support, Vortex-class Mod Manager (with Joy of Perspective / XPMSE / Alternate Conversation Camera load-order rules), BodySlide/FNIS integration, universal 1st-person body ARMA guard, and native ARM64 Alternate Conversation Camera (smooth Frame-0 dialogue camera + 2.27:1 letterbox).
 - **Dedicated Co-op Server (`coop-server/`)**: Self-hosted Rust server with `se64coop://` join links, live remote player synchronization, shared world state, peer-to-peer item trading, and BG3-style shared NPC dialogue.
 
 ---

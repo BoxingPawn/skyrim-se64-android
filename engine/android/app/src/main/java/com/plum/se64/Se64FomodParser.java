@@ -801,6 +801,30 @@ public final class Se64FomodParser {
                 && isFileActive(lookup, "Joy of Perspective.esp")) {
             return true;
         }
+        if ((on.contains("gray cowl returns") || on.contains("grey cowl returns"))
+                && isFileActive(lookup, "ccbgssse020-graycowl.esl", "ccBGSSSE020-GrayCowl.esl")) {
+            return true;
+        }
+        if (on.contains("bittercup")
+                && isFileActive(lookup, "cckrtsse001_altar.esl")) {
+            return true;
+        }
+        if (on.contains("dawnfang")
+                && isFileActive(lookup, "ccbgssse013-dawnfang.esl", "ccBGSSSE013-Dawnfang.esl")) {
+            return true;
+        }
+        if (on.contains("skyrim sewers")
+                && isFileActive(lookup, "SkyrimSewers.esp")) {
+            return true;
+        }
+        if (on.contains("drinking fountains of skyrim")
+                && isFileActive(lookup, "Drinking Fountains of Skyrim for SSE.esp")) {
+            return true;
+        }
+        if ((on.contains("open cities skyrim") || "open cities".equals(on) || "ocs".equals(on))
+                && isFileActive(lookup, "open cities skyrim.esp", "Open Cities Skyrim.esp")) {
+            return true;
+        }
         return ("aio fishing".equals(on) || "fishing patch".equals(on))
                 && isFileActive(lookup, "ccBGSSSE001-Fish.esm");
     }

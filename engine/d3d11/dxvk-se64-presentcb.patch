@@ -1,0 +1,90 @@
+diff --git a/src/d3d11/d3d11_context_imm.cpp b/src/d3d11/d3d11_context_imm.cpp
+index 73711ea..97c1a41 100644
+--- a/src/d3d11/d3d11_context_imm.cpp
++++ b/src/d3d11/d3d11_context_imm.cpp
+@@ -537,6 +537,26 @@ namespace dxvk {
+   }
+   
+   
++  void D3D11ImmediateContext::Se64EmitHostCallback(
++          void                      (*pfnCallback)(void*, uint64_t),
++          void*                       pUser,
++          uint64_t                    Token) {
++    D3D10DeviceLock lock = LockContext();
++
++    EmitCs([
++      cCallback = pfnCallback,
++      cUser     = pUser,
++      cToken    = Token
++    ] (DxvkContext* ctx) {
++      cCallback(cUser, cToken);
++    });
++
++    // Dispatch now so the callback is not held back behind the next
++    // frame's recording; m_csIsBusy is set by EmitCsChunk as for any chunk.
++    FlushCsChunk();
++  }
++  
++  
+   void D3D11ImmediateContext::SynchronizeDevice() {
+     m_device->waitForIdle();
+   }
+diff --git a/src/d3d11/d3d11_context_imm.h b/src/d3d11/d3d11_context_imm.h
+index 51cc65b..c365285 100644
+--- a/src/d3d11/d3d11_context_imm.h
++++ b/src/d3d11/d3d11_context_imm.h
+@@ -114,6 +114,15 @@ namespace dxvk {
+            ID3DDeviceContextState**          ppPreviousState);
+ 
+     void SynchronizeCsThread();
++
++    /* SE64 presentcb: append a host callback to the CS stream and dispatch
++     * the chunk. The callback runs ON THE CS THREAD after every command
++     * recorded before this call (incl. a preceding Flush's flushCommandList),
++     * and before every command recorded after it. Never blocks the caller. */
++    void Se64EmitHostCallback(
++            void                      (*pfnCallback)(void*, uint64_t),
++            void*                       pUser,
++            uint64_t                    Token);
+     
+   private:
+     
+diff --git a/src/d3d11/d3d11_main.cpp b/src/d3d11/d3d11_main.cpp
+index d3f6e0c..0e1dce5 100644
+--- a/src/d3d11/d3d11_main.cpp
++++ b/src/d3d11/d3d11_main.cpp
+@@ -5,6 +5,7 @@
+ #include "../dxvk/dxvk_instance.h"
+ 
+ #include "d3d11_device.h"
++#include "d3d11_context_imm.h"
+ #include "d3d11_enums.h"
+ #include "d3d11_interop.h"
+ 
+@@ -15,6 +16,26 @@ namespace dxvk {
+ extern "C" {
+   using namespace dxvk;
+   
++  /* SE64 presentcb (dxvk-se64-presentcb.patch): exported entry for the
++   * SE64 AHB present hook (se64_present_ahb_driver64.h, SE64_PRESENT_AHB_CSBLIT).
++   * Queues pfnCallback(pUser, Token) on the immediate context's CS thread
++   * in stream order. Returns 0 when queued, -1 for a NULL argument or a
++   * deferred context. Same threading contract as any immediate-context call. */
++  DLLEXPORT int se64_dxvk_emit_host_callback64(
++          ID3D11DeviceContext*  pContext,
++          void                (*pfnCallback)(void*, uint64_t),
++          void*                 pUser,
++          uint64_t              Token) {
++    if (!pContext || !pfnCallback)
++      return -1;
++    if (pContext->GetType() != D3D11_DEVICE_CONTEXT_IMMEDIATE)
++      return -1;
++    static_cast<D3D11ImmediateContext*>(pContext)->Se64EmitHostCallback(
++      pfnCallback, pUser, Token);
++    return 0;
++  }
++
++
+   DLLEXPORT HRESULT __stdcall D3D11CoreCreateDevice(
+           IDXGIFactory*       pFactory,
+           IDXGIAdapter*       pAdapter,

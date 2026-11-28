@@ -361,7 +361,8 @@ static inline void se_ntdiag_classify64(uint64_t target) {
         (!se_ntdiag_imp_probe64 && target >= UINT64_C(0x7001000000) && target < UINT64_C(0x7001003000)))
         cat = SE_NTDA_SE_IMP;
     else if ((target >= UINT64_C(0x7005000000) && target < UINT64_C(0x7006000000)) || /* d3d11 bank */
-             (target >= UINT64_C(0x700a000000) && target < UINT64_C(0x700b000000)) || /* d3d11 overflow */
+             (target >= UINT64_C(0x700a000000) && target < UINT64_C(0x7011000000)) || /* d3d11 overflow bank 1 */
+             (target >= UINT64_C(0x7030000000) && target < UINT64_C(0x7038000000)) || /* d3d11 overflow bank 2 */
              (target >= UINT64_C(0x7006000000) && target < UINT64_C(0x7006004000)))   /* dxgi bank */
         cat = SE_NTDA_SE_BRIDGE;
     else if (target >= UINT64_C(0x7000000000) && target < UINT64_C(0x8000000000))     /* other provider */

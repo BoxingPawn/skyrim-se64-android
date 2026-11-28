@@ -92,6 +92,16 @@ static void se64_player_set_focus(int focused){
 /* Called on the SDL owner only. Ignore the Java overlay's optional SDL device:
  * it already has its own precise 12-byte publication path. */
 static void se64_player_poll_controllers(void){
+ /* SE64_PHYSICAL_PAD=0 (se64.env, allow-listed): ignore every physical controller, e.g. a stick that is
+  * mechanically held (Odin 3 lying on its left stick reports a saturated -32767 with no further events).
+  * The touch overlay and keyboard/mouse keep working; read per poll so a live env change needs no restart. */
+ {const char*pp=getenv("SE64_PHYSICAL_PAD");
+  if(pp&&pp[0]=='0'&&!pp[1]){
+   if(se64_physical_controller){SDL_GameControllerClose(se64_physical_controller);se64_physical_controller=NULL;}
+   pthread_mutex_lock(&se64_player_lock);se64_physical_pad=0;se64_hardware_raw_buttons=0;se64_hardware_latched_mask=0;
+   memset(&se64_hardware_state,0,sizeof se64_hardware_state);se64_player_publish_locked();pthread_mutex_unlock(&se64_player_lock);
+   return;
+  }}
  if(se64_controller_ready<0)return;
  if(!se64_controller_ready){
   if(SDL_InitSubSystem(SDL_INIT_GAMECONTROLLER)){LOGE("physical controller init failed: %s",SDL_GetError());se64_controller_ready=-1;if(se64_player_shared)atomic_store_explicit(&se64_player_shared->failed,1,memory_order_release);return;}se64_controller_ready=1;

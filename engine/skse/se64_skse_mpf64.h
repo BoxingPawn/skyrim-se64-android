@@ -597,17 +597,26 @@ static inline int se64_mpf_apply_actor64(
     return 1;
 }
 
+static inline void se64_mpf_step_actors_shared64(
+    Se64MpfStore64 *st, Se64SkeeStore64 *skee, SeCpu *c, uint64_t now_ns,
+    const Se64WhLightActor64 *snaps, uint32_t scount
+) {
+    (void)now_ns;
+    if (!st || !st->initialized || !st->enabled || st->rule_count == 0u || !c || !snaps) return;
+    for (uint32_t i = 0u; i < scount; ++i) {
+        if (snaps[i].actor_va) (void)se64_mpf_apply_actor64(st, skee, c, snaps[i].actor_va);
+    }
+}
+
 static inline void se64_mpf_step_actors64(
     Se64MpfStore64 *st, Se64SkeeStore64 *skee, SeCpu *c, uint64_t now_ns
 ) {
     (void)now_ns;
     if (!st || !st->initialized || !st->enabled || st->rule_count == 0u || !c) return;
-    Se64WhActorSnap64 snaps[32];
+    Se64WhLightActor64 snaps[32];
     uint32_t scount = 0u;
-    if (se64_wh_read_active_actors64(c, snaps, 32u, &scount, 0) != SE64_WH_OK) return;
-    for (uint32_t i = 0u; i < scount; ++i) {
-        if (snaps[i].actor_va) (void)se64_mpf_apply_actor64(st, skee, c, snaps[i].actor_va);
-    }
+    if (se64_wh_read_active_actors_light64(c, snaps, 32u, &scount) != SE64_WH_OK) return;
+    se64_mpf_step_actors_shared64(st, skee, c, now_ns, snaps, scount);
 }
 
 #ifdef __cplusplus

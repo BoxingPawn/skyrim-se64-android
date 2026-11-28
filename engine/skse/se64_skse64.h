@@ -44,6 +44,7 @@
 #include "se64_skse_sysmods64.h"
 #include "se64_skse_prisma_pw64.h"
 #include "se64_skse_ui_shm64.h"
+#include "se64_skse_acc64.h"
 #include <ctype.h>
 #include <math.h>
 #include <stdio.h>
@@ -1876,6 +1877,16 @@ typedef struct Se64SkseRuntime64 {
     uint8_t               init_attempted;
     uint8_t               pins_verified;
     uint8_t               papyrus_registered;
+    uint8_t               translations_state; /* 0 pending, 1 imported, 2 refused (pins/arg) */
+    uint64_t              ui_scratch_va;      /* UI.Invoke/Set executor scratch (engine heap, 256 KiB) */
+    uint32_t              ui_ops_done, ui_ops_skipped;
+    uint64_t              last_tr_try_ns;
+    uint64_t              fnargs_obj_va, fnargs_vtbl_va, ev_name_bsfs_va;
+    const struct Se64SksePendingEvent64 *cur_event;  /* valid only during VM::SendEvent (Copy thunk) */
+    uint64_t              cur_event_strs[16];
+    uint32_t              events_sent, events_skipped;
+    uint32_t              ui_menu_logs;
+    uint32_t              ui_last_why;
     uint8_t               in_dispatch;      /* recursion guard during VM calls */
     uint64_t              nf_vtable_va;     /* 23-slot guest NativeFunction vtable */
     uint64_t              typeinfo_cache[32]; /* cached ObjectTypeInfo* for Form..ReferenceAlias */
@@ -1906,6 +1917,7 @@ typedef struct Se64SkseRuntime64 {
     Se64SysModsStore64     sysmods;
     Se64PrismaPwStore64    prisma_pw;
     Se64SkseUiStore64      skui;
+    Se64AccStore64         acc;
     uint64_t               last_mpf_scan_ns;
     uint64_t               last_skui_ns;
 } Se64SkseRuntime64;
@@ -7255,6 +7267,295 @@ static inline int se64_skse_dispatch_wave7_64(
 /* ==============================================================================================
  * 6. Papyrus MarshallAndDispatch Handler (SE64_SKSE_THUNK_PAPYRUS_DISPATCH)
  * ============================================================================================== */
+/* ---- UI.Invoke* / UI.Set* / UI.Get* / UICallback.Send (SKSE64 PapyrusUI parity) ----
+ * Odin 3 2026-11-25: these natives were no-ops. SkyUI's ConfigManager waits on every menu open for
+ * SKI_SettingsManager.OnMenuOpen -> UI.InvokeStringA("..._global.skyui.util.ConfigManager.setExternalOverrideKeys")
+ * and only builds the item list after its TIMEOUT; MCM pages and HUD widgets are filled the same way.
+ * Like SKSE64 (UIInvokeDelegate on the UI thread), Invoke/Set are QUEUED and executed on the next present by the
+ * turn-holding main thread; Get is synchronous. Engine surface used (all already verified by the scaleform layer):
+ * GFxMovieView::GetVariable (vtbl +0x88) / SetVariable (vtbl +0x80) and the pinned GFxValue::ObjectInterface::Invoke
+ * (0x140fadb20: iface, data, result, name, args, nargs, isDisplayObject). A missing menu is a silent no-op (SKSE). */
+static inline int se64_skse_tr_call64(SeCpu *c, uint64_t va, unsigned n, uint64_t a0, uint64_t a1, uint64_t a2,
+                                      uint64_t a3, uint64_t *rax) {
+    Se64CoopWin64Call64 cc;
+    memset(&cc, 0, sizeof(cc));
+    cc.va = va; cc.arg_count = n;
+    cc.iargs[0] = a0; cc.iargs[1] = a1; cc.iargs[2] = a2; cc.iargs[3] = a3;
+    return se64_coop_guest_call64(c, &cc, rax) == SE64_WH_OK ? 0 : -1;
+}
+
+typedef struct Se64SkseUiArg64 { uint8_t type; uint8_t b; double num; char *s; } Se64SkseUiArg64; /* type: GFXV_VT_* */
+typedef struct Se64SkseUiOp64 { uint8_t kind; char menu[64]; char *target; uint32_t argc; Se64SkseUiArg64 *args; } Se64SkseUiOp64;
+#define SE64_SKSE_VA_MOVIE_INVOKE_ARGS UINT64_C(0x14100b7d0) /* GFxMovieView vtbl +0xB8 target (checked live) */
+#define SE64_SKSE_UIQ_CAP      512u
+#define SE64_SKSE_UI_SCRATCH   (256u * 1024u)
+#define SE64_SKSE_UI_MAX_ARGS  1024u
+static pthread_mutex_t se64_skse_uiq_mu = PTHREAD_MUTEX_INITIALIZER;
+static Se64SkseUiOp64  se64_skse_uiq[SE64_SKSE_UIQ_CAP];
+static uint32_t        se64_skse_uiq_head, se64_skse_uiq_tail, se64_skse_uiq_dropped;
+
+static inline void se64_skse_ui_op_free64(Se64SkseUiOp64 *op) {
+    if (!op) return;
+    for (uint32_t i = 0u; op->args && i < op->argc; ++i) free(op->args[i].s);
+    free(op->args); free(op->target);
+    memset(op, 0, sizeof(*op));
+}
+/* takes ownership of op's heap members */
+static inline void se64_skse_ui_push64(Se64SkseUiOp64 *op) {
+    pthread_mutex_lock(&se64_skse_uiq_mu);
+    uint32_t next = (se64_skse_uiq_tail + 1u) % SE64_SKSE_UIQ_CAP;
+    if (next == se64_skse_uiq_head) { ++se64_skse_uiq_dropped; pthread_mutex_unlock(&se64_skse_uiq_mu); se64_skse_ui_op_free64(op); return; }
+    se64_skse_uiq[se64_skse_uiq_tail] = *op;
+    se64_skse_uiq_tail = next;
+    pthread_mutex_unlock(&se64_skse_uiq_mu);
+    memset(op, 0, sizeof(*op));
+}
+static inline int se64_skse_ui_pop64(Se64SkseUiOp64 *out) {
+    int ok = 0;
+    pthread_mutex_lock(&se64_skse_uiq_mu);
+    if (se64_skse_uiq_head != se64_skse_uiq_tail) {
+        *out = se64_skse_uiq[se64_skse_uiq_head];
+        memset(&se64_skse_uiq[se64_skse_uiq_head], 0, sizeof(*out));
+        se64_skse_uiq_head = (se64_skse_uiq_head + 1u) % SE64_SKSE_UIQ_CAP;
+        ok = 1;
+    }
+    pthread_mutex_unlock(&se64_skse_uiq_mu);
+    return ok;
+}
+/* menu name -> GFxMovieView* (0 if the menu has no live movie) */
+static inline uint64_t se64_skse_ui_find_movie64(SeCpu *c, const char *menu) {
+    uint64_t ui_va = 0u, entries = 0u; uint32_t cap = 0u;
+    if (!menu || !menu[0] || !se64_wh_try_load_u64(c, SE64_SKSE_VA_UI, &ui_va) || !ui_va) return 0u;
+    uint64_t map_va = ui_va + SE64_SKSE_OFF_UI_MENUMAP;
+    if (!se64_wh_try_load_u32(c, map_va + SE64_SKSE_OFF_HASHMAP_CAP, &cap) ||
+        !se64_wh_try_load_u64(c, map_va + SE64_SKSE_OFF_HASHMAP_ENTRIES, &entries) || !entries || !cap || cap > 4096u) return 0u;
+    for (uint32_t i = 0u; i < cap; ++i) {
+        uint64_t e = entries + (uint64_t)i * SE64_SKSE_STRIDE_MENUMAP_ENTRY, next = 0u, key = 0u, inst = 0u, movie = 0u;
+        if (!se64_wh_try_load_u64(c, e + 0x18u, &next) || !next) continue;
+        if (!se64_wh_try_load_u64(c, e, &key) || !key) continue;
+        char name[64];
+        if (se64_skse_read_cstr64(c, key, name, sizeof name) <= 0 || se64_skse_strcasecmp64(name, menu) != 0) continue;
+        if (!se64_wh_try_load_u64(c, e + 0x08u, &inst) || !inst) return 0u;
+        if (!se64_wh_try_load_u64(c, inst + SE64_SKSE_OFF_IMENU_MOVIE, &movie)) return 0u;
+        return movie;
+    }
+    return 0u;
+}
+typedef struct { uint64_t base, pos, cap; } Se64SkseUiBump64;
+static inline uint64_t se64_skse_ui_bump64(Se64SkseUiBump64 *b, uint64_t n) {
+    n = (n + 15u) & ~(uint64_t)15u;
+    if (!b->base || b->pos + n > b->cap) return 0u;
+    uint64_t out = b->base + b->pos; b->pos += n; return out;
+}
+static inline uint64_t se64_skse_ui_bump_str64(SeCpu *c, Se64SkseUiBump64 *b, const char *s) {
+    size_t n = strlen(s ? s : "") + 1u;
+    uint64_t va = se64_skse_ui_bump64(b, n);
+    if (!va || !se64_skse_write_bytes64(c, va, s ? s : "", n)) return 0u;
+    return va;
+}
+static inline int se64_skse_ui_write_arg64(SeCpu *c, Se64SkseUiBump64 *b, uint64_t gv, const Se64SkseUiArg64 *a) {
+    uint64_t v = 0u;
+    if (a->type == SE64_SKSE_GFXV_VT_NUMBER) memcpy(&v, &a->num, 8u);
+    else if (a->type == SE64_SKSE_GFXV_VT_BOOLEAN) v = a->b ? 1u : 0u;
+    else if (a->type == SE64_SKSE_GFXV_VT_STRING) { v = se64_skse_ui_bump_str64(c, b, a->s); if (!v) return 0; }
+    return se64_coop_try_store_u64(c, gv + SE64_SKSE_OFF_GFXV_OBJ_IFACE, 0u) &&
+           se64_coop_try_store_u32(c, gv + SE64_SKSE_OFF_GFXV_TYPE, a->type) &&
+           se64_coop_try_store_u64(c, gv + SE64_SKSE_OFF_GFXV_VALUE, v);
+}
+/* executes one queued op on the main thread; returns 1 executed, 0 skipped */
+static inline int se64_skse_ui_exec64(Se64SkseRuntime64 *rt, SeCpu *c, const Se64SkseUiOp64 *op) {
+    if (!rt->ui_scratch_va) {
+        uint64_t blk = 0u;
+        if (se64_skse_tr_call64(c, SE64_SKSE_VA_MEMORY_ALLOCATE, 4u, SE64_SKSE_VA_MEMORY_MANAGER, SE64_SKSE_UI_SCRATCH, 16u, 1u, &blk) || !blk)
+            return 0;
+        rt->ui_scratch_va = blk;
+    }
+    const uint64_t movie = se64_skse_ui_find_movie64(c, op->menu);
+    uint64_t vt = 0u;
+    rt->ui_last_why = 0u;
+    if (!movie || !op->target || !se64_wh_try_load_u64(c, movie, &vt) || !vt) { rt->ui_last_why = movie ? 2u : 1u; return 0; }
+    Se64SkseUiBump64 b = { rt->ui_scratch_va, 0u, SE64_SKSE_UI_SCRATCH };
+    if (op->kind == 2u) {                                   /* Set: SetVariable(movie, path, &value, 0) */
+        uint64_t fn = 0u, gv = se64_skse_ui_bump64(&b, SE64_SKSE_SIZE_GFXVALUE), path = se64_skse_ui_bump_str64(c, &b, op->target);
+        if (!gv || !path || op->argc < 1u || !se64_skse_ui_write_arg64(c, &b, gv, &op->args[0]) ||
+            !se64_wh_try_load_u64(c, vt + SE64_SKSE_VT_GFX_SET_VARIABLE, &fn) || !fn) return 0;
+        return se64_skse_tr_call64(c, fn, 4u, movie, path, gv, 0u, NULL) == 0;
+    }
+    /* Invoke: GFxMovieView::Invoke(movie, fullPath, &result, args, nargs) at vtable +0xB8 - exactly SKSE64's
+     * view->Invoke(target, ...); the movie resolves "_global.*" itself (GetVariable("_global") returns false on the
+     * device, why=14). Verified statically 2026-11-25: +0xB0 is the varargs overload (spills r9), +0xB8 = 0x14100b7d0
+     * forwards (path, result, args, nargs) to MovieRoot::Invoke; the live slot is checked before every call. */
+    uint64_t res = se64_skse_ui_bump64(&b, SE64_SKSE_SIZE_GFXVALUE), pva = se64_skse_ui_bump_str64(c, &b, op->target);
+    uint64_t argv = op->argc ? se64_skse_ui_bump64(&b, (uint64_t)op->argc * SE64_SKSE_SIZE_GFXVALUE) : 0u;
+    if (!res || !pva || (op->argc && !argv)) { rt->ui_last_why = 11; return 0; }
+    for (uint32_t i = 0u; i < op->argc; ++i)
+        if (!se64_skse_ui_write_arg64(c, &b, argv + (uint64_t)i * SE64_SKSE_SIZE_GFXVALUE, &op->args[i])) { rt->ui_last_why = 12; return 0; }
+    uint64_t invfn = 0u, inv = 0u;
+    if (!se64_wh_try_load_u64(c, vt + SE64_SKSE_VT_GFX_INVOKE, &invfn) || invfn != SE64_SKSE_VA_MOVIE_INVOKE_ARGS) {
+        rt->ui_last_why = 18; return 0;
+    }
+    (void)se64_coop_try_store_u32(c, res + SE64_SKSE_OFF_GFXV_TYPE, 0u);
+    Se64CoopWin64Call64 cc;
+    memset(&cc, 0, sizeof cc);
+    cc.va = invfn; cc.arg_count = 5u;
+    cc.iargs[0] = movie; cc.iargs[1] = pva; cc.iargs[2] = res; cc.iargs[3] = argv; cc.iargs[4] = op->argc;
+    const int called = se64_coop_guest_call64(c, &cc, &inv) == SE64_WH_OK;
+    rt->ui_last_why = called ? ((inv & 0xffu) ? 0u : 16u) : 17u;
+    se64_skse_gfx_release_val64(c, res);
+    return called && (inv & 0xffu);
+}
+static inline void se64_skse_ui_drain64(Se64SkseRuntime64 *rt, SeCpu *c) {
+    if (__atomic_load_n(&se64_skse_uiq_head, __ATOMIC_ACQUIRE) == __atomic_load_n(&se64_skse_uiq_tail, __ATOMIC_ACQUIRE)) return;
+    Se64SkseUiOp64 op;
+    for (unsigned n = 0u; n < 256u && se64_skse_ui_pop64(&op); ++n) {
+        if (se64_skse_ui_exec64(rt, c, &op)) ++rt->ui_ops_done; else ++rt->ui_ops_skipped;
+        c->error = SE_OK;
+        if ((rt->ui_ops_done + rt->ui_ops_skipped) <= 4u || ((rt->ui_ops_done + rt->ui_ops_skipped) & 1023u) == 0u ||
+            (rt->ui_menu_logs < 96u && se64_skse_strcasecmp64(op.menu, "HUD Menu") != 0 && ++rt->ui_menu_logs))
+            fprintf(stderr, "skse_ui op kind=%u menu=%s target=%s argc=%u why=%u done=%u skipped=%u dropped=%u\n", op.kind, op.menu,
+                    op.target ? op.target : "?", op.argc, rt->ui_last_why, rt->ui_ops_done, rt->ui_ops_skipped, se64_skse_uiq_dropped);
+        se64_skse_ui_op_free64(&op);
+    }
+}
+/* Papyrus argument -> UI arg; array params expand element-wise */
+static inline int se64_skse_ui_scalar64(SeCpu *c, uint64_t var, uint32_t ptype, Se64SkseUiArg64 *a) {
+    memset(a, 0, sizeof *a);
+    if (ptype == SE64_PT_BOOL) { uint8_t v = 0; (void)se64_skse_read_var_bool64(c, var, &v); a->type = SE64_SKSE_GFXV_VT_BOOLEAN; a->b = v; }
+    else if (ptype == SE64_PT_INT) { int32_t v = 0; (void)se64_skse_read_var_int64(c, var, &v); a->type = SE64_SKSE_GFXV_VT_NUMBER; a->num = v; }
+    else if (ptype == SE64_PT_FLOAT) { float v = 0; (void)se64_skse_read_var_float64(c, var, &v); a->type = SE64_SKSE_GFXV_VT_NUMBER; a->num = v; }
+    else { char buf[2048]; (void)se64_skse_read_var_string64(c, var, buf, sizeof buf); a->type = SE64_SKSE_GFXV_VT_STRING; a->s = strdup(buf); if (!a->s) return 0; }
+    return 1;
+}
+static inline void se64_skse_ui_queue_native64(SeCpu *c, uint8_t kind, uint64_t menu_var, uint64_t target_var, uint64_t val_var,
+                                               uint32_t ptype, int is_array) {
+    Se64SkseUiOp64 op;
+    memset(&op, 0, sizeof op);
+    op.kind = kind;
+    char target[1024];
+    if (se64_skse_read_var_string64(c, menu_var, op.menu, sizeof op.menu) <= 0 ||
+        se64_skse_read_var_string64(c, target_var, target, sizeof target) <= 0) return;
+    op.target = strdup(target);
+    if (!op.target) return;
+    if (!is_array) {
+        op.args = (Se64SkseUiArg64 *)calloc(1u, sizeof *op.args);
+        if (!op.args || !se64_skse_ui_scalar64(c, val_var, ptype, &op.args[0])) { se64_skse_ui_op_free64(&op); return; }
+        op.argc = 1u;
+    } else {
+        uint64_t arr = 0u; uint32_t len = 0u;
+        if (val_var && se64_wh_try_load_u64(c, val_var + SE64_SKSE_OFF_VAR_DATA, &arr) && arr)
+            (void)se64_wh_try_load_u32(c, arr + SE64_SKSE_OFF_ARR_LEN, &len);
+        if (len > SE64_SKSE_UI_MAX_ARGS) len = SE64_SKSE_UI_MAX_ARGS;
+        if (len) {
+            op.args = (Se64SkseUiArg64 *)calloc(len, sizeof *op.args);
+            if (!op.args) { se64_skse_ui_op_free64(&op); return; }
+            for (uint32_t i = 0u; i < len; ++i, ++op.argc)
+                if (!se64_skse_ui_scalar64(c, arr + SE64_SKSE_OFF_ARR_DATA + (uint64_t)i * SE64_SKSE_SIZE_VARIABLE, ptype, &op.args[i])) break;
+        }
+    }
+    se64_skse_ui_push64(&op);
+}
+
+/* ---- SKSE event delivery (Odin 3 2026-11-25: se64_skse_queue_pop64 had NO caller - every OnMenuOpen/Close,
+ * ModEvent, key/control event was queued into a 128-slot ring that stayed full, so SkyUI's SKI_SettingsManager /
+ * SKI_ConfigManager / widget manager and every RegisterFor* mod never heard anything).
+ * SKSE64 parity: for each queued event, VM::SendEvent(vm, handle, BSFixedString name, IFunctionArguments*) with a
+ * guest IFunctionArguments object whose vfunc1 Copy(BSScrapArray<Variable>*) is a synthetic thunk that resizes the
+ * scrap array with the pinned engine resize (0x1409bf830) and fills the Variables (string via BSFixedString ctor,
+ * int/float/bool raw, form -> None). SendEvent copies the args synchronously (call [vm+0x138] with r9 = args),
+ * so the thunk only ever runs inside the dispatcher below, on the turn-holding main thread at present time. */
+#define SE64_SKSE_THUNK_FNARGS_DTOR UINT64_C(0x0000007020000040)
+#define SE64_SKSE_THUNK_FNARGS_COPY UINT64_C(0x0000007020000050)
+static inline int se64_skse_fnargs_thunk64(Se64SkseRuntime64 *rt, SeCpu *c, uint64_t target) {
+    uint64_t ret_rip = 0u;
+    if (!se64_wh_try_load_u64(c, c->r[4], &ret_rip)) return -1;
+    if (target == SE64_SKSE_THUNK_FNARGS_DTOR) {
+        c->r[4] += 8u; c->r[0] = c->r[1]; c->rip = ret_rip; return 0;
+    }
+    const uint64_t dst = c->r[2];
+    c->r[4] += 8u;
+    const uint64_t vm = se64_skse_get_ivm64(c);
+    const Se64SksePendingEvent64 *ev = rt->cur_event;
+    uint32_t n = ev ? ev->arg_count : 0u;
+    if (n > 16u) n = 16u;
+    uint64_t ok = 1u, data = 0u;
+    if (se64_skse_tr_call64(c, SE64_SKSE_VA_BSSCRAPARRAY_RESIZE, 2u, dst, n, 0u, 0u, NULL) != 0) ok = 0u;
+    if (ok && n && (!se64_wh_try_load_u64(c, dst + 8u, &data) || !data)) ok = 0u;
+    for (uint32_t i = 0u; ok && i < n; ++i) {
+        const Se64SkseEventArg64 *a = &ev->args[i];
+        const uint64_t var = data + (uint64_t)i * SE64_SKSE_SIZE_VARIABLE;
+        if (a->type == 3u && rt->cur_event_strs[i]) {
+            (void)se64_coop_try_store_u64(c, var + SE64_SKSE_OFF_VAR_TYPE, SE64_PT_STRING);
+            (void)se64_coop_try_store_u64(c, var + SE64_SKSE_OFF_VAR_DATA, 0u);
+            if (se64_skse_tr_call64(c, SE64_SKSE_VA_BSFIXEDSTRING_CTOR, 2u, var + SE64_SKSE_OFF_VAR_DATA, rt->cur_event_strs[i], 0u, 0u, NULL))
+                ok = 0u;
+        } else if (a->type == 1u) {
+            (void)se64_coop_try_store_u64(c, var + SE64_SKSE_OFF_VAR_TYPE, SE64_PT_INT);
+            (void)se64_coop_try_store_u64(c, var + SE64_SKSE_OFF_VAR_DATA, (uint64_t)(uint32_t)a->i_val);
+        } else if (a->type == 2u) {
+            uint32_t bits; memcpy(&bits, &a->f_val, 4u);
+            (void)se64_coop_try_store_u64(c, var + SE64_SKSE_OFF_VAR_TYPE, SE64_PT_FLOAT);
+            (void)se64_coop_try_store_u64(c, var + SE64_SKSE_OFF_VAR_DATA, bits);
+        } else if (a->type == 5u) {
+            (void)se64_coop_try_store_u64(c, var + SE64_SKSE_OFF_VAR_TYPE, SE64_PT_BOOL);
+            (void)se64_coop_try_store_u64(c, var + SE64_SKSE_OFF_VAR_DATA, a->b_val ? 1u : 0u);
+        } else if (a->type == 4u && vm) {
+            /* typed Form (or typed None) like SKSE64 PackValue: an untyped kNone does not bind to a Form parameter,
+             * so ModEvent handlers (string, string, float, Form) were never invoked (empty MCM list, 2026-11-25) */
+            se64_skse_write_var_form64(rt, c, vm, var, a->form_val);
+        } else {
+            (void)se64_coop_try_store_u64(c, var + SE64_SKSE_OFF_VAR_TYPE, 0u);
+            (void)se64_coop_try_store_u64(c, var + SE64_SKSE_OFF_VAR_DATA, 0u);
+        }
+    }
+    c->error = SE_OK;
+    c->r[0] = ok;
+    c->rip = ret_rip;
+    return 0;
+}
+static inline void se64_skse_dispatch_events64(Se64SkseRuntime64 *rt, SeCpu *c) {
+    if (!rt->storage.initialized || !rt->storage.queue_count) return;
+    if (!rt->fnargs_obj_va) {
+        uint64_t vt = se64_skse_guest_arena_alloc64(&rt->scaleform, c, 16u), obj = se64_skse_guest_arena_alloc64(&rt->scaleform, c, 16u);
+        uint64_t bs = se64_skse_guest_arena_alloc64(&rt->scaleform, c, 16u);
+        if (!vt || !obj || !bs || !se64_coop_try_store_u64(c, vt, SE64_SKSE_THUNK_FNARGS_DTOR) ||
+            !se64_coop_try_store_u64(c, vt + 8u, SE64_SKSE_THUNK_FNARGS_COPY) || !se64_coop_try_store_u64(c, obj, vt)) return;
+        rt->fnargs_vtbl_va = vt; rt->fnargs_obj_va = obj; rt->ev_name_bsfs_va = bs;
+    }
+    if (!rt->ui_scratch_va) {
+        uint64_t blk = 0u;
+        if (se64_skse_tr_call64(c, SE64_SKSE_VA_MEMORY_ALLOCATE, 4u, SE64_SKSE_VA_MEMORY_MANAGER, SE64_SKSE_UI_SCRATCH, 16u, 1u, &blk) || !blk) return;
+        rt->ui_scratch_va = blk;
+    }
+    const uint64_t vm = se64_skse_get_ivm64(c);
+    if (!vm) return;
+    Se64SksePendingEvent64 ev;
+    for (unsigned k = 0u; k < 32u && se64_skse_queue_pop64(&rt->storage, &ev); ++k) {
+        int sent = 0;
+        if (ev.vm_handle && ev.event_name[0]) {
+            Se64SkseUiBump64 b = { rt->ui_scratch_va, 0u, SE64_SKSE_UI_SCRATCH };
+            uint64_t name_va = se64_skse_ui_bump_str64(c, &b, ev.event_name);
+            memset(rt->cur_event_strs, 0, sizeof rt->cur_event_strs);
+            for (uint32_t i = 0u; i < ev.arg_count && i < 16u; ++i)
+                if (ev.args[i].type == 3u) rt->cur_event_strs[i] = se64_skse_ui_bump_str64(c, &b, ev.args[i].s_val ? ev.args[i].s_val : "");
+            if (name_va && !se64_coop_try_store_u64(c, rt->ev_name_bsfs_va, 0u)) name_va = 0u;
+            if (name_va && se64_skse_tr_call64(c, SE64_SKSE_VA_BSFIXEDSTRING_CTOR, 2u, rt->ev_name_bsfs_va, name_va, 0u, 0u, NULL) == 0) {
+                rt->cur_event = &ev;
+                sent = se64_skse_tr_call64(c, SE64_SKSE_VA_VM_SEND_EVENT, 4u, vm, ev.vm_handle, rt->ev_name_bsfs_va, rt->fnargs_obj_va, NULL) == 0;
+                rt->cur_event = NULL;
+                (void)se64_skse_tr_call64(c, SE64_SKSE_VA_BSFIXEDSTRING_DTOR, 1u, rt->ev_name_bsfs_va, 0u, 0u, 0u, NULL);
+            }
+            c->error = SE_OK;
+        }
+        if (sent) ++rt->events_sent; else ++rt->events_skipped;
+        const uint32_t tot = rt->events_sent + rt->events_skipped;
+        if (tot <= 48u || (tot & 1023u) == 0u)
+            fprintf(stderr, "skse_event %s handle=0x%llx args=%u%s%s sent=%u skipped=%u\n", ev.event_name, (unsigned long long)ev.vm_handle,
+                    ev.arg_count, ev.arg_count && ev.args[0].type == 3u ? " a0=" : "", ev.arg_count && ev.args[0].type == 3u && ev.args[0].s_val ? ev.args[0].s_val : "",
+                    rt->events_sent, rt->events_skipped);
+        se64_skse_args_clear64(ev.args, ev.arg_count);
+    }
+}
+
 static inline int se64_skse_handle_papyrus_dispatch64(Se64SkseRuntime64 *rt, SeCpu *c) {
     /* Pop caller return RIP at [RSP], read args from [RSP+0x28/+0x30] BEFORE pop (+8) */
     uint64_t caller_rip = 0u, nf_va = c->r[1], self_var = c->r[2], vm_va = c->r[8];
@@ -7342,30 +7643,44 @@ static inline int se64_skse_handle_papyrus_dispatch64(Se64SkseRuntime64 *rt, SeC
             se64_skse_write_var_bool64(c, result_var, 0);
             break;
         case SE64_FN_UI_GET_BOOL:
-            se64_skse_write_var_bool64(c, result_var, 0);
-            break;
         case SE64_FN_UI_GET_INT:
-            se64_skse_write_var_int64(c, result_var, 0);
-            break;
         case SE64_FN_UI_GET_FLOAT:
-            se64_skse_write_var_float64(c, result_var, 0.0f);
+        case SE64_FN_UI_GET_STRING: {
+            /* synchronous like SKSE64: GetVariable(movie, &value, path) on the live menu movie */
+            char menu[64], path[512];
+            double num = 0.0; char sval[1024]; sval[0] = 0; int have = 0;
+            if (se64_skse_read_var_string64(c, pvars[0], menu, sizeof menu) > 0 &&
+                se64_skse_read_var_string64(c, pvars[1], path, sizeof path) > 0) {
+                uint64_t movie = se64_skse_ui_find_movie64(c, menu), vt = 0u, fn = 0u, ok = 0u;
+                uint64_t gv = se64_skse_guest_arena_alloc64(&rt->scaleform, c, SE64_SKSE_SIZE_GFXVALUE);
+                uint64_t pva = se64_skse_guest_alloc_str64(&rt->scaleform, c, path);
+                if (movie && gv && pva && se64_wh_try_load_u64(c, movie, &vt) && vt &&
+                    se64_wh_try_load_u64(c, vt + SE64_SKSE_VT_GFX_GET_VARIABLE, &fn) && fn &&
+                    se64_skse_tr_call64(c, fn, 3u, movie, gv, pva, 0u, &ok) == 0 && (ok & 0xffu)) {
+                    if (fn_id == SE64_FN_UI_GET_STRING) have = se64_skse_gfx_read_string64(c, gv, sval, sizeof sval) >= 0;
+                    else { num = se64_skse_gfx_read_number64(c, gv, 0.0); have = 1; }
+                    se64_skse_gfx_release_val64(c, gv);
+                }
+                c->error = SE_OK;
+            }
+            if (fn_id == SE64_FN_UI_GET_BOOL) se64_skse_write_var_bool64(c, result_var, have && num != 0.0);
+            else if (fn_id == SE64_FN_UI_GET_INT) se64_skse_write_var_int64(c, result_var, have ? (int32_t)num : 0);
+            else if (fn_id == SE64_FN_UI_GET_FLOAT) se64_skse_write_var_float64(c, result_var, have ? (float)num : 0.0f);
+            else se64_skse_write_var_string64(rt, c, result_var, have ? sval : "");
             break;
-        case SE64_FN_UI_GET_STRING:
-            se64_skse_write_var_string64(rt, c, result_var, "");
-            break;
-        case SE64_FN_UI_SET_BOOL:
-        case SE64_FN_UI_SET_INT:
-        case SE64_FN_UI_SET_FLOAT:
-        case SE64_FN_UI_SET_STRING:
-        case SE64_FN_UI_INVOKE_BOOL:
-        case SE64_FN_UI_INVOKE_INT:
-        case SE64_FN_UI_INVOKE_FLOAT:
-        case SE64_FN_UI_INVOKE_STRING:
-        case SE64_FN_UI_INVOKE_BOOLA:
-        case SE64_FN_UI_INVOKE_INTA:
-        case SE64_FN_UI_INVOKE_FLOATA:
-        case SE64_FN_UI_INVOKE_STRINGA:
-            break;
+        }
+        case SE64_FN_UI_SET_BOOL:   se64_skse_ui_queue_native64(c, 2u, pvars[0], pvars[1], pvars[2], SE64_PT_BOOL, 0); break;
+        case SE64_FN_UI_SET_INT:    se64_skse_ui_queue_native64(c, 2u, pvars[0], pvars[1], pvars[2], SE64_PT_INT, 0); break;
+        case SE64_FN_UI_SET_FLOAT:  se64_skse_ui_queue_native64(c, 2u, pvars[0], pvars[1], pvars[2], SE64_PT_FLOAT, 0); break;
+        case SE64_FN_UI_SET_STRING: se64_skse_ui_queue_native64(c, 2u, pvars[0], pvars[1], pvars[2], SE64_PT_STRING, 0); break;
+        case SE64_FN_UI_INVOKE_BOOL:    se64_skse_ui_queue_native64(c, 1u, pvars[0], pvars[1], pvars[2], SE64_PT_BOOL, 0); break;
+        case SE64_FN_UI_INVOKE_INT:     se64_skse_ui_queue_native64(c, 1u, pvars[0], pvars[1], pvars[2], SE64_PT_INT, 0); break;
+        case SE64_FN_UI_INVOKE_FLOAT:   se64_skse_ui_queue_native64(c, 1u, pvars[0], pvars[1], pvars[2], SE64_PT_FLOAT, 0); break;
+        case SE64_FN_UI_INVOKE_STRING:  se64_skse_ui_queue_native64(c, 1u, pvars[0], pvars[1], pvars[2], SE64_PT_STRING, 0); break;
+        case SE64_FN_UI_INVOKE_BOOLA:   se64_skse_ui_queue_native64(c, 1u, pvars[0], pvars[1], pvars[2], SE64_PT_BOOL, 1); break;
+        case SE64_FN_UI_INVOKE_INTA:    se64_skse_ui_queue_native64(c, 1u, pvars[0], pvars[1], pvars[2], SE64_PT_INT, 1); break;
+        case SE64_FN_UI_INVOKE_FLOATA:  se64_skse_ui_queue_native64(c, 1u, pvars[0], pvars[1], pvars[2], SE64_PT_FLOAT, 1); break;
+        case SE64_FN_UI_INVOKE_STRINGA: se64_skse_ui_queue_native64(c, 1u, pvars[0], pvars[1], pvars[2], SE64_PT_STRING, 1); break;
 
         /* ---- UICallback ---- */
         case SE64_FN_UICB_CREATE: {
@@ -7376,10 +7691,37 @@ static inline int se64_skse_handle_papyrus_dispatch64(Se64SkseRuntime64 *rt, SeC
             break;
         }
         case SE64_FN_UICB_SEND: {
+            /* SKSE64: queue Invoke(menu, target, pushed args) and release the handle */
             int32_t h = 0;
             (void)se64_skse_read_var_int64(c, pvars[0], &h);
+            int sent = 0;
+            if (h > 0 && st->initialized) {
+                Se64SkseUiOp64 op;
+                memset(&op, 0, sizeof op);
+                op.kind = 1u;
+                pthread_mutex_lock(&st->mu);
+                for (uint32_t i = 0u; i < SE64_SKSE_STOR_MAX_UICALLBACKS; ++i) {
+                    Se64SkseHandleObj64 *ho = &st->ui_callbacks[i];
+                    if (!ho->active || ho->handle != (uint32_t)h) continue;
+                    snprintf(op.menu, sizeof op.menu, "%s", ho->menu);
+                    op.target = strdup(ho->target);
+                    if (ho->arg_count) op.args = (Se64SkseUiArg64 *)calloc(ho->arg_count, sizeof *op.args);
+                    for (uint32_t j = 0u; op.args && j < ho->arg_count; ++j, ++op.argc) {
+                        const Se64SkseEventArg64 *ea = &ho->args[j];
+                        Se64SkseUiArg64 *ua = &op.args[j];
+                        if (ea->type == 5u) { ua->type = SE64_SKSE_GFXV_VT_BOOLEAN; ua->b = ea->b_val; }
+                        else if (ea->type == 1u) { ua->type = SE64_SKSE_GFXV_VT_NUMBER; ua->num = ea->i_val; }
+                        else if (ea->type == 2u) { ua->type = SE64_SKSE_GFXV_VT_NUMBER; ua->num = ea->f_val; }
+                        else { ua->type = SE64_SKSE_GFXV_VT_STRING; ua->s = strdup(ea->s_val ? ea->s_val : ""); }
+                    }
+                    sent = op.target != NULL;
+                    break;
+                }
+                pthread_mutex_unlock(&st->mu);
+                if (sent) se64_skse_ui_push64(&op); else se64_skse_ui_op_free64(&op);
+            }
             se64_skse_handle_release64(st, 1, h);
-            se64_skse_write_var_bool64(c, result_var, h > 0 ? 1 : 0);
+            se64_skse_write_var_bool64(c, result_var, sent);
             break;
         }
         case SE64_FN_UICB_RELEASE: {
@@ -7647,9 +7989,22 @@ static inline int se64_skse_handle_papyrus_dispatch64(Se64SkseRuntime64 *rt, SeC
             se64_skse_write_var_int64(c, result_var, found);
             break;
         }
-        case SE64_FN_INPUT_GET_MAPPED_KEY:
-            se64_skse_write_var_int64(c, result_var, -1);
+        case SE64_FN_INPUT_GET_MAPPED_KEY: {
+            /* Input.GetMappedKey(control, deviceType = 0xFF) in the Gameplay context; 0xFF = keyboard, then mouse
+             * (SKSE64's gamepad-disabled branch - the gamepad-enabled flag is not mapped yet) */
+            char nm[64]; int32_t dev = 0xFF, out = -1;
+            (void)se64_skse_read_var_string64(c, pvars[0], nm, sizeof nm);
+            if (pcount > 1u) (void)se64_skse_read_var_int64(c, pvars[1], &dev);
+            if (nm[0]) {
+                if (dev >= 0 && dev <= 2) out = se64_skse_mapped_keycode64(se64_skse_controlmap_lookup64(c, nm, (uint32_t)dev, 0u), (uint32_t)dev);
+                else {
+                    out = se64_skse_mapped_keycode64(se64_skse_controlmap_lookup64(c, nm, 0u, 0u), 0u);
+                    if (out < 0) out = se64_skse_mapped_keycode64(se64_skse_controlmap_lookup64(c, nm, 1u, 0u), 1u);
+                }
+            }
+            se64_skse_write_var_int64(c, result_var, out);
             break;
+        }
         case SE64_FN_INPUT_GET_MAPPED_CONTROL:
             se64_skse_write_var_string64(rt, c, result_var, "");
             break;
@@ -8686,30 +9041,591 @@ static inline void se64_skse_poll_menus_and_subtitles64(Se64SkseRuntime64 *rt, S
         }
     }
 
-    /* Fuz Ro D'Oh: ensure current DialogueResponse subtitle text shows even for silent voice files */
-    Se64CoopDialogueSnapshot dlg;
-    if (se64_coop_dlg_read_state(c, &dlg) == SE64_WH_OK &&
-        (dlg.menu_open || dlg.is_speaking) && dlg.speaker_va != 0u &&
-        dlg.current_subtitle[0] != '\0') {
-        if (dlg.speaker_va != rt->last_subtitle_speaker ||
-            dlg.active_topic_form_id != rt->last_subtitle_topic) {
-            rt->last_subtitle_speaker = dlg.speaker_va;
-            rt->last_subtitle_topic   = dlg.active_topic_form_id;
-            (void)se64_dbvo_resolve_topic_audio64(&rt->dbvo, dlg.current_subtitle, NULL, 0u);
-            if (dlg.subtitle_entry_count == 0u) {
-                (void)se64_coop_dlg_play_subtitle(
-                    c, dlg.speaker_va, dlg.current_subtitle, 1
-                );
+    /* Fuz Ro D'Oh: ensure current DialogueResponse subtitle text shows even for silent voice files.
+     * sksefast2: skip the redundant UI::menuMap + SubtitleManager walk during normal non-dialogue play. */
+    if ((ctx_flags & SE64_CTX_DIALOGUE) != 0u || rt->last_subtitle_speaker != 0u) {
+        Se64CoopDialogueSnapshot dlg;
+        if (se64_coop_dlg_read_state(c, &dlg) == SE64_WH_OK &&
+            (dlg.menu_open || dlg.is_speaking) && dlg.speaker_va != 0u &&
+            dlg.current_subtitle[0] != '\0') {
+            if (dlg.speaker_va != rt->last_subtitle_speaker ||
+                dlg.active_topic_form_id != rt->last_subtitle_topic) {
+                rt->last_subtitle_speaker = dlg.speaker_va;
+                rt->last_subtitle_topic   = dlg.active_topic_form_id;
+                (void)se64_dbvo_resolve_topic_audio64(&rt->dbvo, dlg.current_subtitle, NULL, 0u);
+                if (dlg.subtitle_entry_count == 0u) {
+                    (void)se64_coop_dlg_play_subtitle(
+                        c, dlg.speaker_va, dlg.current_subtitle, 1
+                    );
+                }
             }
+        } else {
+            rt->last_subtitle_speaker = 0u;
+            rt->last_subtitle_topic   = 0u;
         }
-    } else {
-        rt->last_subtitle_speaker = 0u;
-        rt->last_subtitle_topic   = 0u;
     }
 
     /* Decrement per-frame tap keys */
     for (int k = 0; k < 256; ++k) {
         if (rt->storage.tap_frames[k] > 0u) rt->storage.tap_frames[k]--;
+    }
+}
+
+/* ==============================================================================================
+ * Alternate Conversation Camera (Native ARM64) + Joy-of-Perspective ARMA Guard Runtime Step
+ * ============================================================================================== */
+static inline int se64_acc_ui_set_bool64(
+    Se64SkseRuntime64 *rt, SeCpu *c, const char *menu, const char *path, uint8_t bval
+) {
+    Se64SkseUiArg64 arg;
+    memset(&arg, 0, sizeof(arg));
+    arg.type = SE64_SKSE_GFXV_VT_BOOLEAN;
+    arg.b = bval ? 1u : 0u;
+    Se64SkseUiOp64 op;
+    memset(&op, 0, sizeof(op));
+    op.kind = 2u;
+    snprintf(op.menu, sizeof(op.menu), "%s", menu);
+    op.target = (char *)path;
+    op.args = &arg;
+    op.argc = 1u;
+    int ok = se64_skse_ui_exec64(rt, c, &op);
+    c->error = SE_OK;
+    return ok;
+}
+
+static inline int se64_acc_ui_set_num64(
+    Se64SkseRuntime64 *rt, SeCpu *c, const char *menu, const char *path, double nval
+) {
+    Se64SkseUiArg64 arg;
+    memset(&arg, 0, sizeof(arg));
+    arg.type = SE64_SKSE_GFXV_VT_NUMBER;
+    arg.num = nval;
+    Se64SkseUiOp64 op;
+    memset(&op, 0, sizeof(op));
+    op.kind = 2u;
+    snprintf(op.menu, sizeof(op.menu), "%s", menu);
+    op.target = (char *)path;
+    op.args = &arg;
+    op.argc = 1u;
+    int ok = se64_skse_ui_exec64(rt, c, &op);
+    c->error = SE_OK;
+    return ok;
+}
+
+static inline int se64_acc_ui_invoke64(
+    Se64SkseRuntime64 *rt, SeCpu *c, const char *menu, const char *target,
+    Se64SkseUiArg64 *args, uint32_t argc
+) {
+    Se64SkseUiOp64 op;
+    memset(&op, 0, sizeof(op));
+    op.kind = 1u;
+    snprintf(op.menu, sizeof(op.menu), "%s", menu);
+    op.target = (char *)target;
+    op.args = args;
+    op.argc = argc;
+    int ok = se64_skse_ui_exec64(rt, c, &op);
+    c->error = SE_OK;
+    return ok;
+}
+
+static inline int se64_acc_draw_bar_clip64(
+    Se64SkseRuntime64 *rt, SeCpu *c, const char *clip_name, int depth, double y_anchor, double rect_h
+) {
+    Se64SkseUiArg64 a[2];
+    memset(a, 0, sizeof(a));
+    a[0].type = SE64_SKSE_GFXV_VT_STRING; a[0].s = (char *)clip_name;
+    a[1].type = SE64_SKSE_GFXV_VT_NUMBER; a[1].num = (double)depth;
+    if (!se64_acc_ui_invoke64(rt, c, "HUD Menu", "_root.createEmptyMovieClip", a, 2u)) return 0;
+
+    char fn[128];
+    memset(a, 0, sizeof(a));
+    a[0].type = SE64_SKSE_GFXV_VT_NUMBER; a[0].num = 0.0;
+    a[1].type = SE64_SKSE_GFXV_VT_NUMBER; a[1].num = 100.0;
+    snprintf(fn, sizeof(fn), "_root.%s.beginFill", clip_name);
+    (void)se64_acc_ui_invoke64(rt, c, "HUD Menu", fn, a, 2u);
+
+    const double pts[4][2] = {
+        { -640.0, 0.0 }, { 2560.0, 0.0 }, { 2560.0, rect_h }, { -640.0, rect_h }
+    };
+    for (int i = 0; i < 4; ++i) {
+        a[0].num = pts[i][0];
+        a[1].num = pts[i][1];
+        snprintf(fn, sizeof(fn), "_root.%s.%s", clip_name, (i == 0) ? "moveTo" : "lineTo");
+        (void)se64_acc_ui_invoke64(rt, c, "HUD Menu", fn, a, 2u);
+    }
+    snprintf(fn, sizeof(fn), "_root.%s.endFill", clip_name);
+    (void)se64_acc_ui_invoke64(rt, c, "HUD Menu", fn, NULL, 0u);
+
+    snprintf(fn, sizeof(fn), "_root.%s._y", clip_name);
+    (void)se64_acc_ui_set_num64(rt, c, "HUD Menu", fn, y_anchor);
+    snprintf(fn, sizeof(fn), "_root.%s._yscale", clip_name);
+    (void)se64_acc_ui_set_num64(rt, c, "HUD Menu", fn, 0.0);
+    snprintf(fn, sizeof(fn), "_root.%s._visible", clip_name);
+    (void)se64_acc_ui_set_bool64(rt, c, "HUD Menu", fn, 0u);
+    return 1;
+}
+
+static inline void se64_acc_update_letterbox64(
+    Se64AccStore64 *st, Se64SkseRuntime64 *rt, SeCpu *c, float bar_h
+) {
+    uint64_t hud_movie = se64_skse_ui_find_movie64(c, "HUD Menu");
+    if (!hud_movie) {
+        st->hud_lb_created = 0u;
+        st->hud_lb_movie_va = 0u;
+        st->hud_lb_visible = 0u;
+        st->last_lb_bar_h = -1.0f;
+        return;
+    }
+    if (bar_h <= 0.25f && (!st->hud_lb_created || st->hud_lb_movie_va != hud_movie)) return;
+
+    if (!st->hud_lb_created || st->hud_lb_movie_va != hud_movie) {
+        if (!se64_acc_draw_bar_clip64(rt, c, "SE64_ACC_LB_TOP", 19901, 0.0, 100.0) ||
+            !se64_acc_draw_bar_clip64(rt, c, "SE64_ACC_LB_BOT", 19902, 720.0, -100.0)) {
+            return;
+        }
+        st->hud_lb_movie_va = hud_movie;
+        st->hud_lb_created = 1u;
+        st->hud_lb_visible = 0u;
+        st->last_lb_bar_h = -1.0f;
+    }
+
+    uint8_t want_vis = (bar_h > 0.25f) ? 1u : 0u;
+    if (want_vis != st->hud_lb_visible || fabsf(bar_h - st->last_lb_bar_h) > 0.2f) {
+        if (want_vis) {
+            (void)se64_acc_ui_set_num64(rt, c, "HUD Menu", "_root.SE64_ACC_LB_TOP._yscale", (double)bar_h);
+            (void)se64_acc_ui_set_num64(rt, c, "HUD Menu", "_root.SE64_ACC_LB_BOT._yscale", (double)bar_h);
+        }
+        if (want_vis != st->hud_lb_visible) {
+            (void)se64_acc_ui_set_bool64(rt, c, "HUD Menu", "_root.SE64_ACC_LB_TOP._visible", want_vis);
+            (void)se64_acc_ui_set_bool64(rt, c, "HUD Menu", "_root.SE64_ACC_LB_BOT._visible", want_vis);
+            st->hud_lb_visible = want_vis;
+        }
+        st->last_lb_bar_h = bar_h;
+    }
+}
+
+static inline void se64_acc_tune_vanilla_dlg_gs64(Se64AccStore64 *st, Se64SkseRuntime64 *rt, SeCpu *c) {
+    if (!st || st->gs_tuned || !rt || !c || c->r[4] < 0x1000u + 512u) return;
+    st->gs_tuned = 1u;
+    Se64CoopWin64Call64 cc;
+    memset(&cc, 0, sizeof(cc));
+    cc.va = SE64_SKSE_VA_GAMESETTING_SINGLETON;
+    cc.arg_count = 0u;
+    uint64_t coll_va = 0u;
+    if (se64_coop_guest_call64(c, &cc, &coll_va) != SE64_WH_OK || !coll_va) { c->error = SE_OK; return; }
+
+    static const char *const kNames[4] = {
+        "fDialogueSoftStopAngle1P",
+        "fDialogueHardStopAngle1P",
+        "fDialogueSoftStopAngle3P",
+        "fDialogueHardStopAngle3P"
+    };
+    unsigned tuned = 0u;
+    for (int i = 0; i < 4; ++i) {
+        uint64_t nva = se64_skse_guest_alloc_str64(&rt->scaleform, c, kNames[i]);
+        if (!nva) continue;
+        memset(&cc, 0, sizeof(cc));
+        cc.va = SE64_SKSE_VA_GAMESETTING_GET;
+        cc.arg_count = 2u;
+        cc.iargs[0] = coll_va;
+        cc.iargs[1] = nva;
+        uint64_t set_va = 0u;
+        if (se64_coop_guest_call64(c, &cc, &set_va) == SE64_WH_OK && set_va) {
+            float fv = 180.0f;
+            uint32_t bits = 0u;
+            memcpy(&bits, &fv, 4u);
+            if (se64_coop_try_store_u32(c, set_va + SE64_SKSE_OFF_SETTING_DATA, bits)) ++tuned;
+        }
+        c->error = SE_OK;
+    }
+    if (tuned) {
+        fprintf(stderr, "[SE64-ACC] disabled vanilla dialogue angle clamp (%u/4 GMSTs -> 180.0)\n", tuned);
+    }
+}
+
+static inline void se64_acc_restore_immediate64(Se64AccStore64 *st, Se64SkseRuntime64 *rt, SeCpu *c) {
+    uint64_t pcam = 0u, pvt = 0u;
+    if (st->saved_valid &&
+        se64_wh_try_load_u64(c, SE64_SKSE_VA_PLAYER_CAMERA, &pcam) && pcam &&
+        se64_wh_try_load_u64(c, pcam, &pvt) && pvt == SE64_SKSE_VTBL_PLAYER_CAMERA) {
+        (void)se64_coop_try_store_f32(c, pcam + SE64_SKSE_OFF_PCAM_WORLD_FOV, st->saved_world_fov);
+        (void)se64_coop_try_store_f32(c, pcam + SE64_SKSE_OFF_PCAM_1ST_FOV, st->saved_1st_fov);
+        uint64_t state_3rd = 0u;
+        if (st->saved_shoulder_valid &&
+            se64_wh_try_load_u64(c, pcam + SE64_SKSE_OFF_PCAM_STATES + 9u * 8u, &state_3rd) && state_3rd) {
+            for (int i = 0; i < 3; ++i) {
+                (void)se64_coop_try_store_f32(c, state_3rd + SE64_SKSE_OFF_TPS_SHOULDER_EXP + (uint64_t)i * 4u,
+                                              st->saved_shoulder[i]);
+            }
+        }
+        if (st->switched_pov && c->r[4] >= 0x1000u + 2048u) {
+            uint64_t fn = st->saved_pov_is_3rd ? SE64_SKSE_VA_PLAYERCAM_FORCE_3RD
+                                               : SE64_SKSE_VA_PLAYERCAM_FORCE_1ST;
+            (void)se64_skse_tr_call64(c, fn, 1u, pcam, 0u, 0u, 0u, NULL);
+            c->error = SE_OK;
+        }
+    }
+    uint64_t player_va = 0u;
+    if (st->saved_valid && se64_wh_try_load_u64(c, SE64_WH_VA_THE_PLAYER, &player_va) && player_va) {
+        uint32_t bb = 0u;
+        if (se64_wh_try_load_u32(c, player_va + SE64_SKSE_OFF_ACTOR_BOOLBITS, &bb)) {
+            if (st->saved_ht_bit) bb |= 0x8u; else bb &= ~0x8u;
+            (void)se64_coop_try_store_u32(c, player_va + SE64_SKSE_OFF_ACTOR_BOOLBITS, bb);
+        }
+    }
+    se64_acc_update_letterbox64(st, rt, c, 0.0f);
+    st->in_dialogue = 0u;
+    st->restoring = 0u;
+    st->saved_valid = 0u;
+    st->switched_pov = 0u;
+    st->saved_shoulder_valid = 0u;
+    st->topic_hidden = 0u;
+    st->aim_active = 0u;
+    st->enter_frames = 0u;
+    st->blend = 0.0f;
+    st->lb_frac = 0.0f;
+    st->cached_speaker_handle = 0u;
+    st->cached_speaker_va = 0u;
+}
+
+static inline void se64_acc_step_frame64(
+    Se64AccStore64 *st, Se64SkseRuntime64 *rt, SeCpu *c, uint64_t now_ns
+) {
+    if (!st || !st->initialized || !rt || !c || c->error != SE_OK) return;
+
+    /* 1. Universal Joy-of-Perspective 1st-person body ARMA guard:
+     *    Wait until MAIN_MENU or IN_WORLD so 100% of all plugins (incl. ISC/Immersive Armors/TAWOBA/CC)
+     *    have finished populating TESDataHandler->formArrays[102]; re-scan if array size ever grows. */
+    if (st->jop_enabled &&
+        (rt->skui.live_ctx_flags & (SE64_CTX_MAIN_MENU | SE64_CTX_IN_WORLD)) != 0u) {
+        if (!st->jop_patched) {
+            (void)se64_acc_patch_jop_armas64(st, c);
+        } else if (now_ns >= st->last_ini_check_ns && (now_ns - st->last_ini_check_ns) >= UINT64_C(2000000000)) {
+            (void)se64_acc_patch_jop_armas64(st, c);
+        }
+    }
+
+    /* 2. Throttled INI hot-reload / discovery every 2s while idle */
+    if (!st->in_dialogue && !st->restoring &&
+        (st->last_ini_check_ns == 0u ||
+         (now_ns >= st->last_ini_check_ns && (now_ns - st->last_ini_check_ns) >= UINT64_C(2000000000)))) {
+        st->last_ini_check_ns = now_ns;
+        if (st->ini_found && st->ini_path[0]) {
+            struct stat sb;
+            if (stat(st->ini_path, &sb) == 0 && (int64_t)sb.st_mtime != st->ini_mtime) {
+                (void)se64_acc_load_ini_file64(st, st->ini_path);
+            }
+        } else {
+            const char *cands[2] = {
+                "%s/Mods/SKSE/Plugins/AlternateConversationCamera.ini",
+                "%s/Mods/skse/plugins/AlternateConversationCamera.ini"
+            };
+            char p[SE64_SKSE_STOR_MAX_PATH];
+            for (int i = 0; i < 2; ++i) {
+                snprintf(p, sizeof(p), cands[i], st->run_dir);
+                if (se64_acc_load_ini_file64(st, p)) {
+                    fprintf(stderr, "[SE64-SKSE] AlternateConversationCamera hot-loaded (%s)\n", st->ini_path);
+                    break;
+                }
+            }
+        }
+    }
+
+    if (!st->ini_found) return;
+
+    /* One-shot disable of vanilla's choppy dialogue angle clamp + pre-create hidden HUD letterbox clips
+     * while idle in-world so dialogue frame 0 has ZERO Scaleform clip-creation hitch. */
+    if (!st->gs_tuned && (rt->skui.live_ctx_flags & (SE64_CTX_MAIN_MENU | SE64_CTX_IN_WORLD)) != 0u) {
+        se64_acc_tune_vanilla_dlg_gs64(st, rt, c);
+    }
+    if (st->cfg.letterbox && !st->in_dialogue && !st->restoring &&
+        (rt->skui.live_ctx_flags & SE64_CTX_IN_WORLD) != 0u) {
+        uint64_t hud_m = se64_skse_ui_find_movie64(c, "HUD Menu");
+        if (hud_m && (!st->hud_lb_created || st->hud_lb_movie_va != hud_m)) {
+            if (se64_acc_draw_bar_clip64(rt, c, "SE64_ACC_LB_TOP", 19901, 0.0, 100.0) &&
+                se64_acc_draw_bar_clip64(rt, c, "SE64_ACC_LB_BOT", 19902, 720.0, -100.0)) {
+                st->hud_lb_movie_va = hud_m;
+                st->hud_lb_created = 1u;
+                st->hud_lb_visible = 0u;
+                st->last_lb_bar_h = 0.0f;
+            }
+        }
+    }
+
+    /* 3. Immediate dialogue detection: trigger on EITHER Dialogue Menu movie OR MenuTopicManager::isInDialogue
+     *    + valid speaker handle (catches Frame 0 ~250ms BEFORE DialogueMenu.swf finishes loading so vanilla's
+     *    choppy pre-dialogue turn NEVER gets a head start!). */
+    uint64_t mtm_va = 0u;
+    uint8_t mtm_in_dlg = 0u;
+    uint32_t mtm_spk = 0u;
+    if (se64_wh_try_load_u64(c, SE64_SKSE_VA_MENU_TOPIC_MANAGER, &mtm_va) && mtm_va) {
+        (void)se64_wh_try_load_u8(c, mtm_va + SE64_DLG_OFF_MTM_IS_IN_DIALOGUE, &mtm_in_dlg);
+        (void)se64_wh_try_load_u32(c, mtm_va + SE64_SKSE_OFF_MTM_SPEAKER, &mtm_spk);
+    }
+    uint64_t dlg_movie = se64_skse_ui_find_movie64(c, "Dialogue Menu");
+    int dlg_open = (dlg_movie != 0u) || (mtm_in_dlg != 0u && mtm_spk != 0u);
+
+    if (!dlg_open && !st->in_dialogue && !st->restoring) {
+        /* Keep pre-dialogue player angle fresh (2 float loads = ~20ns) so Frame 0 starts from exact idle view */
+        uint64_t pva = 0u;
+        float ip = 0.0f, iy = 0.0f;
+        if (se64_wh_try_load_u64(c, SE64_WH_VA_THE_PLAYER, &pva) && pva &&
+            se64_wh_try_load_f32(c, pva + SE64_WH_OFF_REFR_ANGLE + 0u, &ip) &&
+            se64_wh_try_load_f32(c, pva + SE64_WH_OFF_REFR_ANGLE + 8u, &iy)) {
+            st->idle_pitch = ip;
+            st->idle_yaw = iy;
+            st->idle_ang_valid = 1u;
+        }
+        return;
+    }
+
+    /* Abort cleanly if loading / main menu / character creation opened */
+    if ((rt->skui.live_ctx_flags & (SE64_CTX_MAIN_MENU | SE64_CTX_LOADING | SE64_CTX_TEXT_INPUT)) != 0u) {
+        se64_acc_restore_immediate64(st, rt, c);
+        return;
+    }
+
+    /* Stay active across merchant / training / gift submenus opened from Dialogue Menu */
+    if (!dlg_open && st->in_dialogue) {
+        if (se64_skse_ui_find_movie64(c, "BarterMenu") != 0u ||
+            se64_skse_ui_find_movie64(c, "Training Menu") != 0u ||
+            se64_skse_ui_find_movie64(c, "GiftMenu") != 0u) {
+            dlg_open = 1;
+        }
+    }
+
+    uint64_t pcam = 0u, pvt = 0u, player_va = 0u;
+    if (!se64_wh_try_load_u64(c, SE64_SKSE_VA_PLAYER_CAMERA, &pcam) || !pcam ||
+        !se64_wh_try_load_u64(c, pcam, &pvt) || pvt != SE64_SKSE_VTBL_PLAYER_CAMERA) {
+        return;
+    }
+    (void)se64_wh_try_load_u64(c, SE64_WH_VA_THE_PLAYER, &player_va);
+
+    uint64_t cur_state = 0u, state_1st = 0u, state_3rd = 0u;
+    (void)se64_wh_try_load_u64(c, pcam + SE64_SKSE_OFF_PCAM_CUR_STATE, &cur_state);
+    (void)se64_wh_try_load_u64(c, pcam + SE64_SKSE_OFF_PCAM_STATES + 0u, &state_1st);
+    (void)se64_wh_try_load_u64(c, pcam + SE64_SKSE_OFF_PCAM_STATES + 9u * 8u, &state_3rd);
+
+    /* 4. Dialogue ENTER transition */
+    if (dlg_open && !st->in_dialogue) {
+        if (!st->saved_valid) {
+            float wf = 80.0f, f1 = 80.0f;
+            (void)se64_wh_try_load_f32(c, pcam + SE64_SKSE_OFF_PCAM_WORLD_FOV, &wf);
+            (void)se64_wh_try_load_f32(c, pcam + SE64_SKSE_OFF_PCAM_1ST_FOV, &f1);
+            if (wf < 40.0f || wf > 130.0f) wf = 80.0f;
+            if (f1 < 40.0f || f1 > 130.0f) f1 = wf;
+            st->saved_world_fov = wf;
+            st->saved_1st_fov = f1;
+            st->saved_pov_is_3rd = (cur_state != 0u && cur_state == state_3rd) ? 1u : 0u;
+            st->saved_shoulder_valid = 0u;
+            st->saved_free_rot[0] = 0.0f;
+            st->saved_free_rot[1] = 0.0f;
+            if (state_3rd) {
+                if (se64_wh_try_load_f32(c, state_3rd + SE64_SKSE_OFF_TPS_SHOULDER_EXP + 0u, &st->saved_shoulder[0]) &&
+                    se64_wh_try_load_f32(c, state_3rd + SE64_SKSE_OFF_TPS_SHOULDER_EXP + 4u, &st->saved_shoulder[1]) &&
+                    se64_wh_try_load_f32(c, state_3rd + SE64_SKSE_OFF_TPS_SHOULDER_EXP + 8u, &st->saved_shoulder[2])) {
+                    st->saved_shoulder_valid = 1u;
+                }
+                (void)se64_wh_try_load_f32(c, state_3rd + SE64_SKSE_OFF_TPS_FREE_ROT + 0u, &st->saved_free_rot[0]);
+                (void)se64_wh_try_load_f32(c, state_3rd + SE64_SKSE_OFF_TPS_FREE_ROT + 4u, &st->saved_free_rot[1]);
+            }
+            st->saved_ht_bit = 0u;
+            if (player_va) {
+                uint32_t bb = 0u;
+                if (se64_wh_try_load_u32(c, player_va + SE64_SKSE_OFF_ACTOR_BOOLBITS, &bb)) {
+                    st->saved_ht_bit = (bb & 0x8u) ? 1u : 0u;
+                }
+                if (st->idle_ang_valid) {
+                    st->start_pitch = st->idle_pitch;
+                    st->start_yaw   = st->idle_yaw;
+                } else {
+                    (void)se64_wh_try_load_f32(c, player_va + SE64_WH_OFF_REFR_ANGLE + 0u, &st->start_pitch);
+                    (void)se64_wh_try_load_f32(c, player_va + SE64_WH_OFF_REFR_ANGLE + 8u, &st->start_yaw);
+                }
+                st->cur_aim_pitch = st->start_pitch;
+                st->cur_aim_yaw   = st->start_yaw;
+                st->aim_active    = 1u;
+            }
+            st->saved_valid = 1u;
+        }
+        st->switched_pov = 0u;
+        if (st->cfg.force_third_person && !st->saved_pov_is_3rd && c->r[4] >= 0x1000u + 2048u) {
+            if (se64_skse_tr_call64(c, SE64_SKSE_VA_PLAYERCAM_FORCE_3RD, 1u, pcam, 0u, 0u, 0u, NULL) == 0) {
+                st->switched_pov = 1u;
+            }
+            c->error = SE_OK;
+        } else if (st->cfg.force_first_person && st->saved_pov_is_3rd && c->r[4] >= 0x1000u + 2048u) {
+            if (se64_skse_tr_call64(c, SE64_SKSE_VA_PLAYERCAM_FORCE_1ST, 1u, pcam, 0u, 0u, 0u, NULL) == 0) {
+                st->switched_pov = 1u;
+            }
+            c->error = SE_OK;
+        }
+        if ((st->cfg.head_tracking || st->cfg.conversation_ht) && player_va) {
+            uint32_t bb = 0u;
+            if (se64_wh_try_load_u32(c, player_va + SE64_SKSE_OFF_ACTOR_BOOLBITS, &bb)) {
+                (void)se64_coop_try_store_u32(c, player_va + SE64_SKSE_OFF_ACTOR_BOOLBITS, bb | 0x8u);
+            }
+        }
+        st->in_dialogue = 1u;
+        st->restoring = 0u;
+        st->topic_hidden = 0u;
+        st->enter_frames = 0u;
+        st->cached_speaker_handle = 0u;
+        st->cached_speaker_va = 0u;
+        st->last_step_ns = now_ns;
+        fprintf(stderr, "[SE64-ACC] dialogue enter (early=%u): pov=%s baseFov=%.1f zoom=%.0f/%.0f lb=%u(%upx)\n",
+                dlg_movie ? 0u : 1u, st->saved_pov_is_3rd ? "3rd" : "1st", (double)st->saved_world_fov,
+                (double)st->cfg.zoom_1st, (double)st->cfg.zoom_3rd,
+                (unsigned)st->cfg.letterbox, (unsigned)st->cfg.letterbox_thickness);
+    } else if (!dlg_open && st->in_dialogue) {
+        st->in_dialogue = 0u;
+        st->restoring = 1u;
+        st->topic_hidden = 0u;
+    }
+
+    /* 5. Frame delta — strictly bounded during dialogue-open load frames so a SWF/topic hitch NEVER jumps */
+    float dt_s = 0.016f;
+    if (now_ns != 0u && st->last_step_ns != 0u && now_ns > st->last_step_ns) {
+        dt_s = (float)((double)(now_ns - st->last_step_ns) * 1e-9);
+        if (dt_s < 0.001f) dt_s = 0.001f;
+        float max_dt = (st->in_dialogue && st->enter_frames < 4u) ? 0.016f : 0.025f;
+        if (dt_s > max_dt) dt_s = max_dt;
+    }
+    st->last_step_ns = now_ns;
+    if (st->in_dialogue && st->enter_frames < 255u) st->enter_frames++;
+
+    float step = st->cfg.smooth_transition ? (dt_s * 1000.0f / st->cfg.camera_speed_ms) : 1.0f;
+    if (st->in_dialogue) {
+        st->blend += step;
+        if (st->blend > 1.0f) st->blend = 1.0f;
+    } else {
+        st->blend -= step;
+        if (st->blend < 0.0f) st->blend = 0.0f;
+    }
+
+    if (st->cfg.letterbox) {
+        float thick = (st->cfg.letterbox_thickness > 0u) ? (float)st->cfg.letterbox_thickness : 175.0f;
+        float lb_rate = ((float)st->cfg.letterbox_speed * 60.0f) / thick;
+        if (lb_rate < 0.5f) lb_rate = 0.5f;
+        if (st->in_dialogue) {
+            st->lb_frac += dt_s * lb_rate;
+            if (st->lb_frac > 1.0f) st->lb_frac = 1.0f;
+        } else {
+            st->lb_frac -= dt_s * lb_rate;
+            if (st->lb_frac < 0.0f) st->lb_frac = 0.0f;
+        }
+        se64_acc_update_letterbox64(st, rt, c,
+            se64_acc_letterbox_bar_h720_64(st->cfg.letterbox_thickness, st->lb_frac));
+    }
+
+    /* 6. Resolve speaker & apply owned cubic-eased lock-on + zoom + over-shoulder offset */
+    uint64_t spk_va = 0u;
+    int is_dragon = 0;
+    if (mtm_va) {
+        uint32_t sh = mtm_spk;
+        if (sh == 0u) (void)se64_wh_try_load_u32(c, mtm_va + SE64_SKSE_OFF_MTM_LAST_SPEAKER, &sh);
+        if (sh != 0u) {
+            if (sh != st->cached_speaker_handle) {
+                uint64_t resolved = 0u;
+                if (se64_wh_resolve_handle64(c, sh, &resolved) == SE64_WH_OK && resolved != 0u) {
+                    st->cached_speaker_handle = sh;
+                    st->cached_speaker_va = resolved;
+                }
+            }
+            spk_va = st->cached_speaker_va;
+        }
+
+        /* bHideDialogueMenu: hide TopicListHolder while NPC is actively speaking */
+        if (st->in_dialogue && st->cfg.hide_dialogue_menu && dlg_movie != 0u) {
+            uint8_t is_spk = 0u;
+            (void)se64_wh_try_load_u8(c, mtm_va + SE64_DLG_OFF_MTM_IS_SPEAKING, &is_spk);
+            uint8_t want_hide = is_spk ? 1u : 0u;
+            if (want_hide != st->topic_hidden) {
+                (void)se64_acc_ui_set_bool64(rt, c, "Dialogue Menu",
+                    "_root.DialogueMenu_mc.TopicListHolder._visible", want_hide ? 0u : 1u);
+                st->topic_hidden = want_hide;
+            }
+        }
+    }
+
+    float t = st->cfg.smooth_transition ? se64_acc_smoothstep64(st->blend) : st->blend;
+
+    if (st->in_dialogue && st->cfg.lock_on && spk_va != 0u && player_va != 0u && spk_va != player_va && st->aim_active) {
+        float spk_pos[3] = {0.0f, 0.0f, 0.0f}, head_pos[3] = {0.0f, 0.0f, 0.0f};
+        int have_spk = se64_wh_try_load_f32(c, spk_va + SE64_WH_OFF_REFR_POSITION + 0u, &spk_pos[0]) &&
+                       se64_wh_try_load_f32(c, spk_va + SE64_WH_OFF_REFR_POSITION + 4u, &spk_pos[1]) &&
+                       se64_wh_try_load_f32(c, spk_va + SE64_WH_OFF_REFR_POSITION + 8u, &spk_pos[2]);
+        int have_head = 0;
+        uint64_t head_node = se64_skse_find_ni_node64(rt, c, spk_va, "NPC Head [Head]");
+        if (head_node &&
+            se64_wh_try_load_f32(c, head_node + SE64_SKSE_OFF_NIAVOBJ_WORLD_TRANS + 0u, &head_pos[0]) &&
+            se64_wh_try_load_f32(c, head_node + SE64_SKSE_OFF_NIAVOBJ_WORLD_TRANS + 4u, &head_pos[1]) &&
+            se64_wh_try_load_f32(c, head_node + SE64_SKSE_OFF_NIAVOBJ_WORLD_TRANS + 8u, &head_pos[2])) {
+            have_head = 1;
+            if (have_spk && (head_pos[2] - spk_pos[2]) > 220.0f) is_dragon = 1;
+        } else if (have_spk) {
+            head_pos[0] = spk_pos[0];
+            head_pos[1] = spk_pos[1];
+            head_pos[2] = spk_pos[2] + 118.0f;
+            have_head = 1;
+        }
+        c->error = SE_OK;
+
+        if (have_head) {
+            float cam_pos[3] = {0.0f, 0.0f, 0.0f};
+            int have_cam = se64_wh_try_load_f32(c, pcam + SE64_SKSE_OFF_PCAM_POS + 0u, &cam_pos[0]) &&
+                           se64_wh_try_load_f32(c, pcam + SE64_SKSE_OFF_PCAM_POS + 4u, &cam_pos[1]) &&
+                           se64_wh_try_load_f32(c, pcam + SE64_SKSE_OFF_PCAM_POS + 8u, &cam_pos[2]);
+            if (!have_cam || (fabsf(cam_pos[0]) < 1e-3f && fabsf(cam_pos[1]) < 1e-3f && fabsf(cam_pos[2]) < 1e-3f)) {
+                have_cam = se64_wh_try_load_f32(c, player_va + SE64_WH_OFF_REFR_POSITION + 0u, &cam_pos[0]) &&
+                           se64_wh_try_load_f32(c, player_va + SE64_WH_OFF_REFR_POSITION + 4u, &cam_pos[1]) &&
+                           se64_wh_try_load_f32(c, player_va + SE64_WH_OFF_REFR_POSITION + 8u, &cam_pos[2]);
+                cam_pos[2] += 120.0f;
+            }
+            float dx = head_pos[0] - cam_pos[0];
+            float dy = head_pos[1] - cam_pos[1];
+            float dz = head_pos[2] - cam_pos[2];
+            float d2 = dx * dx + dy * dy + dz * dz;
+            if (have_cam && d2 > 225.0f && d2 < 640000.0f) {
+                float tgt_pitch = 0.0f, tgt_yaw = 0.0f;
+                se64_acc_compute_aim64(cam_pos, head_pos, &tgt_pitch, &tgt_yaw);
+                se64_acc_step_aim_smooth64(
+                    st->start_pitch, st->start_yaw,
+                    tgt_pitch, tgt_yaw,
+                    st->blend, dt_s, st->cfg.smooth_transition,
+                    &st->cur_aim_pitch, &st->cur_aim_yaw
+                );
+                (void)se64_coop_try_store_f32(c, player_va + SE64_WH_OFF_REFR_ANGLE + 0u, st->cur_aim_pitch);
+                (void)se64_coop_try_store_f32(c, player_va + SE64_WH_OFF_REFR_ANGLE + 8u, st->cur_aim_yaw);
+                if (cur_state != 0u && cur_state == state_3rd) {
+                    (void)se64_coop_try_store_f32(c, state_3rd + SE64_SKSE_OFF_TPS_FREE_ROT + 0u,
+                                                  st->saved_free_rot[0] * (1.0f - t));
+                    (void)se64_coop_try_store_f32(c, state_3rd + SE64_SKSE_OFF_TPS_FREE_ROT + 4u,
+                                                  st->saved_free_rot[1] * (1.0f - t));
+                }
+            }
+        }
+    }
+
+    int now_3rd = (cur_state != 0u && cur_state == state_3rd);
+    float zoom_pct = is_dragon ? st->cfg.zoom_dragon : (now_3rd ? st->cfg.zoom_3rd : st->cfg.zoom_1st);
+    float target_world_fov = se64_acc_target_fov64(st->saved_world_fov, zoom_pct);
+    float target_1st_fov   = se64_acc_target_fov64(st->saved_1st_fov, zoom_pct);
+    float cur_wf = st->saved_world_fov + (target_world_fov - st->saved_world_fov) * t;
+    float cur_f1 = st->saved_1st_fov   + (target_1st_fov   - st->saved_1st_fov)   * t;
+    (void)se64_coop_try_store_f32(c, pcam + SE64_SKSE_OFF_PCAM_WORLD_FOV, cur_wf);
+    (void)se64_coop_try_store_f32(c, pcam + SE64_SKSE_OFF_PCAM_1ST_FOV, cur_f1);
+
+    if (state_3rd && st->saved_shoulder_valid) {
+        for (int i = 0; i < 3; ++i) {
+            float v = st->saved_shoulder[i] + st->cfg.add_shoulder[i] * t;
+            (void)se64_coop_try_store_f32(c, state_3rd + SE64_SKSE_OFF_TPS_SHOULDER_EXP + (uint64_t)i * 4u, v);
+        }
+    }
+
+    /* 7. Complete restore when both camera blend and letterbox have eased back to 0 */
+    if (st->restoring && st->blend <= 0.001f && st->lb_frac <= 0.001f) {
+        se64_acc_restore_immediate64(st, rt, c);
     }
 }
 
@@ -8745,6 +9661,7 @@ static inline int se64_skse_init_lazy64(Se64SkseRuntime64 *rt, SeCpu *c) {
         (void)se64_prisma_pw_init64(&rt->prisma_pw, eff_dir);
         (void)se64_skui_init64(&rt->skui, eff_dir,
                                (rt->prisma_pw.prisma_found || rt->prisma_pw.pw_found) ? 1 : 0, 1);
+        (void)se64_acc_init64(&rt->acc, eff_dir);
     }
 
     if (!rt->pins_verified) {
@@ -8872,6 +9789,127 @@ static inline void se64_skse_poll_ui_shm64(Se64SkseRuntime64 *rt, SeCpu *c, uint
         player_fid, rt->prisma_pw.primary_view_rel, sline, now_ns / UINT64_C(1000000));
 }
 
+/* ---- SKSE64 Translation::ImportTranslationFiles parity (Odin 3, 2026-11-25: SkyUI showed $FILTER/$TYPE/$WGT/...) ----
+ * Vanilla SE loads only Interface\Translate_<sLanguage>.txt into the BSScaleformTranslator; real SKSE64 additionally
+ * loads Interface\Translations\<plugin>_<sLanguage>.txt for every active plugin (SkyUI, MCM menus, ...). This replays
+ * the ENGINE's own sequence from the BSScaleformManager ctor (0x140fb199f..0x140fb1a94) once per loaded plugin, so the
+ * UTF-16 parse and the translation-map insertion are original code:
+ *   Allocate(MemoryManager, 0x40, 0, 0) -> BSResourceNiBinaryStream ctor(stream, path, 0, 0) -> derived vtables
+ *   -> reader { wchar_t buf[256]; cursor @0x200 = 0; file @0x208 = stream + 0x38 } -> LoadTranslationFile(translator,
+ *   reader) -> file->vfunc0(file, 1) (deleting dtor).  A missing file is reported by file->vfunc1 (IsValid) == 0.
+ * Runs once on the first present after the Papyrus natives registered (TESDataHandler + plugin BSAs loaded), on the
+ * turn-holding main thread like the other present-time engine calls. Fail-closed on its own pins: a mismatch leaves
+ * this feature off and the rest of SKSE untouched. */
+#define SE64_SKSE_VA_SLANGUAGE_VALUE   UINT64_C(0x141fd59f0) /* Setting sLanguage:General value (char*; name ptr at +8) */
+#define SE64_SKSE_VA_TRANSLATOR_LOAD   UINT64_C(0x141037220) /* void(BSScaleformTranslator*, Reader*) */
+#define SE64_SKSE_VA_NIBINSTREAM_CTOR  UINT64_C(0x140d3e1b0) /* BSResourceNiBinaryStream(this, const char*, bool, loc) */
+#define SE64_SKSE_VA_TRANSLATOR_VTBL   UINT64_C(0x141a00d50)
+#define SE64_SKSE_VA_TRFILE_VTBL0      UINT64_C(0x141a00de8)
+#define SE64_SKSE_VA_TRFILE_VTBL1      UINT64_C(0x141a00e20)
+#define SE64_SKSE_OFF_SFMGR_TRANSLATOR 0x38u
+static const Se64WhCodePin64 SE64_SKSE_TR_PINS64[] = {
+    { UINT64_C(0x141037220), 32u, "3f1a465edd4bfb0db7e29b23396ead390b95c26e0b1ed1ddae03d676fc51562d", "BSScaleformTranslator_LoadTranslationFile" },
+    { UINT64_C(0x140d3e1b0), 32u, "18196b252dedbfd167015a64973b58ad509f0f2e2b614e471a960fd01682df1d", "BSResourceNiBinaryStream_ctor" },
+    { UINT64_C(0x140fb1975), 16u, "7eea22d081f61e2775d04f31d84f90f7402ad6e794eb2f5e50474b2c5106a36e", "BSScaleformManager_TranslatorVtbl" },
+    { UINT64_C(0x140fb199f), 32u, "7bab41a85f3d60ac83c182456effbc5fcce053d96b3975d58e2cf9e6b3a59149", "BSScaleformManager_TranslateLoad_lang" },
+    { UINT64_C(0x140fb1a02), 40u, "af36bdb1f27a73de8b6413ddd79bac184928214cbb45839966a1c0198c33f2d2", "BSScaleformManager_TranslateLoad_vtbl" },
+};
+
+/* One file through the original engine path. Returns 1 loaded, 0 absent, -1 engine-call failure. */
+static inline int se64_skse_tr_load_one64(SeCpu *c, uint64_t translator, uint64_t path_va, uint64_t reader_va) {
+    uint64_t stream = 0u, vt = 0u, fn = 0u, valid = 0u;
+    if (se64_skse_tr_call64(c, SE64_SKSE_VA_MEMORY_ALLOCATE, 4u, SE64_SKSE_VA_MEMORY_MANAGER, 0x40u, 0u, 0u, &stream) ||
+        !stream) return -1;
+    if (se64_skse_tr_call64(c, SE64_SKSE_VA_NIBINSTREAM_CTOR, 4u, stream, path_va, 0u, 0u, NULL)) return -1;
+    if (!se64_coop_try_store_u64(c, stream, SE64_SKSE_VA_TRFILE_VTBL0) ||
+        !se64_coop_try_store_u64(c, stream + 0x38u, SE64_SKSE_VA_TRFILE_VTBL1)) return -1;
+    const uint64_t file = stream + 0x38u;
+    if (!se64_coop_try_store_u32(c, reader_va, 0u) || !se64_coop_try_store_u64(c, reader_va + 0x200u, 0u) ||
+        !se64_coop_try_store_u64(c, reader_va + 0x208u, file)) return -1;
+    if (!se64_wh_try_load_u64(c, file, &vt) || vt != SE64_SKSE_VA_TRFILE_VTBL1 || !se64_wh_try_load_u64(c, vt + 8u, &fn) || !fn)
+        return -1;
+    int out = 0;
+    if (se64_skse_tr_call64(c, fn, 1u, file, 0u, 0u, 0u, &valid)) return -1;
+    if (valid & 0xffu) {
+        if (se64_skse_tr_call64(c, SE64_SKSE_VA_TRANSLATOR_LOAD, 2u, translator, reader_va, 0u, 0u, NULL)) return -1;
+        out = 1;
+    }
+    /* release exactly like the vanilla site: [reader+0x208]->vfunc0(1) */
+    uint64_t rel = 0u, rvt = 0u, rfn = 0u;
+    if (se64_wh_try_load_u64(c, reader_va + 0x208u, &rel) && rel && se64_wh_try_load_u64(c, rel, &rvt) && rvt &&
+        se64_wh_try_load_u64(c, rvt, &rfn) && rfn)
+        (void)se64_skse_tr_call64(c, rfn, 2u, rel, 1u, 0u, 0u, NULL);
+    return out;
+}
+
+static inline void se64_skse_import_translations64(Se64SkseRuntime64 *rt, SeCpu *c) {
+    /* The Papyrus natives register before TESDataHandler loads the plugins (device 2026-11-25: plugins=0 on the
+     * first attempt). Wait until the mod list holds loaded files, then run exactly once. */
+    {
+        uint64_t dh0 = 0u, node0 = 0u, f0 = 0u; uint8_t ci0 = 0xffu;
+        if (!se64_wh_try_load_u64(c, SE64_SKSE_VA_TES_DATA_HANDLER, &dh0) || !dh0) return;
+        node0 = dh0 + SE64_SKSE_OFF_DATAHANDLER_MODLIST;
+        if (!se64_wh_try_load_u64(c, node0, &f0) || !f0) return;
+        (void)se64_wh_try_load_u8(c, f0 + SE64_SKSE_OFF_TESFILE_COMPILE_IDX, &ci0);
+        if (ci0 == 0xffu) return;                      /* Skyrim.esm not compiled yet */
+        uint64_t ui0 = 0u;                             /* and the UI must exist (menus are about to load movies) */
+        if (!se64_wh_try_load_u64(c, SE64_SKSE_VA_UI, &ui0) || !ui0) return;
+    }
+    rt->translations_state = 2u;                       /* one attempt per process, whatever happens */
+    size_t bad = 0u;
+    if (se64_wh_verify_pin_table64(c, SE64_SKSE_TR_PINS64, sizeof SE64_SKSE_TR_PINS64 / sizeof SE64_SKSE_TR_PINS64[0], &bad) !=
+        SE64_WH_OK) {
+        c->error = SE_OK;
+        fprintf(stderr, "skse_translations refused pin=%s\n", SE64_SKSE_TR_PINS64[bad].label);
+        return;
+    }
+    if (c->r[4] < 0x1000u + 8192u) return;
+    uint64_t mgr = 0u, translator = 0u, tvt = 0u, lang_va = 0u, dh_va = 0u;
+    if (!se64_wh_try_load_u64(c, SE64_SKSE_VA_SCALEFORM_MANAGER, &mgr) || !mgr ||
+        !se64_wh_try_load_u64(c, mgr + SE64_SKSE_OFF_SFMGR_TRANSLATOR, &translator) || !translator ||
+        !se64_wh_try_load_u64(c, translator, &tvt) || tvt != SE64_SKSE_VA_TRANSLATOR_VTBL) {
+        fprintf(stderr, "skse_translations refused translator=0x%llx vtbl=0x%llx\n", (unsigned long long)translator,
+                (unsigned long long)tvt);
+        return;
+    }
+    char lang[32];
+    if (!se64_wh_try_load_u64(c, SE64_SKSE_VA_SLANGUAGE_VALUE, &lang_va) || !lang_va ||
+        se64_skse_read_cstr64(c, lang_va, lang, sizeof lang) <= 0) return;
+    for (const char *q = lang; *q; ++q)
+        if (!((*q >= 'A' && *q <= 'Z') || (*q >= 'a' && *q <= 'z'))) return;
+    if (!se64_wh_try_load_u64(c, SE64_SKSE_VA_TES_DATA_HANDLER, &dh_va) || !dh_va) return;
+    const uint64_t reader = se64_skse_guest_arena_alloc64(&rt->scaleform, c, 0x210u);
+    if (!reader) return;
+    unsigned plugins = 0u, loaded = 0u, failed = 0u;
+    char first[96] = {0};
+    uint64_t node = dh_va + SE64_SKSE_OFF_DATAHANDLER_MODLIST;
+    for (uint32_t step = 0u; step < 2048u && node != 0u; ++step) {
+        uint64_t fva = 0u, nxt = 0u;
+        if (!se64_wh_try_load_u64(c, node, &fva) || !fva) break;
+        uint8_t cidx = 0xffu;
+        (void)se64_wh_try_load_u8(c, fva + SE64_SKSE_OFF_TESFILE_COMPILE_IDX, &cidx);
+        char name[260];
+        if (cidx != 0xffu && se64_skse_read_cstr64(c, fva + SE64_SKSE_OFF_TESFILE_NAME, name, sizeof name) > 0) {
+            char *dot = strrchr(name, '.');
+            if (dot) *dot = '\0';
+            char path[384];
+            int n = snprintf(path, sizeof path, "Interface\\Translations\\%s_%s.txt", name, lang);
+            if (n > 0 && (size_t)n < sizeof path) {
+                ++plugins;
+                uint64_t path_va = se64_skse_guest_alloc_str64(&rt->scaleform, c, path);
+                int r = path_va ? se64_skse_tr_load_one64(c, translator, path_va, reader) : -1;
+                if (r > 0) { if (!loaded++) snprintf(first, sizeof first, "%s", name); }
+                else if (r < 0) { ++failed; c->error = SE_OK; if (failed >= 4u) break; }
+            }
+        }
+        (void)se64_wh_try_load_u64(c, node + 8u, &nxt);
+        node = nxt;
+    }
+    rt->translations_state = 1u;
+    fprintf(stderr, "skse_translations lang=%s plugins=%u loaded=%u failed=%u first=%s\n", lang, plugins, loaded, failed,
+            first[0] ? first : "-");
+}
+
 static inline void se64_skse_on_present64(Se64SkseRuntime64 *rt, SeCpu *c, uint64_t now_ns) {
     if (!rt || !c || c->error != SE_OK) return;
     if (!rt->init_attempted) {
@@ -8879,17 +9917,43 @@ static inline void se64_skse_on_present64(Se64SkseRuntime64 *rt, SeCpu *c, uint6
     }
     if (!rt->enabled || !rt->pins_verified || !rt->papyrus_registered) return;
     if (rt->in_dispatch) return;
+    if (!rt->translations_state && (now_ns == 0u || now_ns - rt->last_tr_try_ns >= UINT64_C(500000000))) {
+        rt->last_tr_try_ns = now_ns;
+        se64_skse_import_translations64(rt, c);
+    }
+    se64_skse_ui_drain64(rt, c);
+    se64_skse_dispatch_events64(rt, c);
 
-    se64_cbpc_step_frame64(&rt->cbpc, &rt->scaleform, c, now_ns);
-    se64_fsmp_step_frame64(&rt->fsmp, &rt->scaleform, c, now_ns);
+    /* sksefast2: read lightweight active-actor list ONCE per frame and share across CBPC/FSMP/MPF */
+    int want_cbpc = rt->cbpc.initialized && rt->cbpc.enabled && rt->cbpc.active_config &&
+                    rt->cbpc.map_count > 0u && rt->cbpc.alias_count > 0u;
+    int want_fsmp = rt->fsmp.initialized && rt->fsmp.enabled && rt->fsmp.system_count > 0u &&
+                    rt->fsmp.binding_count > 0u;
+    int want_mpf  = (now_ns != 0u && rt->mpf.initialized && rt->mpf.enabled && rt->mpf.rule_count > 0u &&
+                     (rt->last_mpf_scan_ns == 0u ||
+                      (now_ns >= rt->last_mpf_scan_ns && (now_ns - rt->last_mpf_scan_ns) >= UINT64_C(500000000))));
+    if (want_cbpc || want_fsmp || want_mpf) {
+        uint64_t player_va = 0u;
+        (void)se64_wh_try_load_u64(c, SE64_WH_VA_THE_PLAYER, &player_va);
+        Se64WhLightActor64 actors[32];
+        uint32_t acount = 0u;
+        (void)se64_wh_read_active_actors_light64(c, actors, 32u, &acount);
+        if (want_cbpc) {
+            uint32_t cbpc_n = acount < SE64_CBPC_MAX_ACTORS ? acount : (uint32_t)SE64_CBPC_MAX_ACTORS;
+            se64_cbpc_step_frame_shared64(&rt->cbpc, &rt->scaleform, c, now_ns, player_va, actors, cbpc_n);
+        }
+        if (want_fsmp) {
+            uint32_t fsmp_n = acount < SE64_FSMP_MAX_ACTORS ? acount : (uint32_t)SE64_FSMP_MAX_ACTORS;
+            se64_fsmp_step_frame_shared64(&rt->fsmp, &rt->scaleform, c, now_ns, player_va, actors, fsmp_n);
+        }
+        if (want_mpf) {
+            rt->last_mpf_scan_ns = now_ns;
+            se64_mpf_step_actors_shared64(&rt->mpf, &rt->skee, c, now_ns, actors, acount);
+        }
+    }
     {
         uint64_t clear_va = se64_awww_poll_expire64(&rt->awww, now_ns);
         if (clear_va != 0u) se64_skse_mfg_reset64(c, clear_va);
-    }
-    if (now_ns != 0u && (rt->last_mpf_scan_ns == 0u ||
-        (now_ns >= rt->last_mpf_scan_ns && (now_ns - rt->last_mpf_scan_ns) >= UINT64_C(500000000)))) {
-        rt->last_mpf_scan_ns = now_ns;
-        se64_mpf_step_actors64(&rt->mpf, &rt->skee, c, now_ns);
     }
 
     /* Throttle menu/subtitle poll to ~20 Hz to preserve frame budget; runs before SHM publish
@@ -8899,6 +9963,7 @@ static inline void se64_skse_on_present64(Se64SkseRuntime64 *rt, SeCpu *c, uint6
         rt->last_poll_ns = now_ns;
         se64_skse_poll_menus_and_subtitles64(rt, c);
     }
+    se64_acc_step_frame64(&rt->acc, rt, c, now_ns);
     se64_skse_poll_ui_shm64(rt, c, now_ns);
 }
 
@@ -8907,6 +9972,9 @@ static inline int se64_skse_dispatch64(Se64SkseRuntime64 *rt, SeCpu *c, uint64_t
     if (!rt->enabled || !rt->pins_verified) return -1;
     if (target == SE64_SKSE_THUNK_PAPYRUS_DISPATCH) {
         return se64_skse_handle_papyrus_dispatch64(rt, c);
+    }
+    if (target == SE64_SKSE_THUNK_FNARGS_COPY || target == SE64_SKSE_THUNK_FNARGS_DTOR) {
+        return se64_skse_fnargs_thunk64(rt, c, target);
     }
     return se64_skse_scaleform_handle_thunk64(&rt->scaleform, c, target);
 }
@@ -8933,6 +10001,7 @@ static inline void se64_skse_destroy64(Se64SkseRuntime64 *rt) {
     se64_sysmods_destroy64(&rt->sysmods);
     se64_prisma_pw_destroy64(&rt->prisma_pw);
     se64_skui_destroy64(&rt->skui);
+    se64_acc_destroy64(&rt->acc);
     memset(rt, 0, sizeof(*rt));
 }
 

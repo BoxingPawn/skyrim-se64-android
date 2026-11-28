@@ -32,10 +32,10 @@ Das Projekt übersetzt deine legal erworbene Windows-Datei `SkyrimSE.exe` direkt
 
 ## Funktionen
 
-- **Statischer ARM64-Recompiler (`engine/`)**: Übersetzt `SkyrimSE.exe` per AOT-Kompilierung in nativen ARM64-Code (`libse64bodybaseline.so`, `libse64native.so`, `libse64_driver_exec.so`) inkl. 16-KiB-ELF-Ausrichtung für aktuelle Android-Geräte.
-- **Vulkan-Grafik (`DXVK-Native`)**: Direct3D 11 -> Vulkan-Übersetzung mit Adreno-Stabilitätsfixes (`d3d11.floatControls = False`, BGRA-Vertex-Swizzle, AHB-Presenter).
-- **Audio & Video**: Native SDL2/Android-Audioausgabe, statisches FFmpeg-Subset für Bink-Videos und xWMA-Audio, optional gelifteter Original-XAudio2.7-Hall (oder Näherungs-Hall als Fallback).
-- **Android-App-Oberfläche (DE / EN)**: Passt sich automatisch an die Android-Systemsprache an (Deutsch oder Englisch) mit Auflösungs-/Seitenverhältnis-Einstellungen, FPS-Optionen, Touch-Steuerungs-Editor, Gamepad-Unterstützung, Mod-Manager, SKSE64-Umschalter sowie BodySlide/FNIS-Integration.
+- **Statischer ARM64-Recompiler (`engine/`)**: Übersetzt `SkyrimSE.exe` per AOT-Kompilierung in nativen ARM64-Code (`libse64bodybaseline.so`, `libse64native.so`, `libse64_driver_exec.so`) inkl. 16-KiB-ELF-Ausrichtung, direktem D3D11-Multi-Draw-Batching sowie nativen ARM64/NEON-Kernels für Scene-Graph-Culling, Schatten-Akkumulation und Job-Scheduling (`nt_mnfix64.h`).
+- **Vulkan-Grafik (`DXVK-Native`)**: Direct3D 11 -> Vulkan-Übersetzung kompiliert mit `-O2 -march=armv8.2-a+lse`, fusioniertem IB+VB0+DrawIndexed- und Constant-Buffer-Upload-Pfad, Tile-/Render-Pass-Optimierungen sowie Adreno-Stabilitätsfixes (`d3d11.floatControls = False`, BGRA-Vertex-Swizzle, AHB-Presenter).
+- **Audio & Video**: Native SDL2/Android-Audioausgabe, vektorisierter XAudio2.7-Block-Mixer, statisches FFmpeg-Subset für Bink-Videos und xWMA-Audio, optional gelifteter Original-XAudio2.7-Hall (oder Näherungs-Hall als Fallback).
+- **Android-App-Oberfläche (DE / EN) & Natives SKSE64**: Passt sich automatisch an die Android-Systemsprache an (Deutsch oder Englisch) mit Auflösungs-/Seitenverhältnis-Einstellungen, FPS-Optionen, Touch-Steuerungs-Editor, Gamepad-Unterstützung, Mod-Manager (inkl. Joy-of-Perspective-/XPMSE-/Alternate-Conversation-Camera-Regeln), BodySlide-/FNIS-Integration, universellem Ego-Perspektiven-Body-ARMA-Guard und nativer ARM64 Alternate Conversation Camera (flüssige Frame-0-Dialogkamera + 2.27:1-Letterbox).
 - **Dedizierter Koop-Server (`coop-server/`)**: Selbst gehosteter Rust-Server mit `se64coop://`-Einladungslinks, Live-Spieler-Synchronisation, gemeinsamer Welt, Item-Tausch zwischen Spielern und gemeinsamen NPC-Gesprächen im BG3-Stil.
 
 ---

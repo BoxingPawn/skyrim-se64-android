@@ -294,6 +294,17 @@ static inline int se64_env_override_valid(const char *key, const char *value)
     if (!strcmp(key, "SE64_D3D11_FAST_ADOPT") || !strcmp(key, "SE64_NT_PRELOAD") ||
         !strcmp(key, "SE64_EARLY_BANDS_FIRST") || !strcmp(key, "SE64_FAST_READFILE"))
         return !strcmp(value, "0") || !strcmp(value, "1");
+    /* SE64_PHYSICAL_PAD=0 ignores physical game controllers (stuck/held stick); 1 or unset = normal. */
+    if (!strcmp(key, "SE64_PHYSICAL_PAD")) return !strcmp(value, "0") || !strcmp(value, "1");
+    /* ntlib A/B: SE64_NT_LIB selects which packaged NT library the driver dlopens. Basename only
+     * (dlopen resolves it in the APK nativeLibraryDir): "libse64native" + [a-z0-9_]{0,24} + ".so". */
+    if (!strcmp(key, "SE64_NT_LIB")) {
+        size_t n = strlen(value), i;
+        if (n < 16 || n > 40 || strncmp(value, "libse64native", 13) || strcmp(value + n - 3, ".so")) return 0;
+        for (i = 13; i < n - 3; ++i)
+            if (!((value[i] >= 'a' && value[i] <= 'z') || (value[i] >= '0' && value[i] <= '9') || value[i] == '_')) return 0;
+        return 1;
+    }
     /* ctdfixes: SSE Engine Fixes stability/gameplay fixes (se64_ctdfixes64.h):
      * 0 = all OFF (vanilla), unset = strictly-safer SaveGameMaxSize 128 MiB ON, 1 = all 6 fixes ON. */
     if (!strcmp(key, "SE64_CTDFIXES")) return !strcmp(value, "0") || !strcmp(value, "1");
@@ -337,7 +348,7 @@ static inline unsigned se64_env_override_file(const char *path,
         "SE64_LIMSLEEP",
         "SE64_AUDIO_NULL_MIXER", "SE64_REVERB_BYPASS", "SE64_AUDIO_CPUS", "SE64_AUDIO_OUTPUT",
         "SE64_DXVK_CACHED_DYN", "SE64_DXVK_FLUSH_US",
-        "SE64_ENGFIXES", "SE64_CTDFIXES",
+        "SE64_ENGFIXES", "SE64_CTDFIXES", "SE64_NT_LIB", "SE64_PHYSICAL_PAD",
         "SE64_BRLOCK_OFF",
         "SE64_SYNC_FAST", "SE64_SYNC_FAST_SPIN_US",
         "SE64_ROUTE_FAST",

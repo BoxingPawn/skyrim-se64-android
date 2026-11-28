@@ -114,6 +114,9 @@ static inline __attribute__((always_inline)) int se64_bridge_tf_classify_ex64(ui
     if (target >= SE_D3D11_GUEST_OVERFLOW_THUNKS &&
         target - SE_D3D11_GUEST_OVERFLOW_THUNKS < SE_D3D11_GUEST_OVERFLOW_THUNK_BYTES)
         return (target & 15u) == 0 ? 1 : 0;
+    if (target >= SE_D3D11_GUEST_OVERFLOW2_THUNKS &&
+        target - SE_D3D11_GUEST_OVERFLOW2_THUNKS < SE_D3D11_GUEST_OVERFLOW2_THUNK_BYTES)
+        return (target & 15u) == 0 ? 1 : 0;
     return 0;
 }
 
@@ -126,10 +129,15 @@ static inline __attribute__((always_inline)) int se64_bridge_tf_classify64(uint6
 
 /* 'b' armed (live-toggle safe: applied from se64_nt_apply_switch64, polled every 5 s). */
 static int se64_bridge_tf_enabled64;
+#if defined(__aarch64__) && !defined(SE64_NO_LOCAL_EXEC_TLS)
+#define SE64_DRV_TLS_LE64 __attribute__((tls_model("local-exec")))
+#else
+#define SE64_DRV_TLS_LE64
+#endif
 /* TLS: this thread is inside a turn-free bridge burst (the turn is NOT held here; the pending call-out was
  * not acquired). Set by the tf route after a drop, cleared at the burst boundary (any re-take) and at the
  * end of the NT activation (se64_nt_try64). Weak-shared shape of se64_nt_callout_nest64: driver-local. */
-static __thread int se64_bridge_burst64;
+static __thread int se64_bridge_burst64 SE64_DRV_TLS_LE64;
 
 typedef struct {
     uint64_t calls, dxgi, drops, drop_keep, enter_skips, burst_fixes, declines, presents, ns;
@@ -150,9 +158,9 @@ static SeBridgeTfStats64 se64_bridge_tf_stats64;
  * anything that reads the counters after an activation end sees the exact totals; the 5 s status
  * line can trail each thread by at most 31 calls (~40 us of ns). */
 typedef struct { uint64_t calls, ns, declines, drop_keep, map_fast, map_slow, unmap_fast, enter_skips; } SeBridgeTfBatch64;
-static __thread SeBridgeTfBatch64 se64_bridge_tf_batch64;
-static __thread unsigned se64_bridge_tf_burst_len64; /* consecutive eligible calls served by the route */
-static __thread int se64_bridge_tf_wall_set64;       /* this thread stored the shared wall clock once */
+static __thread SeBridgeTfBatch64 se64_bridge_tf_batch64 SE64_DRV_TLS_LE64;
+static __thread unsigned se64_bridge_tf_burst_len64 SE64_DRV_TLS_LE64; /* consecutive eligible calls served by the route */
+static __thread int se64_bridge_tf_wall_set64 SE64_DRV_TLS_LE64;       /* this thread stored the shared wall clock once */
 /* R21 se64-opus-hotpath2: SAMPLED per-call timing. The route used to bracket EVERY served call with a
  * clock_gettime pair (~3 % of the main thread on the Odin at ~23k bridge calls/frame). Now only 1 of
  * every SE_BRIDGE_TF_SAMPLE64 calls per thread is timed and its dt is added scaled by that period, so
@@ -427,5 +435,8 @@ static void se64_bridge_tf_line64(FILE *out) {
             (unsigned long long)__atomic_load_n(&se64_bridge_tf_stats64.unmap_fast, __ATOMIC_RELAXED),
             (unsigned long long)__atomic_load_n(&se64_bridge_tf_stats64.ns, __ATOMIC_RELAXED));
     se64_brlock_line64(out);
+#ifdef SE64_REGION_GATES64_H
+    se_region_gates_line64(out); /* R21 ptrfast2: writer frequency / ptrasym barriers */
+#endif
 }
 #endif

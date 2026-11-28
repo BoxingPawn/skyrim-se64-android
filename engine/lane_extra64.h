@@ -71,7 +71,7 @@ static inline int se_lane_copy_precheck64(SeCpu*c,int complete){
  uint64_t dest=se_winarg(c,0),cap=se_winarg(c,1),src=se_winarg(c,2),count=complete?UINT64_MAX:se_winarg(c,3);
  if(c->error||!dest||!cap||!src)return 0;
  if(!complete&&count==UINT64_MAX)return 0; /* _TRUNCATE: exclusive path */
- if(!se_ptr(c,dest,(size_t)cap,1)){c->error=0;return 0;}
+ if(!se_crt_ptr_fast64(c,dest,(size_t)cap,1)){c->error=0;return 0;}
  if(c->error){c->error=0;return 0;}
  for(uint64_t used=0;;++used){
   if(!complete&&used==count)return 1; /* wrote `used` bytes then NUL */
@@ -84,7 +84,7 @@ static inline int se_lane_copy_precheck64(SeCpu*c,int complete){
  }
 }
 static inline int se_lane_string64(SeCpu*c,SeExecutionTurn*t,SeCrt*crt,uint64_t target){
- if(!se_execution_lane_pure_ok64(c,t)||!se_ptr(c,c->r[4],8,0)){c->error=0;return SE_CS_LANE_FALLBACK;}
+ if(!se_execution_lane_pure_ok64(c,t)||!se_crt_ptr_fast64(c,c->r[4],8,0)){c->error=0;return SE_CS_LANE_FALLBACK;}
  uint64_t steps=c->steps;int rc;
  switch(target){
  case SE_LANE_THUNK_STRCPY_S:if(!se_lane_copy_precheck64(c,1))return SE_CS_LANE_FALLBACK;rc=se_crt_import(c,crt,SE_CRT_STRCPY_S);break;
@@ -128,7 +128,7 @@ static inline int se_lane_pure_core64(SeCpu*c,SeExecutionTurn*t,uint64_t target)
  * stay exclusive (they change which slots are active). An error stop restores
  * steps/error and falls back. */
 static inline int se_lane_dtls64(SeCpu*c,SeExecutionTurn*t,SeDynamicTls*d,unsigned api){
- if(!d||(api!=SE_DTLS_GET&&api!=SE_DTLS_SET)||!se_execution_lane_pure_ok64(c,t)||!se_ptr(c,c->r[4],8,0)){if(c)c->error=0;return SE_CS_LANE_FALLBACK;}
+ if(!d||(api!=SE_DTLS_GET&&api!=SE_DTLS_SET)||!se_execution_lane_pure_ok64(c,t)||!se_crt_ptr_fast64(c,c->r[4],8,0)){if(c)c->error=0;return SE_CS_LANE_FALLBACK;}
  uint64_t steps=c->steps;
  int rc=se_dtls_import(c,d,api);
  if(rc||c->error)return se_lane_string_undo64(c,steps);
@@ -145,7 +145,7 @@ static inline int se_lane_dtls64(SeCpu*c,SeExecutionTurn*t,SeDynamicTls*d,unsign
  * are never delayed by the spinner). */
 static inline int se_lane_switch_to_thread64(SeCpu*c,SeExecutionTurn*t){
  if(!se_execution_lane_pure_ok64(c,t)||!t->process||!t->process->epoch_enabled)return SE_CS_LANE_FALLBACK;
- if(!se_ptr(c,c->r[4],8,0)){c->error=0;return SE_CS_LANE_FALLBACK;}
+ if(!se_crt_ptr_fast64(c,c->r[4],8,0)){c->error=0;return SE_CS_LANE_FALLBACK;}
  unsigned readers=__atomic_load_n(&t->process->epoch_readers,__ATOMIC_ACQUIRE);
  unsigned others=readers>1?1:0;
  se_execution_epoch_pause64(t);
@@ -161,7 +161,7 @@ static inline int se_lane_sleep64(SeCpu*c,SeExecutionTurn*t,const SeTimeScale64*
  uint32_t ms=(uint32_t)c->r[1];
  if(ms==UINT32_MAX)return SE_CS_LANE_FALLBACK;
  if(ex&&(uint32_t)c->r[2])return SE_CS_LANE_FALLBACK;
- if(!se_ptr(c,c->r[4],8,0)){c->error=0;return SE_CS_LANE_FALLBACK;}
+ if(!se_crt_ptr_fast64(c,c->r[4],8,0)){c->error=0;return SE_CS_LANE_FALLBACK;}
  uint64_t result=c->r[0];
  if(se_execution_sleep_wait64(c,t,scale))return c->error;
  return se_crt_return(c,ex?0:result); /* Sleep is VOID, SleepEx returns 0 */
@@ -170,8 +170,8 @@ static inline int se_lane_srw64(SeCpu*c,SeExecutionTurn*t,unsigned op){
  if(!se_execution_lane_pure_ok64(c,t))return SE_CS_LANE_FALLBACK;
  uint64_t address=c->r[1];
  if(!address||(address&7))return SE_CS_LANE_FALLBACK;
- if(!se_ptr(c,c->r[4],8,0)){c->error=0;return SE_CS_LANE_FALLBACK;}
- if(!se_ptr(c,address,8,1)){c->error=0;return SE_CS_LANE_FALLBACK;}
+ if(!se_crt_ptr_fast64(c,c->r[4],8,0)){c->error=0;return SE_CS_LANE_FALLBACK;}
+ if(!se_crt_ptr_fast64(c,address,8,1)){c->error=0;return SE_CS_LANE_FALLBACK;}
  /* R21 par6 + R21 srwfast1: the lane's uncontended transitions use the SAME registry
   * nodes and the SAME node gate as the import route, now through the registry-free fast
   * path (per-thread node cache, ONE gate trylock, the par6 decision body). The release
@@ -197,7 +197,7 @@ static inline int se_lane_extra_dispatch64(SeCpu*c,SeExecutionTurn*t,uint64_t ta
  case SE_LANE_THUNK_SRW_ACQ_EXCL:return se_lane_srw64(c,t,SE_SRW_ACQUIRE_EXCLUSIVE64);
  case SE_LANE_THUNK_SRW_ACQ_SHARED:return se_lane_srw64(c,t,SE_SRW_ACQUIRE_SHARED64);
  case SE_LANE_THUNK_MEMMOVE:case SE_LANE_THUNK_MEMCPY:case SE_LANE_THUNK_MEMSET:
-  if(!se_execution_lane_pure_ok64(c,t)||!se_ptr(c,c->r[4],8,0)){c->error=0;return SE_CS_LANE_FALLBACK;}
+  if(!se_execution_lane_pure_ok64(c,t)||!se_crt_ptr_fast64(c,c->r[4],8,0)){c->error=0;return SE_CS_LANE_FALLBACK;}
   return se_crt_import(c,crt,target==SE_LANE_THUNK_MEMMOVE?SE_CRT_MEMMOVE:target==SE_LANE_THUNK_MEMCPY?SE_CRT_MEMCPY:SE_CRT_MEMSET);
  default:return SE_CS_LANE_FALLBACK;}
 }

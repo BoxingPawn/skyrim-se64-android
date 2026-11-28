@@ -9,6 +9,7 @@
 #define SE64_SEMAPHORE_H
 #include "events.h"
 #include "livectl_switch64.h"
+#include "jobpath64.h" /* R21 jobpath: jpsem targeted wake + jpwait BSJobs wait */
 #define SE_SEM_BASE UINT64_C(0x7400000000)
 enum{SE_SEM_MAX=64};
 enum{SE_SEM_CREATE,SE_SEM_RELEASE,SE_SEM_WAIT,SE_SEM_CLOSE};
@@ -16,7 +17,9 @@ enum{SE_SEM_CREATE,SE_SEM_RELEASE,SE_SEM_WAIT,SE_SEM_CLOSE};
  * i.e. 0x7400000000..0x743ffffff0: disjoint from every other token prefix. */
 #define SE_SEM_SPAN (UINT64_C(1)<<26)
 #define SE_SEM_GENERATIONS (SE_SEM_SPAN/SE_SEM_MAX)
-typedef struct{pthread_cond_t condition;uint32_t active,count,maximum,waiters,gen;uint64_t fast_handle;uint32_t fast_seq;} __attribute__((aligned(64))) SeSemaphore;
+typedef struct{pthread_cond_t condition;uint32_t active,count,maximum,waiters,gen;uint64_t fast_handle;uint32_t fast_seq;
+ /* R21 jobpath: threads inside futex_wait on fast_seq (inc before the syscall, dec after; ALWAYS maintained) */
+ uint32_t jp_sleeping;} __attribute__((aligned(64))) SeSemaphore;
 typedef struct SeSemaphoreExtra64{struct SeSemaphoreExtra64*next;SeSemaphore object;uint64_t handle;}SeSemaphoreExtra64;
 typedef struct{pthread_mutex_t gate;SeSemaphore objects[SE_SEM_MAX];unsigned count;
  /* round21:se64-glm-reuse: reuse state appended, original field order kept. */
@@ -91,6 +94,7 @@ static inline uint64_t se_sem_create(SeCpu*c,SeSemaphores*t,uint64_t security,in
  __atomic_store_n(&p->count,(uint32_t)initial,__ATOMIC_RELAXED);
  __atomic_store_n(&p->waiters,0u,__ATOMIC_RELAXED);
  __atomic_store_n(&p->fast_seq,0u,__ATOMIC_RELAXED);
+ __atomic_store_n(&p->jp_sleeping,0u,__ATOMIC_RELAXED);
  uint64_t result=se_sem_handle(slot,p->gen);
  __atomic_store_n(&p->fast_handle,result,__ATOMIC_RELEASE);
  pthread_mutex_unlock(&t->gate);return result;
@@ -114,6 +118,24 @@ static inline int se_sem_wake64(SeSemaphore*p,uint32_t amount){
 }
 static inline void se_sem_fast_wake64(SeSemaphore*p,uint32_t amount){
  uint32_t waiters=__atomic_load_n(&p->waiters,__ATOMIC_SEQ_CST); /*SYNCFAST:SEM_WAKE_CHECK*/
+ if(waiters>0u&&se64_jp_sem_on64()){
+  /* R21 jobpath jpsem: SEQ_CST seq bump, then wake exactly min(amount, sleeping); no syscall when nobody sleeps
+   * (Dekker pair with the waiter's sleeping++ before futex_wait - see jobpath64.h). */
+#ifndef SE64_JP_MUTANT_NOSEQ
+  __atomic_fetch_add(&p->fast_seq,1u,__ATOMIC_SEQ_CST); /*JOBPATH:SEM_SEQ_BUMP*/
+#endif
+  uint32_t sleeping=__atomic_load_n(&p->jp_sleeping,__ATOMIC_SEQ_CST); /*JOBPATH:SEM_SLEEP_CHECK*/
+#ifdef SE64_JP_MUTANT_SKIPALL
+  sleeping=0u;
+#endif
+  if(!sleeping){__atomic_fetch_add(&se64_jp_stats64.sem_skips,1u,__ATOMIC_RELAXED);return;}
+  uint32_t wake_n=amount<sleeping?amount:sleeping;
+  if(wake_n>(uint32_t)INT32_MAX)wake_n=(uint32_t)INT32_MAX;
+  __atomic_fetch_add(&se64_jp_stats64.sem_wakes,1u,__ATOMIC_RELAXED);
+  __atomic_fetch_add(&se64_jp_stats64.sem_woken,wake_n,__ATOMIC_RELAXED);
+  (void)se64_futex_wake_private64(&p->fast_seq,(int)wake_n);
+  return;
+ }
  if(waiters>0u){
   __atomic_fetch_add(&p->fast_seq,1u,__ATOMIC_RELEASE); /*SYNCFAST:SEM_SEQ_BUMP*/
   uint32_t wake_n=se_sync_wake_one_enabled64()?(amount<waiters?amount:waiters):(uint32_t)INT32_MAX;
@@ -175,7 +197,17 @@ static inline uint32_t se_sem_fast_wait64(SeCpu*c,SeSemaphore*p,uint32_t millise
    if(exp>0){__atomic_fetch_sub(&p->waiters,1u,__ATOMIC_RELAXED);return 258;}
    tp=&rem;
   }
+#ifdef SE64_JP_TEST_WIDEN
+  sched_yield(); /* HOST contract only: widen the recheck -> sleep window for the lost-wake mutants */
+#endif
+#ifndef SE64_JP_MUTANT_LATESLEEP
+  __atomic_fetch_add(&p->jp_sleeping,1u,__ATOMIC_SEQ_CST); /*JOBPATH:SEM_SLEEP_REG*/
+#endif
   int rc=se64_futex_wait_private64(&p->fast_seq,seq,tp);
+#ifdef SE64_JP_MUTANT_LATESLEEP
+  __atomic_fetch_add(&p->jp_sleeping,1u,__ATOMIC_SEQ_CST);
+#endif
+  __atomic_fetch_sub(&p->jp_sleeping,1u,__ATOMIC_RELEASE); /*JOBPATH:SEM_SLEEP_UNREG*/
   if(rc&&rc!=ETIMEDOUT){__atomic_fetch_sub(&p->waiters,1u,__ATOMIC_RELAXED);c->error=SE_TARGET;return 0;}
  }
 }

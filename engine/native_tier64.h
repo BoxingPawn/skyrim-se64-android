@@ -500,12 +500,12 @@ typedef int (*SeNtBridgeFn64)(SeCpu *, uint64_t, uint64_t, uint64_t);
 int se64_nt_set_bridge_call64(SeNtBridgeFn64 fn);
 extern SeNtBridgeFn64 volatile se64_nt_bridge_fn64;
 /* Bridge thunk banks (d3d11/guest_slots.h): [0x7005000000,0x7006004000) covers the d3d11 bank
- * (0x1000000) plus the CONTIGUOUS dxgi bank (0x4000); [0x700a000000,0x7011000000) is the overflow
- * bank ((32768-4096)*4096 bytes) - exactly the classify window. Misaligned or unclassified targets
- * inside these ranges are rejected by the driver entry's own classify (fail closed to the generic
- * chain). The constants are asserted against guest_slots.h by check_ntbridge64.sh (anti-drift). */
+ * (0x1000000) plus the CONTIGUOUS dxgi bank (0x4000); [0x700a000000,0x7011000000) is overflow
+ * bank 1 (objects 4096..32767) and [0x7030000000,0x7038000000) is overflow bank 2 (32768..65535),
+ * cleanly avoiding WinHTTP (0x7012) and SKSE (0x7020). Misaligned or unclassified targets inside
+ * these ranges are rejected by the driver entry's own classify (fail closed to the generic chain). */
 SN_INLINE int se64_nt_bridge_range64(uint64_t t){
-    return (t-UINT64_C(0x7005000000)<UINT64_C(0x1004000))||(t-UINT64_C(0x700a000000)<UINT64_C(0x7000000));
+    return (t-UINT64_C(0x7005000000)<UINT64_C(0x1004000))||(t-UINT64_C(0x700a000000)<UINT64_C(0x7000000))||(t-UINT64_C(0x7030000000)<UINT64_C(0x8000000));
 }
 #define se_call(c_,t_,r_) nt_se_call64((c_),(t_),(r_))
 /* Cooperative scheduling at loop back-edges (plan 4.10): NT code has no per-instruction safepoint. The back-edge

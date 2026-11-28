@@ -86,18 +86,7 @@ def audit_cached_bodies64(data, image, existing, ends):
 
 
 def refresh_observed_cached_bodies64(data, image, existing, ends):
-    """Refresh all immutable bodies except the separately managed prefix boundary.
-
-    When SE64_FRESH_PREFIX=1 is set during a from-scratch build, translated.c was
-    just emitted by the current lifter (with zero untranslated stops), so no legacy
-    cache refresh is needed.
-    """
-    import os
-    if os.environ.get('SE64_FRESH_PREFIX') == '1':
-        if getattr(image, 'sha256', None) != PINNED_IMAGE_SHA256:
-            raise ValueError('immutable cached image SHA256 changed')
-        if data.count(b'/* untranslated instruction */') == 0:
-            return []
+    """Refresh all immutable bodies except the separately managed prefix boundary."""
     return [item for item in audit_cached_bodies64(data, image, existing, ends)
             if item['status'] == 'refresh']
 

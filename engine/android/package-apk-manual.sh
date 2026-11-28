@@ -56,8 +56,10 @@ echo "== d8"
     --output "$work" $(find "$work/classes" -name '*.class')
 test -s "$work/classes.dex" || { echo "d8 produced no classes.dex" >&2; exit 2; }
 
-echo "== aapt2 link"
+echo "== aapt2 compile & link"
+"$bt/aapt2" compile --dir "$proj/app/src/main/res" -o "$work/res.zip"
 "$bt/aapt2" link -o "$work/base.apk" -I "$jar" \
+    "$work/res.zip" \
     --manifest "$proj/app/src/main/AndroidManifest.xml" \
     --min-sdk-version 33 --target-sdk-version 34 \
     --version-code 1 --version-name 0.1 \

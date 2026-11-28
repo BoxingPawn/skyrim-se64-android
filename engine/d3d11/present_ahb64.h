@@ -252,7 +252,7 @@ static inline void se64_present_ahb_config_set_rot(Se64PresentAhbMessage *m, uin
 /* fsr1, driver side: decode an "FSR1"-tagged CONFIG.
  * Returns 0 if CONFIG is not "FSR1"-tagged (caller falls through to
  * se64_present_ahb_config_rot), 1 if valid "FSR1" (outputs populated), or -1
- * on any invalid field, downscale, or no-op fsr_mode==0 at 1:1 size. */
+ * on any invalid field or downscale (fsr_mode 0 at 1:1 = native bilinear(+rot) pass, valid). */
 static inline int se64_present_ahb_config_fsr(const Se64PresentAhbMessage *m, uint32_t bb_w, uint32_t bb_h,
                                               uint32_t *out_rot, uint32_t *out_fsr_mode,
                                               uint32_t *out_land_w, uint32_t *out_land_h) {
@@ -269,7 +269,10 @@ static inline int se64_present_ahb_config_fsr(const Se64PresentAhbMessage *m, ui
     lw = rot ? m->height : m->width;
     lh = rot ? m->width : m->height;
     if (lw < bb_w || lh < bb_h) return -1; /* FSR1 is an upscaler; reject downscale */
-    if (fmode == SE64_PRESENT_AHB_FSR_OFF && lw == bb_w && lh == bb_h) return -1;
+    /* fsr_mode 0 at 1:1 is VALID since nt85: the app arms the single-pass bilinear(+rot) shader path at
+     * native resolution so the live colour grade works at 1080p native too. Rejecting it disarmed the AHB
+     * presenter -> black screen at 100 % render scale (Odin, 2026-11-25). At 1:1 the bilinear pass samples
+     * texel centres, i.e. it is an exact (rotated) copy (check_present_ahb_fsr64: native 1:1 test). */
     if (out_rot) *out_rot = rot;
     if (out_fsr_mode) *out_fsr_mode = fmode;
     if (out_land_w) *out_land_w = lw;

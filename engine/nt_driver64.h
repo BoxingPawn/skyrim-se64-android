@@ -1014,6 +1014,12 @@ static void se64_nt_apply_switch64(void) {
 }
 
 static void se64_jobwake_poll64(void);
+/* R21 se64-ultratf: route-census tick (ultratf/ut_diag64.h binds it from a constructor in the derived
+ * driver; NULL = not bound = byte-identical loop). Runs every 5 s on this control thread. */
+static void (*se64_nt_ut_tick_fn64)(void);
+/* R21 se64-tfimports: live switch tick (tfimports/tfi_driver_patch64.py binds it from a constructor in the
+ * derived driver; NULL = not bound = byte-identical loop). Runs every 5 s on this control thread. */
+static void (*se64_nt_tfi_tick_fn64)(void);
 static void *se64_nt_thread64(void *arg) {
     (void)arg;
     for (unsigned tick = 0;; ++tick) {
@@ -1023,6 +1029,8 @@ static void *se64_nt_thread64(void *arg) {
         se64_mainaff_poll64(); /* R21 mainaff1: se64.mainaff, live */
         se64_jobwake_poll64(); /* R21 jobwake1: se64.jobwake (spin=<us>, diag), live */
         se_ntdiag_apply64(); /* ntdiag: poll the run-dir switch file se64.ntdiag (5 s) */
+        if (se64_nt_ut_tick_fn64) se64_nt_ut_tick_fn64(); /* R21 se64-ultratf */
+        if (se64_nt_tfi_tick_fn64) se64_nt_tfi_tick_fn64(); /* R21 se64-tfimports */
         if (tick % 3 == 2)
             {fprintf(stderr, "nt64 armed=%d blocked=%d hits=%llu identity_violations=%u aliases=%u extra_images=%u extra_hits=%llu\n",
                     __atomic_load_n(&se64_nt_armed64, __ATOMIC_RELAXED), __atomic_load_n(&se64_nt_blocked64, __ATOMIC_RELAXED),
@@ -1057,7 +1065,21 @@ static void se64_nt_arm_finish64(void) {
 /* Called once after the strict prefix and the post-prefix main stack/VM/CS expansion (main holds the turn). */
 static void se64_nt_arm64(SeHeap *h) {
     se64_mainaff_capture64(); /* R21 mainaff1: runs on the main guest thread (main continuation holds the turn) */
-    { const char *d = getenv("SE64_NT_FRONT_DECLINE"); se64_nt_front_decline_all64 = d && d[0] == '1' && !d[1]; }
+    { const char *d = getenv("SE64_NT_FRONT_DECLINE");
+      int fd = d && d[0] == '1' && !d[1];
+      if (!fd) {
+          static const char *const fns[2] = {"SE64_LIVECTL_FILE", "SE64_LIVECTL_FILE_ALT"};
+          for (unsigned fi = 0; fi < 2 && !fd; ++fi) {
+              const char *fp = getenv(fns[fi]); size_t fl = fp ? strlen(fp) : 0;
+              if (fl >= 8 && fl <= 480 && !strcmp(fp + fl - 8, "se64.ctl")) {
+                  char fbuf[512]; memcpy(fbuf, fp, fl - 8); memcpy(fbuf + fl - 8, "se64.ntfrontdecline", 20);
+                  if (!access(fbuf, R_OK)) fd = 1;
+              }
+          }
+      }
+      se64_nt_front_decline_all64 = fd;
+      fprintf(stderr, "nt64 control front_decline=%d\n", fd);
+    }
     se64_nt_arm_body64(h);
     se64_nt_arm_finish64();
 }

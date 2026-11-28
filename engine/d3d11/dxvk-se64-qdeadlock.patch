@@ -1,0 +1,20 @@
+--- a/src/dxvk/dxvk_queue.cpp
++++ b/src/dxvk/dxvk_queue.cpp
+@@ -128,7 +128,16 @@
+       } else if (status == VK_ERROR_DEVICE_LOST || entry.submit.cmdList != nullptr) {
+         Logger::err(str::format("DxvkSubmissionQueue: Command submission failed: ", status));
+         m_lastError = status;
+-        m_device->waitForIdle();
++        // SE64 qdeadlock: m_device->waitForIdle() -> lockSubmission() ->
++        // synchronize() re-locks m_mutex, which THIS thread holds here, and
++        // would then wait for m_submitQueue to drain while this thread still
++        // owns its front entry: a self-deadlock that also blocks the CS thread
++        // (submit) and the finish thread (Odin O71 hang). Idle the device
++        // under the Vulkan queue lock only, with m_mutex released.
++        lock.unlock();
++        { std::lock_guard<dxvk::mutex> queueLock(m_mutexQueue);
++          m_device->vkd()->vkDeviceWaitIdle(m_device->vkd()->device()); }
++        lock = std::unique_lock<dxvk::mutex>(m_mutex);
+       }
+ 
+       m_submitQueue.pop();

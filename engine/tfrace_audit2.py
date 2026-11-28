@@ -268,10 +268,10 @@ def audit_gatebr(text, force=False):
     has = any(G2_INCLUDE.match(l) for l in lines)
     if not has and not force:
         return problems, 0
-    # the build's managed_identity_recipe64 prepends #include "managed_identity64.h" (runtime.h only: readers, no
-    # registry writer), so that one include may precede the gate header
-    first = next((i for i, l in enumerate(lines) if re.match(r'\s*#\s*(?:include|define)\b', l)
-                  and not re.match(r'\s*#\s*include\s+"managed_identity64\.h"\s*$', l)), None)
+    # R21 ptrfast2: NO exemption any more. managed_identity64.h pulls runtime.h, whose se_ptr is the READER of
+    # every se_load/se_store; in front of the gate header it keeps the real bionic rdlock/unlock (gatecheap
+    # dead for driver se_ptr, nt84..nt88). managed_identity_recipe64 now inserts it after the gate header.
+    first = next((i for i, l in enumerate(lines) if re.match(r'\s*#\s*(?:include|define)\b', l)), None)
     if first is None or not G2_INCLUDE.match(lines[first]):
         problems.append('G2: region_gates64.h is not the first directive of the text (line %s: %r) - writers before it '
                         'would take only the shared gate' % (None if first is None else first + 1, None if first is None else lines[first][:80]))

@@ -8,6 +8,7 @@
 #include <unistd.h>
 #include <sys/syscall.h>
 #include "abi.h"
+#include "se_crt_win64.h"
 typedef struct {
     void *context;
     uint64_t (*filetime)(void *);
@@ -23,7 +24,7 @@ static inline int se_startup_import(SeCpu *c,SePlatform *p,unsigned service){
      * https://learn.microsoft.com/windows/win32/api/processthreadsapi/nf-processthreadsapi-getcurrentthread
      */
     if(service==SE_CURRENT_THREAD){
-        uint64_t resume=se_load(c,c->r[4],8);if(c->error)return c->error;
+        uint64_t resume=se_crt_load8_fast64(c,c->r[4]);if(c->error)return c->error;
         c->r[0]=UINT64_MAX-1;c->r[4]+=8;c->rip=resume;return SE_OK;
     }
     uint64_t v=0;
@@ -39,7 +40,7 @@ static inline int se_startup_import(SeCpu *c,SePlatform *p,unsigned service){
     else if(service==SE_PROCESS_ID)c->r[0]=(uint32_t)p->process_id(p->context);
     else{c->error=SE_TARGET;return c->error;}
     if(c->error)return c->error;
-    c->rip=se_load(c,c->r[4],8);if(c->error)return c->error;c->r[4]+=8;
+    c->rip=se_crt_load8_fast64(c,c->r[4]);if(c->error)return c->error;c->r[4]+=8;
     return SE_OK;
 }
 static inline uint64_t se_posix_filetime(void *unused){

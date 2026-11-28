@@ -110,10 +110,14 @@ static int se_d3d11_chunks_arm64(SeD3D11MapChunks *t, int identity_on) {
 /* Bridge-table membership: does a REGISTERED chunk cover [at,at+bytes)? Pure reader of state the
  * caller serializes (bridge mutex). Answering 1 means a permanent region covers the range
  * process-wide; the caller additionally checks its own CPU snapshot before serving turn-free. */
-static int se_d3d11_chunk_registered64(const SeD3D11MapChunks *t, uint64_t at, uint64_t bytes) {
-    if (!t->armed || at > UINT64_MAX - bytes) return 0;
-    for (unsigned i = 0; i < t->count; ++i)
-        if (at >= t->chunks[i].base && at + bytes <= t->chunks[i].end) return 1;
+static inline __attribute__((always_inline)) int se_d3d11_chunk_registered64(const SeD3D11MapChunks *t, uint64_t at, uint64_t bytes) {
+    if (__builtin_expect(!t->armed || at > UINT64_MAX - bytes, 0)) return 0;
+    const unsigned n = t->count;
+    if (__builtin_expect(!n, 0)) return 0;
+    const uint64_t end = at + bytes;
+    if (__builtin_expect(at >= t->chunks[0].base && end <= t->chunks[0].end, 1)) return 1;
+    for (unsigned i = 1u; i < n; ++i)
+        if (at >= t->chunks[i].base && end <= t->chunks[i].end) return 1;
     return 0;
 }
 
@@ -320,5 +324,5 @@ static int se_d3d11_chunk_register64(SeD3D11MapChunks *t, uint64_t base, uint64_
 }
 
 /* Serve counter (the embedding bumps it on every turn-free chunk serve; the check asserts it). */
-static void se_d3d11_chunk_served64(SeD3D11MapChunks *t) { ++t->serves; }
+static inline __attribute__((always_inline)) void se_d3d11_chunk_served64(SeD3D11MapChunks *t) { ++t->serves; }
 #endif

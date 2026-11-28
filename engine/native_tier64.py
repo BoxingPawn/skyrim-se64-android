@@ -553,12 +553,12 @@ typedef int (*SeNtBridgeFn64)(SeCpu *, uint64_t, uint64_t, uint64_t);
 int se64_nt_set_bridge_call64(SeNtBridgeFn64 fn);
 extern SeNtBridgeFn64 volatile se64_nt_bridge_fn64;
 /* Bridge thunk banks (d3d11/guest_slots.h): [0x7005000000,0x7006004000) covers the d3d11 bank
- * (0x1000000) plus the CONTIGUOUS dxgi bank (0x4000); [0x700a000000,0x7011000000) is the overflow
- * bank ((32768-4096)*4096 bytes) - exactly the classify window. Misaligned or unclassified targets
- * inside these ranges are rejected by the driver entry's own classify (fail closed to the generic
- * chain). The constants are asserted against guest_slots.h by check_ntbridge64.sh (anti-drift). */
+ * (0x1000000) plus the CONTIGUOUS dxgi bank (0x4000); [0x700a000000,0x7011000000) is overflow
+ * bank 1 (objects 4096..32767) and [0x7030000000,0x7038000000) is overflow bank 2 (32768..65535),
+ * cleanly avoiding WinHTTP (0x7012) and SKSE (0x7020). Misaligned or unclassified targets inside
+ * these ranges are rejected by the driver entry's own classify (fail closed to the generic chain). */
 SN_INLINE int se64_nt_bridge_range64(uint64_t t){
-    return (t-UINT64_C(0x7005000000)<UINT64_C(0x1004000))||(t-UINT64_C(0x700a000000)<UINT64_C(0x7000000));
+    return (t-UINT64_C(0x7005000000)<UINT64_C(0x1004000))||(t-UINT64_C(0x700a000000)<UINT64_C(0x7000000))||(t-UINT64_C(0x7030000000)<UINT64_C(0x8000000));
 }
 #define se_call(c_,t_,r_) nt_se_call64((c_),(t_),(r_))
 /* Cooperative scheduling at loop back-edges (plan 4.10): NT code has no per-instruction safepoint. The back-edge
@@ -2941,6 +2941,75 @@ def _heuristic_switch_targets(image, fn):
                     lea_targets = tg if ok and tg else None
                     if lea_targets is None:
                         m = None          # the mapped read failed: drop the site entirely
+        if m is not None and lea_targets is None and G.get('switch_two_level') \
+                and G.get('two_level_cur') not in G.get('two_level_exclude', ()):
+            # --switch-two-level (Odin 3 ntdiag census 2026-11-24, LEA-seeded lib: the top remaining
+            # JobThread burst-fix keys are cases of this shape): the TWO-LEVEL MSVC table whose RVA
+            # load keeps its base register (so the strict/relaxed rule above matches it), e.g.
+            #     cmp eax, 0x5a ; ja default            (bounds the switch value v)
+            #     movzx eax, byte ptr [r8+rax+IDX]      (index table, same base r8)
+            #     mov ecx, dword ptr [r8+rax*4+TBL]     (RVA table indexed by the byte)
+            #     add rcx, r8 ; jmp rcx
+            # The strict path reads cmp_count RVAs linearly - past the short RVA table into the
+            # byte table and code - and drops the site, so every case left NT. Here the reachable
+            # set is the exact runtime semantics { TBL[IDX[v]] : v <= imm }, validated like the
+            # --switch-lea-base two-level branch (every target executable, else the site keeps the
+            # unchanged strict handling). Published as a SOFT site (the build ladder may drop it).
+            iname = _to64(ld.reg_name(m.index)) if m.index else None
+            mz = None
+            k3 = li - 1
+            while iname and k3 >= max(0, li - 4):
+                c3 = fn.instructions[pcs[k3]]
+                if c3.mnemonic == 'movzx' and len(c3.operands) == 2 and c3.operands[0].type == x86.X86_OP_REG \
+                        and _to64(c3.reg_name(c3.operands[0].reg)) == iname \
+                        and c3.operands[1].type == x86.X86_OP_MEM and c3.operands[1].size == 1:
+                    mm3 = c3.operands[1].mem
+                    if mm3.index and mm3.scale == 1 and mm3.base == m.base:
+                        mz = (k3, mm3)
+                    break
+                if any(op.type == x86.X86_OP_REG and (getattr(op, 'access', 0) & 2)
+                       and _to64(c3.reg_name(op.reg)) in (iname, _to64(ld.reg_name(m.base)))
+                       for op in c3.operands):
+                    break
+                k3 -= 1
+            if mz is not None:
+                vfam = _to64(fn.instructions[pcs[mz[0]]].reg_name(mz[1].index))
+                cnt2 = None
+                for j in range(max(0, i - 16), mz[0]):
+                    c = fn.instructions[pcs[j]]
+                    if c.mnemonic == 'cmp' and len(c.operands) == 2 and c.operands[1].type == x86.X86_OP_IMM \
+                            and c.operands[0].type == x86.X86_OP_REG and 0 <= c.operands[1].imm < 4096 \
+                            and _to64(c.reg_name(c.operands[0].reg)) == vfam:
+                        cnt2 = c.operands[1].imm + 1
+                if cnt2 is not None:
+                    tg, ok = [], True
+                    try:
+                        js = image.read(image.base + mz[1].disp, cnt2)
+                    except Exception:
+                        js, ok = b'', False
+                    if not js or len(js) < cnt2:
+                        ok = False
+                    if ok:
+                        for jj in sorted(set(js)):
+                            try:
+                                raw = image.read(image.base + m.disp + 4 * jj, 4)
+                            except Exception:
+                                ok = False
+                                break
+                            if not raw or len(raw) < 4:
+                                ok = False
+                                break
+                            t = image.base + int.from_bytes(raw, 'little')
+                            if not image.executable(t):
+                                ok = False
+                                break
+                            tg.append(t)
+                    if ok and tg:
+                        lea_targets = tg
+                        lea_gap = 0
+                        st2 = G.setdefault('switch_two_level_stats', {'sites': 0, 'targets': 0})
+                        st2['sites'] += 1
+                        st2['targets'] += len(set(tg))
         if m is None:
             continue
         table = image.base + m.disp
@@ -3029,6 +3098,7 @@ def build_function(image, target, ends, starts, jumps, merge=None):
         for src in (local, sr):
             for site, ts in (src or {}).items():
                 known.setdefault(site, set()).update(ts)
+        G['two_level_cur'] = target   # --switch-two-level-exclude is keyed by the NT target being built
         try:
             base_fn = Function(image, target, hb, max_instructions=budget, max_span=limit, allow_calls=True,
                                allow_tail=True, allow_indirect_calls=True, allow_untranslated=True,
@@ -3160,6 +3230,14 @@ def main(argv=None):
                     help='opt-in (arm N3s census): also emit LEAF functions (no .pdata entry) reached by direct call/tail from NT code, to a fixpoint; bounded at the next unwind start like the Tier-0 body rule. Default OFF = byte-identical output.')
     ap.add_argument('--data-code-pointers', action='store_true',
                     help='opt-in, needs --leaf-targets: code pointers in .rdata/.data that point into .text outside every .pdata range at a plausible function start (16-byte aligned, or preceded by int3/ret padding) seed the leaf fixpoint (vtable leaf functions). Default OFF = byte-identical.')
+    ap.add_argument('--switch-two-level', action='store_true',
+                    help='opt-in, needs --switch-heuristic: exact case sets for TWO-LEVEL MSVC jump tables whose RVA load keeps its base register (movzx idx,byte[rB+rV+IDX]; mov r32,[rB+idx*4+TBL]; add; jmp) = { TBL[IDX[v]] : v <= cmp imm }, published as soft sites. Default OFF = byte-identical.')
+    ap.add_argument('--switch-two-level-exclude', default=None, metavar='FILE',
+                    help='hex NT targets that keep the strict switch handling (functions a --switch-two-level run made ineligible: the two-pass no-regression rule).')
+    ap.add_argument('--lea-code-pointers', action='store_true',
+                    help='opt-in, needs --leaf-targets: RIP-relative LEA targets in .text that pass the --data-code-pointers plausibility filter (outside .pdata, not chained, 16-byte aligned or after int3/ret padding) seed the leaf fixpoint (job/callback leaf functions whose address is only formed in code). Default OFF = byte-identical.')
+    ap.add_argument('--extra-seeds', default=None, metavar='FILE',
+                    help='opt-in, needs --leaf-targets: whitespace-separated hex VAs observed on device as NT-leaving dispatcher targets (se64.ntdiag ntdtf census) seed the leaf fixpoint; structural rules only (in .text, outside .pdata, not chained). Default OFF = byte-identical.')
     ap.add_argument('--switch-proofs', default=None,
                     help='opt-in (arm N3x census): whole_image_switches64.py proofs JSON; proven switch tables are attached to their chain-root NT function (cases become local gotos instead of dispatcher tails). Default unset = byte-identical.')
     ap.add_argument('--switch-heuristic', action='store_true',
@@ -3354,6 +3432,16 @@ def main(argv=None):
                          'sites (SaveGameMaxSize write cap, DoublePerkApply, CellInit, '
                          'AnimationLoadSignedCrash, VerticalLookSensitivity, WaterflowAnimation). Zero '
                          'private PE bytes in git.')
+    ap.add_argument('--mnfixes', action='store_true',
+                    help='opt-in (strand mainnt): wrap the three hottest pinned d3dx9_42.dll redist NT functions '
+                         '(0x1800410c4 D3DXMatrixTranspose, 0x180225fd1 D3DXVec3Normalize, 0x180225e74 '
+                         'D3DXMatrixMultiplyTranspose) and SkyrimSE.exe 0x1414e01e0 (world 3x4 constant upload '
+                         'incl. its callee 0x1414abfb0) with exact native kernels from nt_mnfix64.h, live-gated at '
+                         'runtime by SE64_MNFIX / the se64.mnfix run-dir file (default OFF; 1 = ordered TSO '
+                         'accesses as the lifted body, 2 = fenced plain). Fail-closed SHA-256 pins on the '
+                         'IAT-bound image (code + rip-relative constants); every wrapped target keeps its '
+                         'verbatim nt_<addr>_orig fallback. Requires --extra-image d3dx9_42 with --redist-nt. '
+                         'Default OFF = byte-identical output.')
     ap.add_argument('--jobs', type=int, default=8)
     args = ap.parse_args(argv)
     if args.write_header or args.check_header:
@@ -3523,6 +3611,1025 @@ LZ4ZLIB_SPECS = {
         ((0x140a81de0, 451,  '22595595f81be1e8566a5dd65bb82aa37418ae328c4bb3e12366c378461a9364'),),
     ),
 }
+
+
+# Pinned d3dx9_42.dll (redist64.py sha256 1d6f5aa2...) SHA-256 specs for --mnfixes (strand mainnt).
+# image name -> {impl VA -> (kernel dispatcher in nt_mnfix64.h, ((va, length, sha256_hex), ...))}.
+# Ranges are read from the IAT-bound guest view (redist64.mapped_image law), zero private bytes in git.
+MNFIX_REDIST_SPECS = {
+    'd3dx9_42.dll': {
+        0x1800410c4: (
+            'se64_mf_d3dx_transpose64',
+            ((0x1800410c4, 127, '225cafdaa00ffc121d96793f55cbe33fcec163e440311be5cd9099f5fee9495e'),),
+        ),
+        0x180225fd1: (
+            'se64_mf_d3dx_vec3_normalize64',
+            (
+                (0x180225fd1, 133, 'b5e7e0c965d109930bba89350603d110c8b64b7b58d5102e9d0515b1f8715ad6'),
+                (0x180002b78, 12,  '489cd25fac6778cce3ed03048ea94d561b77b7631d5dfb45f30d016f956134b3'),
+            ),
+        ),
+        0x180225e74: (
+            'se64_mf_d3dx_mul_transpose64',
+            ((0x180225e74, 349, 'ebac1dedc08d02d0bab5b2e6ae50044521a2db5234c7c8bccb3027cd1392dded'),),
+        ),
+    },
+}
+
+
+# SkyrimSE.exe 1.6.1179 targets of --mnfixes: impl VA -> (kernel dispatcher, pins). The callee 0x1414abfb0 is
+# pinned too (the kernel reproduces its exact access order and its XMM2 write-back).
+MNFIX_MAIN_SPECS = {
+    0x1414e01e0: (
+        'se64_mf_world3x4_64',
+        (
+            (0x1414e01e0, 194, '30c7dabea8bfd5afdf0ac133d8332cd85930a045eb570a841902e91d88da2489'),
+            (0x1414abfb0, 190, 'f6240ba42b0ba625b29f081b06a7b7a91e6f7a366e14c3472c67b946ff967251'),
+        ),
+    ),
+    # BSCullingProcess ctor (0x140e29a20): 4096-iter private ring-buffer init loop (0x140e29adf..0x140e29b84)
+    # SROA-safe scalar copies so &L never escapes!
+    0x140e29a20: (
+        {
+            'mode': 'label_skip',
+            'label_pc': 0x140e29adf,
+            'skip_pc': 0x140e29b84,
+            'inject': (
+                '{int _mf=se64_mnfix_mode_c64(C);if(__builtin_expect(_mf!=0,0)){'
+                'uint64_t _r0=L.r[0],_r1=L.r[1],_r2=L.r[2],_r5=L.r[5],_r6=L.r[6],_r8=L.r[8],_fl=L.flags;'
+                'if(se64_mf_cullring_init64(L.r[3],L.r[6],L.r[14],_mf,&_r0,&_r1,&_r2,&_r5,&_r6,&_r8,&_fl)==0){'
+                'L.r[0]=_r0;L.r[1]=_r1;L.r[2]=_r2;L.r[5]=_r5;L.r[6]=_r6;L.r[8]=_r8;L.flags=_fl;goto L_140e29b84;}}}'
+            ),
+        },
+        (
+            (0x140e29a20, 492, '9ec0c2c13e0a5c364673155d66da896f22b0eed7e7af4592153e7f40e8055fd4'),
+            (0x140e29adf, 165, '83b03c12915415952dd1b3eac237b81c903d4ab9b2c920bcb55b043f024eca11'),
+        ),
+    ),
+    # BSShader::SetupShader (0x14150d340): open-chained VS/PS hash-table lookups (0x14150d374..0x14150d402)
+    # Wave 14: SROA-safe scalar copies so &L never escapes (fixes 11x stp q0,q0 frame zeroing!).
+    0x14150d340: (
+        {
+            'mode': 'label_skip',
+            'label_pc': 0x14150d374,
+            'skip_pc': 0x14150d402,
+            'inject': (
+                '{int _mf=se64_mnfix_mode_c64(C);if(__builtin_expect(_mf!=0,0)){'
+                'uint64_t _r7=L.r[7],_r3=L.r[3],_r11=L.r[11],_r2=L.r[2];'
+                'if(se64_mf_bsshader_lookup64(L.r[10],L.r[1],(uint32_t)L.r[2],(uint32_t)L.r[6],'
+                '(uint8_t)L.r[5],_mf,&_r7,&_r3,&_r11,&_r2)==0){'
+                'L.r[7]=_r7;L.r[3]=_r3;L.r[11]=_r11;L.r[2]=_r2;goto L_14150d402;}}}'
+            ),
+        },
+        (
+            (0x14150d340, 273, 'e5efd29a30f40414634da61438f87bf11766c20ebc4e326b8d2e13477275e5a9'),
+        ),
+    ),
+    # NiPlane::NiPlane(p0, p1, p2) (0x140d344d0): pure leaf 3-point plane construction (eFPS/frustum culling)
+    0x140d344d0: (
+        'se64_mf_niplane64',
+        (
+            (0x140d344d0, 310, '5af6f28e1cd164b9254774c59b4ae257909014eb69ba2515eff410144596ef68'),
+            (0x141ad3918, 4,   '498983d3523edee13fe8f5185f80bc0741b90fa7e7b6298319e77da62cf744bb'),
+            (0x141ad3990, 4,   'e00e5eb9444182f352323374ef4e08ebcb784725fdd4fd612d7730540b3e0c8c'),
+        ),
+    ),
+    # BSCullingProcess::Clear (0x140e2a390): Loop A refcount decref (L_140e2a3d0) + Loop B O(chunks) drain (L_140e2a3fe)
+    0x140e2a390: (
+        {
+            'mode': 'multi_label_skip',
+            'sites': (
+                {
+                    'label_pc': 0x140e2a3d0,
+                    'skip_pc': 0x140e2a3f8,
+                    'inject': (
+                        '{int _mf=se64_mnfix_mode_c64(C);if(__builtin_expect(_mf!=0,0)){'
+                        'int _mfrc=se64_mf_cullring_decref64(_mf,&L.r[0],&L.r[1],&L.r[3],&L.r[7]);'
+                        'if(__builtin_expect(_mfrc==0,1))goto L_140e2a3f8;'
+                        'if(_mfrc==1)goto L_140e2a3e7;}}'
+                    ),
+                },
+                {
+                    'label_pc': 0x140e2a3fe,
+                    'skip_pc': 0x140e2a4ed,
+                    'inject': (
+                        '{int _mf=se64_mnfix_mode_c64(C);if(__builtin_expect(_mf!=0,0)&&'
+                        'se64_mf_cullring_drain64(L.r[6],L.r[5],_mf,&L.r[0],&L.r[1],&L.r[2],'
+                        '&L.r[8],&L.r[9])==0)goto L_140e2a4ed;}'
+                    ),
+                },
+            ),
+        },
+        (
+            (0x140e2a390, 370, 'cec12cfdff83fc4487477d88250d52c0c58aabf85b5f457303bd83eb3f306242'),
+            (0x140e2a3fe, 239, 'ef7dfae190d1fe9ec92b3e61571d7e03b21940ccc819366e1cecab7a786291b5'),
+        ),
+    ),
+    # BSOcclusionPlane::UpdateWorldBounds (0x140e24ae0): pure leaf dirty-check + 4-corner quad update (12 callers)
+    0x140e24ae0: (
+        'se64_mf_occl_plane_update64',
+        (
+            (0x140e24ae0, 327, 'd9b1d558885c9722ebf896cfa0bce4cf002ead3d9e702030b00e673178d5a9d7'),
+        ),
+    ),
+    # BSCullingProcess::BuildOcclusionFrustum (0x140e24dd0): Wave 10 full-function wrapper incl. UpdateWorldBounds + 5x NiPlane
+    0x140e24dd0: (
+        'se64_mf_occl_frustum_full64',
+        (
+            (0x140e24dd0, 712, 'f3651dc494c9a1f6d6d056847c8e47b433676650d73878278fb670e2b9a1bae9'),
+            (0x140e24ae0, 327, 'd9b1d558885c9722ebf896cfa0bce4cf002ead3d9e702030b00e673178d5a9d7'),
+            (0x140d344d0, 310, '5af6f28e1cd164b9254774c59b4ae257909014eb69ba2515eff410144596ef68'),
+        ),
+    ),
+    # BSOcclusionPlane::GetFrustum (0x140e251a0): thin wrapper calling BuildOcclusionFrustum + returning self+0x50
+    0x140e251a0: (
+        'se64_mf_occl_frustum_ret64',
+        (
+            (0x140e251a0, 24,  '8c9118e33b665621fcecc262c4141d0984b05d285d22dc3ac13293848262da04'),
+            (0x140e24dd0, 712, 'f3651dc494c9a1f6d6d056847c8e47b433676650d73878278fb670e2b9a1bae9'),
+            (0x140e24ae0, 327, 'd9b1d558885c9722ebf896cfa0bce4cf002ead3d9e702030b00e673178d5a9d7'),
+            (0x140d344d0, 310, '5af6f28e1cd164b9254774c59b4ae257909014eb69ba2515eff410144596ef68'),
+        ),
+    ),
+    # NiTransform::GetInverseMatrix4x4 (0x140e1b440): pure leaf 4x4 inverse transform matrix (main + culling workers)
+    0x140e1b440: (
+        'se64_mf_nitransform_invert64',
+        (
+            (0x140e1b440, 664, 'a7d3abf2e52ec18ef2241ca9a480ed57dcad173ffcc48395025048dc961ffe70'),
+            (0x141ad3990, 4,   'e00e5eb9444182f352323374ef4e08ebcb784725fdd4fd612d7730540b3e0c8c'),
+            (0x141ad4250, 4,   '6d58692645c9d1cfaf13541cbd258f86193ef63c2f1d38f6bbca9617372d7bd6'),
+        ),
+    ),
+    # BSCompoundFrustum::TestBound (0x140e33ad0): pure leaf frustum/occlusion tree walk (5.93% of all 6 BSJobs workers!)
+    0x140e33ad0: (
+        'se64_mf_cull_test_bound64',
+        (
+            (0x140e33ad0, 552, '76de87ad2f229dfc741333f58503c2f481423bf318317436998d898ed25d81fa'),
+            (0x141ad4250, 4,   '6d58692645c9d1cfaf13541cbd258f86193ef63c2f1d38f6bbca9617372d7bd6'),
+        ),
+    ),
+    # Wave 19+61: BSCullingProcess::Process2 (0x140e29db0, u58) — fused zero-ABI native culling walker!
+    0x140e29db0: (
+        {
+            'mode': 'full_wrap_expr',
+            'call': 'se64_mf_bscull_process2_w61_64(C,_mf,nt_140e29db0_orig,nt_140e2a300,nt_140e2a290,nt_140e2b190,nt_140d41930,nt_140d1fce0,nt_140d1df90,nt_140d39950,nt_14147b200,nt_lookup_fast64,se64_mf_nt_bridge_call64)',
+        },
+        (
+            (0x140e29db0, 747, 'cf09e4a50a3d4408e7421ca9014e5d2c9cd5c1afc15fc311373ed7655127ba37'),
+            (0x140e35510, 66,  'afaca6f4522924120aa9ca53e70450c19160d07d46831e6d1ff60d84b56f9bbc'),
+            (0x140e35560, 67,  '44be2df8546b9f42529fa4e37beb19897c752ab693c82a5848a55c5d39aedbbc'),
+        ),
+    ),
+    # BSTLocklessQueue::Pop (0x140e2b2b0): lock-free 8192-slot culling queue pop (called from 0x140e2a300 + workers)
+    0x140e2b2b0: (
+        'se64_mf_cullring_pop64',
+        (
+            (0x140e2b2b0, 192, 'aa53e078e747ab8a0638adcc033c49e8258a4fbf52033d7932a8a663242e9968'),
+        ),
+    ),
+    # BSTLocklessQueue::Push (0x140e2b190): standalone lock-free 8192-slot culling queue push
+    0x140e2b190: (
+        'se64_mf_cullring_push64',
+        (
+            (0x140e2b190, 200, '50f5f496086a42ab76f740ef879d2383e5acaf6c5ce675b272740fdf5f3bdd4e'),
+        ),
+    ),
+    # Wave 19: BSCullingProcess::AppendVirtual (0x140e2a300, 1.04% Main, nt_unit_0058.c)
+    # Full-function frameless wrapper eliminating SeNt L + 176B frame + nested Pop call.
+    0x140e2a300: (
+        {
+            'mode': 'full_wrap_expr',
+            'call': 'se64_mf_bscull_append_virt64(C,_mf,nt_140e2b190,nt_lookup_fast64)',
+        },
+        (
+            (0x140e2a300, 128, '3361fde7c43579a1ed49261c5470c278ecf615a0806c13b5847797829a05454e'),
+            (0x140e2b190, 200, '50f5f496086a42ab76f740ef879d2383e5acaf6c5ce675b272740fdf5f3bdd4e'),
+        ),
+    ),
+    # NiFrustumPlanes::TestAABB (0x140e0b6c0): pure leaf 6-plane AABB frustum test (1.34% Main)
+    0x140e0b6c0: (
+        'se64_mf_aabb_frustum64',
+        (
+            (0x140e0b6c0, 163, 'd440d8d9225ef7176f358dd524cff1b9bdb45614b6ab3610898732c691a55d6b'),
+            (0x1417753d0, 4,   'a2c70538651a7e9296b097e8c3dfc1b195a945802ffe45aa471868fba6f1042e'),
+        ),
+    ),
+    # BSShadowLight::CheckBound (0x14150aae0): shadow light sphere distance check (1.54% Main)
+    0x14150aae0: (
+        'se64_mf_shadow_check_bound64',
+        (
+            (0x14150aae0, 221, '30524407c482835e64d2deaf611b07918b96294f89d6a8a4c310fe37c75b3d58'),
+        ),
+    ),
+    # BSShadowLight::AccumulateShadowCaster (0x14150b680): recursive scenegraph shadow walk (4.80% Main!)
+    0x14150b680: (
+        {
+            'mode': 'full_wrap_expr',
+            'call': 'se64_mf_shadow_accum64(C,_mf,nt_14150b680_orig,nt_140e15e80,nt_14150a7d0)',
+        },
+        (
+            (0x14150b680, 542, 'e9ea945a90e9499e9fb4b86752acfdd41e4f44d4b222b7441ed9889542c1e239'),
+        ),
+    ),
+    # Wave 15: Zero-barrier NiTransform->WorldMat4 (0x1414abfb0, 1.76% Main, nt_unit_0085.c)
+    0x1414abfb0: (
+        'se64_mf_world_mat4_64',
+        (
+            (0x1414abfb0, 190, 'f6240ba42b0ba625b29f081b06a7b7a91e6f7a366e14c3472c67b946ff967251'),
+        ),
+    ),
+    # Wave 15: BSTArray::Allocate fast path (0x140cc8350, 0.68% Main, nt_unit_0052.c)
+    0x140cc8350: (
+        'se64_mf_bstarray_alloc64',
+        (
+            (0x140cc8350, 129, '5ec1ddbabf0b97d492fb05fe0df9234b16a1617da562a4764338f6b66d9c38ab'),
+        ),
+    ),
+    # Wave 15: NiAVObject::UpdateWorldData leaf fast path (0x140d28f60, 1.22% Workers, nt_unit_0054.c)
+    0x140d28f60: (
+        'se64_mf_niav_update_world64',
+        (
+            (0x140d28f60, 592, 'b525e8ceff5a255611d4c7547b7df176c45dfbb0867f8167a849d2dfd6452aed'),
+            (0x140d32c50, 226, '11db7aabef67fdb269007a5145730b6acd40b7b744a2cf0f3b05dfca21b5a554'),
+            (0x1402ff1a0, 375, 'aac8a2796516bf18e0d1023b7b2a8178d5121c1951f21e36c5493e5c6956d86d'),
+            (0x141ad3990, 4,   'e00e5eb9444182f352323374ef4e08ebcb784725fdd4fd612d7730540b3e0c8c'),
+            (0x1417b0d98, 8,   '244daf676b076b34d5be3f723196f6a9a2fa7e81a05c781394a14fa645e1d6d8'),
+        ),
+    ),
+    # Wave 15: NiAVObject::OnVisible (0x140d1df90, 0.52% Main, nt_unit_0054.c)
+    0x140d1df90: (
+        {
+            'mode': 'full_wrap_expr',
+            'call': 'se64_mf_niav_onvisible64(C,_mf,nt_140e29db0)',
+        },
+        (
+            (0x140d1df90, 29, '9aac227e3aae49f67a5109b5905e3c7e195cf41f85d5604a8505d4c23ef60ff1'),
+        ),
+    ),
+    # Wave 15+62: NiNode::OnVisible (0x140d1fce0, u54) — reuses active TLS W directly!
+    0x140d1fce0: (
+        {
+            'mode': 'full_wrap_expr',
+            'call': 'se64_mf_ninode_onvisible_w62_64(C,_mf,nt_140e29db0,nt_140d1df90)',
+        },
+        (
+            (0x140d1fce0, 144, '8f433d33358963c2a033049a550ce4672fadd95c09b251efe380359b9c1cbdad'),
+        ),
+    ),
+    # Wave 15/16/61: NiCullingProcess::Process fused direct walker (0x140d41930, 4.85% Main, nt_unit_0054.c)
+    0x140d41930: (
+        {
+            'mode': 'full_wrap_expr',
+            'call': 'se64_mf_cull_process_w61_64(C,_mf,nt_140d1fce0,nt_140d1df90,nt_140d39950,nt_140e2a300,nt_140e2a290,nt_140e2b190,nt_14147b200,nt_lookup_fast64,se64_mf_nt_bridge_call64)',
+        },
+        (
+            (0x140d41930, 273, '671d5872640145f9d2189cbed7f8337e13bf97b5d7e6623a7711665bf8e482df'),
+            (0x140d1dfc0, 3,   'b6cbececf1b07e74f37d57710c68c31f0b92cb08d51093252b321b07542e177b'),
+        ),
+    ),
+    # Wave 16: JobQueue::FindBestJob (0x140cfaea0, 3.10% Workers, nt_unit_0053.c)
+    0x140cfaea0: (
+        'se64_mf_job_find_best64',
+        (
+            (0x140cfaea0, 93, 'ac910b88b3ea3858bb5112e8cbc47440429644f4e5afc72318b737a727fcbf67'),
+        ),
+    ),
+    # Wave 17: BSCullingProcess::TestBaseVisibility3 (0x140e2ac80, 1.03% Workers, nt_unit_0058.c)
+    0x140e2ac80: (
+        'se64_mf_frustum_sphere_vis64',
+        (
+            (0x140e2ac80, 198, 'ff7302a5d228eb90985ecf4ea7c4700ebf3635d9822f05876e7ac077235f5de1'),
+        ),
+    ),
+    # Wave 19+47: BSJobs::JobList::RunJobs full native loop (0x140cf91d0, 1.91% Workers, nt_unit_0053.c)
+    0x140cf91d0: (
+        {
+            'mode': 'full_wrap_expr',
+            'call': 'se64_mf_joblist_run_full64(C,_mf,nt_lookup_fast64,se64_nt_import64(2u),se64_mf_nt_se_call64)',
+        },
+        (
+            (0x140cf91d0, 513, '8e110c70d5529964cc2316d9d11ceafff9a0711fcb74680f1aef0c6de8b0e17b'),
+        ),
+    ),
+    # Wave 21: BSBatchRenderer::RenderPassSetup (0x1414f6d60, 0.54% Main, nt_unit_0087.c)
+    0x1414f6d60: (
+        {
+            'mode': 'full_wrap_expr',
+            'call': 'se64_mf_render_pass_setup64(C,_mf,nt_lookup_fast64)',
+        },
+        (
+            (0x1414f6d60, 164, '6533ae5d4b9db2d031e608517531b5dc3bc2a0fa5612ff03f14fa4edb31360b4'),
+        ),
+    ),
+    # Wave 21: BSMultiBoundShape::OcclTestShape (0x140e21570, 0.60% Main + Workers, nt_unit_0058.c)
+    0x140e21570: (
+        {
+            'mode': 'full_wrap_expr',
+            'call': 'se64_mf_occl_test_shape64(C,_mf,nt_140e251a0,nt_lookup_fast64)',
+        },
+        (
+            (0x140e21570, 296, '3cee24984ad04e4ec63783276ebc6abca423ef9f120c5547193c9b1ad1550cc9'),
+        ),
+    ),
+    # Wave 21: BSMultiBoundNode::TestOcclusion (0x1414a5e60, 0.58% Main + Workers, nt_unit_0085.c)
+    0x1414a5e60: (
+        {
+            'mode': 'full_wrap_expr',
+            'call': 'se64_mf_mb_test_occl64(C,_mf,nt_140e21570,nt_lookup_fast64)',
+        },
+        (
+            (0x1414a5e60, 277, 'b5310b935a6d6aab95655c3d6cacc1f343a94b25ac86b120124b5a4670542bee'),
+        ),
+    ),
+    # Wave 30: BSGeometry::OnVisible zero-dmb (0x140d39950, 1.06% Main, nt_unit_0054.c)
+    0x140d39950: (
+        {
+            'mode': 'full_wrap_expr',
+            'call': 'se64_mf_bsgeom_onvis64(C,_mf,nt_140e2a300,nt_lookup_fast64)',
+        },
+        (
+            (0x140d39950, 102, 'c47b3f0a721f225b1353c77f553a7df51846c8dc66b619776817bcdd46a069c4'),
+        ),
+    ),
+    # Wave 30+41: BSGraphics::Renderer::CommitState + m0 DS/RS/Blend/IL/Topo batching (0x140e4d070, u58)
+    0x140e4d070: (
+        {
+            'mode': 'full_wrap_expr',
+            'call': 'se64_mf_commit_state64(C,_mf,se64_mf_nt_bridge_call64)',
+        },
+        (
+            (0x140e4d070, 1746, '60667487279baa342ee04c487d657e4f02084643a319569e89e7dc7f15ceec38'),
+            (0x140cc9f20, 198, '7fb0639a543f54afed0ed4ebdfaafecf7cfc80c855ed8610d9adbf8ba7f1729b'),
+        ),
+    ),
+    # Wave 30: BSSegmentedTriShape::OnVisible (0x140e1fea0, 0.70% Main, nt_unit_0058.c)
+    0x140e1fea0: (
+        {
+            'mode': 'full_wrap_expr',
+            'call': 'se64_mf_seg_onvis64(C,_mf,nt_140d39950,nt_lookup_fast64,se64_mf_nt_bridge_call64)',
+        },
+        (
+            (0x140e1fea0, 497, 'f6dcd51d472a8b13d84627917e577da51432f3da2afda79482439ee22a1d63a2'),
+        ),
+    ),
+    # Wave 30: BSUtilityShader::SetupMaterial (0x1414fbad0, 1.07% Main, nt_unit_0087.c)
+    0x1414fbad0: (
+        {
+            'mode': 'full_wrap_expr',
+            'call': 'se64_mf_util_setup_mat64(C,_mf,se64_mf_nt_bridge_call64)',
+        },
+        (
+            (0x1414fbad0, 965, 'd4ae551834259f263150434c77d67b67be32d5ea74ab14d51c0ff053e5275a32'),
+        ),
+    ),
+    # Wave 31: Fused World/PrevWorld/WVP VS CB upload (0x1414edf60, ~1.8% Main, nt_unit_0086.c)
+    0x1414edf60: (
+        {
+            'mode': 'full_wrap_expr',
+            'call': 'se64_mf_world_vscb_setup64(C,_mf,se64_mf_nt_bridge_call64)',
+        },
+        (
+            (0x1414edf60, 398, '2bbbc8daa6812f2043c888662f0b92817225602fe8af788e66b735e3cb26ca7f'),
+            (0x14153e022, 6, 'bf6965510da3234fafb6a9ff3484f268ad3a482b04e4720615744c4c582b8894'),
+            (0x14153e046, 6, '3c1e52c7c676196d86facfadffd29ee73c436cdac4bae70c315917951f3e87e1'),
+        ),
+    ),
+    # Wave 32: BSLightingShader::SetupMaterial (0x1414dd380, 1.07% Main, nt_unit_0086.c)
+    0x1414dd380: (
+        {
+            'mode': 'full_wrap_expr',
+            'call': 'se64_mf_lighting_setup_mat64(C,_mf,se64_mf_nt_bridge_call64)',
+        },
+        (
+            (0x1414dd380, 3344, '000fdd2eb0cd8f464b063a09be825138c53a87f58a2a50798c28e768922b7a70'),
+            (0x1414e14d0, 94, '80792ca4cb92f5bb9e08e9147693ea992337c691e22254566d5ad401ce860a9e'),
+        ),
+    ),
+    # Wave 33+58: BSUtilityShader::SetupGeometry (0x1414fbeb0, 1.49% Main, nt_unit_0087.c) + shadow-mask 0x01e00000
+    0x1414fbeb0: (
+        {
+            'mode': 'full_wrap_expr',
+            'call': 'se64_mf_util_setup_geom_sm64(C,_mf,nt_1414fcb20,nt_1414fcda0,se64_mf_nt_bridge_call64)',
+        },
+        (
+            (0x1414fbeb0, 3176, 'fa26765f01d9211d266adc286c59f70175aab93d6f32c31fb8baa61622b4f415'),
+            (0x1414e9ef0, 12, '09709bb415feef957e5b06dd4e4d5ef9a61e8a8277aa62d8f7061354d554a98a'),
+            (0x140e4c8b0, 63, '48c0cea59cbd65fa4cf0579bf524b76bb7b6d6f53edad3440107230c447d6887'),
+        ),
+    ),
+    # Wave 37: BSLightingShader::SetupGeometry full_wrap_expr (0x1414de0b0, 2.95% Main, nt_unit_0086.c)
+    0x1414de0b0: (
+        {
+            'mode': 'full_wrap_expr',
+            'call': 'se64_mf_lsh_setup_geom64(C,_mf,nt_140e1b440,nt_1414e06c0,nt_1414e1130,nt_lookup_fast64,se64_mf_nt_bridge_call64)',
+        },
+        (
+            (0x1414de0b0, 4996, 'ec7907f47e6e07bdcadff0416ef800b934444e7e268a405acf4aee2275f2ed23'),
+            (0x1414e01e0, 194, '30c7dabea8bfd5afdf0ac133d8332cd85930a045eb570a841902e91d88da2489'),
+            (0x1414abfb0, 190, 'f6240ba42b0ba625b29f081b06a7b7a91e6f7a366e14c3472c67b946ff967251'),
+            (0x141481bc0, 8, '7b78fcbe50aa57eae4903b6b2941924eec6dd8afaaf79470fd5b71d0ce983717'),
+            (0x140e55610, 23, '29c9caa8b075899b34c99b36596522c7d4fb940301af0993b8e438d5c0592bcf'),
+        ),
+    ),
+    # Wave 35+36+42+43: Mega-Fused BSRenderPass::Render (alpha-test inline + K53/K42/K40 Unmap+CB + K37 + K54 in ONE batch trip, u87)
+    0x1414f4e30: (
+        {
+            'mode': 'full_wrap_expr',
+            'call': 'se64_mf_renderpass_render_fused64(C,_mf,nt_1414f6d60,nt_1414f3b40,nt_1414dd380,nt_1414de0b0,nt_1414df440,nt_1414fbad0,nt_1414fbeb0,nt_1414fd460,nt_1414edf60,nt_140e4d070,nt_140e1b440,nt_1414e06c0,nt_1414e1130,nt_1414fcb20,nt_1414fcda0,nt_lookup_fast64,se64_mf_nt_bridge_call64)',
+        },
+        (
+            (0x1414f4e30, 865, '20538bdcd9c06d28ccdbec28fdac2e7b29a5a05881cb64dab3fc8ab89408982d'),
+            (0x1414f6d60, 164, '6533ae5d4b9db2d031e608517531b5dc3bc2a0fa5612ff03f14fa4edb31360b4'),
+        ),
+    ),
+    # Wave 35: BSShader::BindVertexAndPixelShader (0x14150d340, 0.53% Main, nt_unit_0087.c)
+    0x14150d340: (
+        {
+            'mode': 'full_wrap_expr',
+            'call': 'se64_mf_bind_vs_ps64(C,_mf,se64_mf_nt_bridge_call64)',
+        },
+        (
+            (0x14150d340, 273, 'e5efd29a30f40414634da61438f87bf11766c20ebc4e326b8d2e13477275e5a9'),
+            (0x140e4c170, 41, 'cccc4b00ef2b48de0451440d4e49dea9ba83fd8cbd1dd974ea5a8a8d948dfc5a'),
+            (0x140e4c520, 36, 'e957ed8974c44336fcb81ac65e93cd0ed80f45377835438d5b3fb0feadc605a2'),
+        ),
+    ),
+    # Wave 35->47: 0x1414b3b00 superseded by K72 se64_mf_reg_obj_shader64 below
+    # Wave 35->65: 0x14147c880 superseded by K99 se64_mf_rpass_list_clear64 below (inlines 0x1414ea410 lockless ring!)
+    # Wave 36: BSLightingShaderProperty::GetRenderPasses (0x1414b00d0, 1.84% Main, nt_unit_0086.c)
+    0x1414b00d0: (
+        {
+            'mode': 'full_wrap_expr',
+            'call': 'se64_mf_lsh_get_render_passes64(C,_mf,nt_14147c880)',
+        },
+        (
+            (0x1414b00d0, 2757, '588a5f9d467dd99ef788fa9b5dc5a920f6f6ff59b96580b6488c16255af30ad0'),
+            (0x14147cb10, 51, '8898c3161ee9161b23c701edecdf45efb8882ceec58880ffbbb04986c577e0ce'),
+            (0x1414e9f10, 5, 'da6c72d1f9bafde8fe91dcadc604607478d1868634726305c7bac0878e83a5bd'),
+            (0x141ad3990, 4, 'e00e5eb9444182f352323374ef4e08ebcb784725fdd4fd612d7730540b3e0c8c'),
+        ),
+    ),
+    # Wave 36: ShadowSceneNode::UpdateTreeLights (0x1414a4290, 0.51% Main, nt_unit_0085.c)
+    0x1414a4290: (
+        {
+            'mode': 'full_wrap_expr',
+            'call': 'se64_mf_update_tree_lights64(C,_mf,nt_14150a7d0,nt_1414fdf10,nt_lookup_fast64,se64_mf_nt_bridge_call64)',
+        },
+        (
+            (0x1414a4290, 482, '0a8ed7c964cdbf63e98c28f3c001e777a40515c1b7c162ec63726b984700e163'),
+            (0x1414fdf00, 8, 'ce6f7d0bc1641be579596b625873396d66b785cb9fa706329b3da74d74655a69'),
+        ),
+    ),
+    # Wave 36->65: 0x1414a4060 superseded by K98 se64_mf_geom_assign_lights64 below (inlines 0x14150aae0!)
+    # Wave 37: BSTScatterTable<uint32, uint32>::insert (0x1414f6660, 1.29% Main, nt_unit_0087.c)
+    0x1414f6660: (
+        {
+            'mode': 'full_wrap_expr',
+            'call': 'se64_mf_batch_map_insert64(C,_mf)',
+        },
+        (
+            (0x1414f6660, 373, '5307accd403578a6d0eb4627194bdbf89395f073ff727806fff23bef2809df91'),
+        ),
+    ),
+    # Wave 37: BSShaderAccumulator::AddRenderPass steady-state hit (0x1414f5800, 0.73% Main, nt_unit_0087.c)
+    0x1414f5800: (
+        {
+            'mode': 'full_wrap_expr',
+            'call': 'se64_mf_accum_add_pass64(C,_mf)',
+        },
+        (
+            (0x1414f5800, 1107, '700ddfc720ab4be59c15bfef3353a2940e82798d793b95bee28d2ba5338a2113'),
+            (0x1414f6660, 373, '5307accd403578a6d0eb4627194bdbf89395f073ff727806fff23bef2809df91'),
+        ),
+    ),
+    # Wave 39: BSGraphics::Renderer::DrawIndexed with fused IB+VB0+DrawIndexed batch (0x140e47f60, 0.71% Main, nt_unit_0058.c)
+    0x140e47f60: (
+        {
+            'mode': 'full_wrap_expr',
+            'call': 'se64_mf_draw_indexed64(C,_mf,nt_140e4d070,se64_mf_nt_bridge_call64)',
+        },
+        (
+            (0x140e47f60, 237, '01e461a1059b75588049821b218b2dcb438dd61a77d9463332eeb90d695279f1'),
+        ),
+    ),
+    # Wave 39: BSBatchRenderer::RegisterPass fused with K52 steady-state hit (0x1414f3a90, 0.44%+1.03% Main, nt_unit_0087.c)
+    0x1414f3a90: (
+        {
+            'mode': 'full_wrap_expr',
+            'call': 'se64_mf_batch_reg_pass64(C,_mf)',
+        },
+        (
+            (0x1414f3a90, 170, '125c93e327611e87a0775464ab2ed6560c9e107e43d22821f27bb584ac736f4c'),
+            (0x1414f5800, 1107, '700ddfc720ab4be59c15bfef3353a2940e82798d793b95bee28d2ba5338a2113'),
+        ),
+    ),
+    # Wave 39->47: 0x1414b31e0 superseded by K73 se64_mf_reg_obj_inner64 below
+    # Wave 40: BSLightingShader::SetupPointLights pure leaf (0x1414e06c0, 0.62% Main, nt_unit_0086.c)
+    0x1414e06c0: (
+        {
+            'mode': 'full_wrap_expr',
+            'call': 'se64_mf_lsh_point_lights64(C,_mf)',
+        },
+        (
+            (0x1414e06c0, 627, '06e21dc5d676a0f536ee6da4de5b0c4557f0d305c58ae1a053613088b89f9304'),
+            (0x1414e1ba0, 14, '5514fd3a5370fa9ae9b8025ad3ed95d7a47beae9940bae5295871f3e83a5eb62'),
+            (0x14153e04c, 6, '60fcb48fc27f5136c25c63b4620e760370c76992bdddf2c5b73e30c017fa65c4'),
+        ),
+    ),
+    # Wave 40: BSCullingProcess::Append steady-state leaf (0x140e2a290, 0.48% Main, nt_unit_0058.c)
+    0x140e2a290: (
+        {
+            'mode': 'full_wrap_expr',
+            'call': 'se64_mf_cull_append64(C,_mf)',
+        },
+        (
+            (0x140e2a290, 106, '81865ec47dd60ef01cbac9f1c661f1fe85f6bd851fecce17532f052deb854cdb'),
+            (0x140cc8350, 129, '5ec1ddbabf0b97d492fb05fe0df9234b16a1617da562a4764338f6b66d9c38ab'),
+        ),
+    ),
+    # Wave 40: NiAlphaAccumulator::SortObjectsByDepth iterative leaf quicksort (0x140d51920, 0.46% Main, nt_unit_0055.c)
+    0x140d51920: (
+        {
+            'mode': 'full_wrap_expr',
+            'call': 'se64_mf_alpha_depth_sort64(C,_mf)',
+        },
+        (
+            (0x140d51920, 346, '5037bb61969de441ac4c6b2c928e10f15ddb845c14f171906d572bb589e83988'),
+        ),
+    ),
+    # Wave 41: BSRenderPass::Draw BSTriShape fast-path direct to K54 (0x1414f3b40, 1.27% Main, nt_unit_0087.c)
+    0x1414f3b40: (
+        {
+            'mode': 'full_wrap_expr',
+            'call': 'se64_mf_renderpass_draw64(C,_mf,nt_140e47f60)',
+        },
+        (
+            (0x1414f3b40, 1895, '9d50d5c41e45e1f7ac706d49b49ef4bf940975175288b1965137dddd33b9fce1'),
+            (0x1414f42a8, 52, '6d9f61c15a1c5e2ad97d88cdb6635e72f6f03028934872e95b3be3368f9ae77a'),
+        ),
+    ),
+    # Wave 41: BSJobs::JobQueue::AdvanceTail lock-free leaf CAS loop (0x140cfae20, Workers, nt_unit_0053.c)
+    0x140cfae20: (
+        {
+            'mode': 'full_wrap_expr',
+            'call': 'se64_mf_jobq_advance_tail64(C,_mf)',
+        },
+        (
+            (0x140cfae20, 114, '511469b724468cf2009384cbf92af463f9d0b85f6d2bc1a4390f9acfbc9ac768'),
+        ),
+    ),
+    # Wave 45: Full-function native BSJobs::JobList::WorkerThreadLoop (0x140cf9510, 7.13% + 3.28% Workers, u53)
+    0x140cf9510: (
+        {
+            'mode': 'full_wrap_expr',
+            'call': 'se64_mf_worker_loop64(C,_mf,nt_140cf91d0,se64_nt_import64(2u),se64_nt_import64(72u),se64_nt_import64(130u),se64_mf_nt_se_call64)',
+        },
+        (
+            (0x140cf9510, 1680, 'a6ac3b9b2e13573a1e9d1433693cd6f07e3bd90e314eb5bf7746337946722806'),
+        ),
+    ),
+    # Wave 45: Native NiSkinInstance::UpdateSkinMatrices (0x140e51a90, 0.56% Main, u59)
+    0x140e51a90: (
+        {
+            'mode': 'full_wrap_expr',
+            'call': 'se64_mf_skin_update64(C,_mf,se64_nt_import64(38u),se64_nt_import64(37u),se64_mf_nt_se_call64)',
+        },
+        (
+            (0x140e51a90, 1166, '5fc54dba516cc6590a5bce52975ebcfac5e026345c2ce95a1d5b034e3f6e953a'),
+        ),
+    ),
+    # Wave 42+51: BSBatchRenderer::RenderPassList fused directly with K44 step (0x1414f4a30, u87)
+    0x1414f4a30: (
+        {
+            'mode': 'full_wrap_expr',
+            'call': 'se64_mf_render_pass_list_fused64(C,_mf,nt_1414f4e30,nt_1414f4780,nt_1414f6d60,nt_1414f3b40,nt_1414dd380,nt_1414de0b0,nt_1414df440,nt_1414fbad0,nt_1414fbeb0,nt_1414fd460,nt_1414edf60,nt_140e4d070,nt_140e1b440,nt_1414e06c0,nt_1414e1130,nt_1414fcb20,nt_1414fcda0,nt_lookup_fast64,se64_mf_nt_bridge_call64)',
+        },
+        (
+            (0x1414f4a30, 872, '9445ca76f9264a6c332c0f238d1cbe286d6ebdf0bee380ae69443f94ab78f874'),
+        ),
+    ),
+    # Wave 49: BSLightingShader::RestoreGeometry native leaf (0x1414df440, u86; also inlined in K44)
+    0x1414df440: (
+        {
+            'mode': 'full_wrap_expr',
+            'call': 'se64_mf_lsh_restore_geom64(C,_mf)',
+        },
+        (
+            (0x1414df440, 173, 'cfa854bb834e920a374cc4c341530b32f3c5c960b1865e0e226c05f0044ddfd6'),
+        ),
+    ),
+    # Wave 49: BSUtilityShader::RestoreGeometry native leaf (0x1414fd460, u87; also inlined in K44)
+    0x1414fd460: (
+        {
+            'mode': 'full_wrap_expr',
+            'call': 'se64_mf_util_restore_geom64(C,_mf)',
+        },
+        (
+            (0x1414fd460, 203, '452cfa57bd55b70ce4a43634215be5c51803ac8451b9ae34beabddb1c2bda1e9'),
+        ),
+    ),
+    # Wave 49: BSFadeNode visibility/fade check (0x1402cfd90, 1.05% Workers, u10)
+    0x1402cfd90: (
+        {
+            'mode': 'full_wrap_expr',
+            'call': 'se64_mf_fade_vis_check64(C,_mf,nt_14147b200,nt_lookup_fast64,se64_mf_nt_bridge_call64)',
+        },
+        (
+            (0x1402cfd90, 340, '4467cb8ab8f87dbd5b7dcb6a04af254253cf868cb4e025fdfe2eb9eded32185d'),
+        ),
+    ),
+    # Wave 49: ProcessLists actor update worker loop (0x14076b3c0, 2.44% Workers, u30)
+    0x14076b3c0: (
+        {
+            'mode': 'full_wrap_expr',
+            'call': 'se64_mf_process_actors_loop64(C,_mf,nt_140261c70,nt_1406694e0,nt_1407707f0,nt_140ccbd00,nt_lookup_fast64,se64_mf_nt_bridge_call64)',
+        },
+        (
+            (0x14076b3c0, 843, 'f626e210312d6821c9a03231a2c0096c526d070122aad78b37072aba503ec30d'),
+        ),
+    ),
+    # Wave 52 (mn48): Worker critical-path kernels K67..K71 (u52, u54, u56, u87)
+    0x140cc8350: (
+        {
+            'mode': 'full_wrap_expr',
+            'call': 'se64_mf_bump_idx64(C,_mf)',
+        },
+        (
+            (0x140cc8350, 129, '5ec1ddbabf0b97d492fb05fe0df9234b16a1617da562a4764338f6b66d9c38ab'),
+        ),
+    ),
+    0x140d356a0: (
+        {
+            'mode': 'full_wrap_expr',
+            'call': 'se64_mf_compute_scaled_time64(C,_mf)',
+        },
+        (
+            (0x140d356a0, 523, 'c2d17f23cef2dba025c5089efce4fb6563b7abaf27bab42dc224ba5fd250171d'),
+        ),
+    ),
+    0x140dab7a0: (
+        {
+            'mode': 'full_wrap_expr',
+            'call': 'se64_mf_floatkey_interp64(C,_mf,nt_lookup_fast64,se64_mf_nt_bridge_call64)',
+        },
+        (
+            (0x140dab7a0, 432, 'a0af3fc22a3b999068cd3047971d03c1da57b6430333c11158551cedafde1a75'),
+        ),
+    ),
+    0x141510100: (
+        {
+            'mode': 'full_wrap_expr',
+            'call': 'se64_mf_shader_float_ctrl_upd64(C,_mf,nt_140d356a0,nt_lookup_fast64,se64_mf_nt_bridge_call64)',
+        },
+        (
+            (0x141510100, 342, '30897580d7e60661d68f5b656ad55e8bebabb7074b2366661ceb6190766485b0'),
+        ),
+    ),
+    0x140d1dc10: (
+        {
+            'mode': 'full_wrap_expr',
+            'call': 'se64_mf_niav_update_ctrls64(C,_mf,nt_141510100,nt_lookup_fast64,se64_mf_nt_bridge_call64)',
+        },
+        (
+            (0x140d1dc10, 218, '56f815c93fc871f5f2e1e6f333124244619be033b79480b9edccd13106439ad4'),
+        ),
+    ),
+    # Wave 53+70 (mn49->mn68): K72/K73 fused C chain 0x1414b31e0 -> 0x1414b3b00 -> 0x1414b00d0 (all in u86)
+    0x1414b3b00: (
+        {
+            'mode': 'full_wrap_expr',
+            'call': 'se64_mf_reg_obj_shader_fused64(C,_mf,nt_1414b00d0,nt_1414f6100,nt_14147c880,nt_lookup_fast64,se64_mf_nt_bridge_call64)',
+        },
+        (
+            (0x1414b3b00, 294, '2b44ca5df7bf6acd355ce3359faff3761eb4b96c4b0e36be2e7b89cdb62a360f'),
+        ),
+    ),
+    0x1414b31e0: (
+        {
+            'mode': 'full_wrap_expr',
+            'call': 'se64_mf_reg_obj_inner_fused64(C,_mf,nt_1414b3b00,nt_1414b00d0,nt_1414f6100,nt_14147c880,nt_lookup_fast64,se64_mf_nt_bridge_call64)',
+        },
+        (
+            (0x1414b31e0, 249, '385b70efe425d0c12ce54d4633eda3e8de056e49dd947fc37c54a036bc4598f8'),
+        ),
+    ),
+    0x140e2a290: (
+        {
+            'mode': 'full_wrap_expr',
+            'call': 'se64_mf_cull_append_geom64(C,_mf)',
+        },
+        (
+            (0x140e2a290, 106, '81865ec47dd60ef01cbac9f1c661f1fe85f6bd851fecce17532f052deb854cdb'),
+        ),
+    ),
+    0x14021cd70: (
+        {
+            'mode': 'full_wrap_expr',
+            'call': 'se64_mf_bstarr_push_ptr64(C,_mf)',
+        },
+        (
+            (0x14021cd70, 102, '9df4cbd5bc587eade3c2d51804a431c71a6fd08e41db6e7fdb7ef68200d55453'),
+        ),
+    ),
+    0x140e2a300: (
+        {
+            'mode': 'full_wrap_expr',
+            'call': 'se64_mf_cull_append_virt64(C,_mf,nt_140e2a290,nt_140e2b2b0,nt_140e2b190,nt_lookup_fast64,se64_mf_nt_bridge_call64)',
+        },
+        (
+            (0x140e2a300, 128, '3361fde7c43579a1ed49261c5470c278ecf615a0806c13b5847797829a05454e'),
+        ),
+    ),
+    0x140d1f6a0: (
+        {
+            'mode': 'full_wrap_expr',
+            'call': 'se64_mf_ninode_upd_down64(C,_mf,nt_141510100,nt_140d28f60,nt_140d1f6a0,nt_140d1dc10,nt_140d3bc70,nt_lookup_fast64,se64_mf_nt_bridge_call64)',
+        },
+        (
+            (0x140d1f6a0, 591, 'a35982c29d834645eb80bc3cb64fca1a961ee2d6df26980ba33a8632192a2a3f'),
+        ),
+    ),
+    0x14147b200: (
+        {
+            'mode': 'full_wrap_expr',
+            'call': 'se64_mf_fade_update64(C,_mf,nt_14147c1b0,nt_14147b4d0,nt_lookup_fast64,se64_mf_nt_bridge_call64)',
+        },
+        (
+            (0x14147b200, 703, 'd0302e78c51a1532a1b1d5b4e342b6644152f5372e58a241b97557552b745959'),
+        ),
+    ),
+    0x14076b3c0: (
+        {
+            'mode': 'full_wrap_expr',
+            'call': 'se64_mf_proc_update_high64(C,_mf,nt_140261c70,nt_14069e900,nt_1406358b0,nt_1406d8f40,nt_1406694e0,nt_1407707f0,nt_140ccbd00,nt_lookup_fast64,se64_mf_nt_bridge_call64)',
+        },
+        (
+            (0x14076b3c0, 843, 'f626e210312d6821c9a03231a2c0096c526d070122aad78b37072aba503ec30d'),
+        ),
+    ),
+    # Wave 55 (mn51): K80..K83 (u20, u54, u19)
+    0x140512490: (
+        {
+            'mode': 'full_wrap_expr',
+            'call': 'se64_mf_quad_cross_test64(C,_mf)',
+        },
+        (
+            (0x140512490, 270, 'f7778dcb2d67662d27d3e08f64175296b5cdb69926c5357367ec12b13eb05112'),
+        ),
+    ),
+    0x140d1f4f0: (
+        {
+            'mode': 'full_wrap_expr',
+            'call': 'se64_mf_ninode_upd_sel_down64(C,_mf,nt_140d3bc70,nt_lookup_fast64,se64_mf_nt_bridge_call64)',
+        },
+        (
+            (0x140d1f4f0, 419, 'a7b285569d156cc6a45ecd495af840364216c535e9a87c19407ccb66a25bf4e5'),
+        ),
+    ),
+    0x140d46c20: (
+        {
+            'mode': 'full_wrap_expr',
+            'call': 'se64_mf_skin_upd_bound64(C,_mf,nt_140d39ef0,nt_140d3bc70,nt_1406ad780,nt_1402ff1a0,nt_lookup_fast64,se64_mf_nt_bridge_call64)',
+        },
+        (
+            (0x140d46c20, 790, '8142de493b628f9093e321d019197921b9dd442040b2dfd2a375bbfeafd02771'),
+        ),
+    ),
+    0x140504130: (
+        {
+            'mode': 'full_wrap_expr',
+            'call': 'se64_mf_lod_fade_refs64(C,_mf,nt_1401dffd0,nt_140e1ad80,nt_lookup_fast64,se64_mf_nt_bridge_call64)',
+        },
+        (
+            (0x140504130, 709, 'c6ab7c70cbb2fb5e549987ac3d7b41c0c43ecdc0ccc1b331ddead120eb244f35'),
+        ),
+    ),
+    # Wave 56 (mn54): K84 NiAVObject::UpdateObjectControllers (u54) + K85 NiFloatInterpolator Hermite (u56)
+    0x140d39770: (
+        {
+            'mode': 'full_wrap_expr',
+            'call': 'se64_mf_niav_update_obj_ctrls64(C,_mf,nt_lookup_fast64,se64_mf_nt_bridge_call64)',
+        },
+        (
+            (0x140d39770, 99, '21c11f7dc8a415683178a4ffc23bb554d07e5a30fe7e23cf6792783793812ba8'),
+        ),
+    ),
+    0x140dcab50: (
+        {
+            'mode': 'full_wrap_expr',
+            'call': 'se64_mf_float_hermite_interp64(C,_mf)',
+        },
+        (
+            (0x140dcab50, 52,  '3751dcb1eac0fbdb2cc66dcded5a4d6e1e206dddfaed57e3cfce56a0a580ca6b'),
+            (0x140dd52d0, 106, '7e10bf1b38ff3f40fdfdb46c84f171f11082d685219698a9bf1f95fcf0e220d9'),
+            (0x141ad39c8, 4,   'ea2845900b5856c9bf354b1aa9761b5aa6888e5ed61738fe9579ca42bc0f6054'),
+        ),
+    ),
+    # Wave 57 (mn55): K86 0x140656f30 Worker spinlock + 2-hashtable lookup (u25)
+    0x140656f30: (
+        {
+            'mode': 'full_wrap_expr',
+            'call': 'se64_mf_proc_ref_lock_lookup64(C,_mf,nt_14065c1b0,nt_lookup_fast64,se64_mf_nt_bridge_call64)',
+        },
+        (
+            (0x140656f30, 777, '6bf8129a0069570c432d4a947eb04d3376c8f8e4e7a2becbdbb931a762d932f8'),
+        ),
+    ),
+    # Wave 60 (mn58): K87..K91 Main RenderPassCache + RenderPassList + DepthPasses + CullProcessArray
+    0x1414ea790: (
+        {
+            'mode': 'full_wrap_expr',
+            'call': 'se64_mf_rpass_free_queued64(C,_mf,nt_1414ea9f0,nt_1414ea920,se64_nt_import64(132u),se64_nt_import64(136u),se64_mf_nt_se_call64)',
+        },
+        (
+            (0x1414ea790, 363, '9b1240faafb0fae9d387a24b417cd2f41fd5b3043f1040193db77214de6829cc'),
+        ),
+    ),
+    0x1414f2860: (
+        {
+            'mode': 'full_wrap_expr',
+            'call': 'se64_mf_rpasslist_add64(C,_mf,nt_lookup_fast64,se64_mf_nt_bridge_call64)',
+        },
+        (
+            (0x1414f2860, 277, '134b7afb55389c0a928a59f97ab9c8380f33e9445c4cc1df977d10f878a046a8'),
+        ),
+    ),
+    0x1414ea310: (
+        {
+            'mode': 'full_wrap_expr',
+            'call': 'se64_mf_rpass_alloc64(C,_mf)',
+        },
+        (
+            (0x1414ea310, 249, 'f0ad65e05de0b7a72a206a7f0e989c865d00f53b06af600e1abc743a40b853d7'),
+        ),
+    ),
+    0x1414b0df0: (
+        {
+            'mode': 'full_wrap_expr',
+            'call': 'se64_mf_lsh_get_depth_passes64(C,_mf,nt_14147c880,nt_14147c970)',
+        },
+        (
+            (0x1414b0df0, 474, '754b4ed73ebb72750bf0b518c0894a3e5381c0249eb7f57b76f6b662524f24b9'),
+        ),
+    ),
+    0x140e2a990: (
+        {
+            'mode': 'full_wrap_expr',
+            'call': 'se64_mf_cull_process_array_w61_64(C,_mf,nt_140cf8490,nt_140cf80d0,nt_140cf84a0,nt_140cf8210,nt_140e29db0_orig,nt_140e2a300,nt_140e2a290,nt_140e2b190,nt_140d41930,nt_140d1fce0,nt_140d1df90,nt_140d39950,nt_14147b200,nt_lookup_fast64,se64_mf_nt_bridge_call64)',
+        },
+        (
+            (0x140e2a990, 370, 'ef03a992cebdb7345e6911170ea8c2927f87a1c44d7b353e79093381ff801494'),
+        ),
+    ),
+    # Wave 61 (mn59): K92/K93 16384-slot RenderPassCache lockless ring push/pop (0.48% Main, u86)
+    0x1414ea920: (
+        'se64_mf_ring16k_push64',
+        (
+            (0x1414ea920, 194, '55a547382a8b5a96a7d60877372dda6a376a849a5ceceea89bf1088bc6756416'),
+        ),
+    ),
+    0x1414ea9f0: (
+        'se64_mf_ring16k_pop64',
+        (
+            (0x1414ea9f0, 188, '968066386adefa98b8194299a4ce71864fc41c8fe155b8b472fb4b553a877739'),
+        ),
+    ),
+    # Wave 62 (mn60): K94 BSShadowCullingProcess::Append (1.69% M, u58) & K95 RegisterShadowMapPass (0.44% M, u86)
+    0x140e31f40: (
+        {
+            'mode': 'full_wrap_expr',
+            'call': 'se64_mf_shadow_cull_append64(C,_mf,nt_lookup_fast64,se64_mf_nt_bridge_call64)',
+        },
+        (
+            (0x140e31f40, 145, 'b313071919451574f0d411b221fe6d1d0993b1e2bd46a2b771db0d52f1f7f2fd'),
+        ),
+    ),
+    0x1414b3cc0: (
+        {
+            'mode': 'full_wrap_expr',
+            'call': 'se64_mf_accum_reg_shadow64(C,_mf,nt_1414b0df0,nt_1414f6100,nt_lookup_fast64,se64_mf_nt_bridge_call64)',
+        },
+        (
+            (0x1414b3cc0, 116, 'ba4389e7cb37450562fd1bfa5d15eee4907617a40455c48b4256c447793d26dc'),
+        ),
+    ),
+    # Wave 63 (mn61): K96 BSShaderProperty::AddRenderPass pure leaf (0x14147c970, u85; inlines K89 AllocPass + 0x1414e9f10)
+    0x14147c970: (
+        'se64_mf_shprop_add_rpass64',
+        (
+            (0x14147c970, 264, 'b76033651c3dc9926e5a8c064f8cf3c55cdf21ea275b64b51ae7c41e8a7a5503'),
+            (0x1414e9f10, 5,   'da6c72d1f9bafde8fe91dcadc604607478d1868634726305c7bac0878e83a5bd'),
+        ),
+    ),
+    # Wave 64 (mn62): K97 BSCullingProcess::AppendToAccumulator (0x140e2a510, 553B, u58)
+    0x140e2a510: (
+        {
+            'mode': 'full_wrap_expr',
+            'call': 'se64_mf_cull_append_to_accum64(C,_mf,nt_140e2a740,nt_1414b31e0,nt_141504a60,se64_nt_import64(132u),se64_nt_import64(136u),nt_lookup_fast64,se64_mf_nt_bridge_call64)',
+        },
+        (
+            (0x140e2a510, 553, 'aafb974925d91670e7f8efcb2bc01b853a2cbbf0b9b4630a4019420d55474f3c'),
+            (0x1414ea480, 43,  '57f892fbd1d6da47108ae37cac09af90116743ea7a9244018a146596bf6331a8'),
+        ),
+    ),
+    # Wave 65 (mn63): K98 BSGeometry light assign (0x1414a4060, u85), K99 RPassList::Clear (0x14147c880, u85), K100 BSFadeNode::OnVisible (0x14147aff0, u85)
+    0x1414a4060: (
+        {
+            'mode': 'full_wrap_expr',
+            'call': 'se64_mf_geom_assign_lights64(C,_mf,nt_14150aae0,nt_14150a7d0,nt_1414fdf10,nt_lookup_fast64,se64_mf_nt_bridge_call64)',
+        },
+        (
+            (0x1414a4060, 542, '59809639da796b078a345503fcc997b63b410faee786d44906eb101903c00443'),
+            (0x1414fdf00, 8,   'ce6f7d0bc1641be579596b625873396d66b785cb9fa706329b3da74d74655a69'),
+        ),
+    ),
+    0x14147c880: (
+        {
+            'mode': 'full_wrap_expr',
+            'call': 'se64_mf_rpass_list_clear64(C,_mf,nt_1414ea410)',
+        },
+        (
+            (0x14147c880, 57,  '137a6ba2913205f27facefa69f544fc98bc6167f8eea7f2bbc6a38662dca68de'),
+            (0x1414ea410, 104, 'aac0365fd2a018f80db0d0aacedf6f11c4ec81741fb6907f5c83c5ebf0ad2fd8'),
+        ),
+    ),
+    0x14147aff0: (
+        {
+            'mode': 'full_wrap_expr',
+            'call': 'se64_mf_bsfade_onvis64(C,_mf,nt_14147b200,nt_140d1fce0)',
+        },
+        (
+            (0x14147aff0, 512, '9b72c4016437ca6b306975b7f49a751a808f7e6245cef02bcde8544812a693b2'),
+        ),
+    ),
+}
+
+
+def verify_mnfixes_image(image_name, reader):
+    """Fail-closed SHA-256 verification of the --mnfixes pins of one extra image.
+    Returns {impl: kernel}; an image without specs returns {}. Raises ValueError on any mismatch."""
+    verified = {}
+    specs = MNFIX_MAIN_SPECS if image_name is None else MNFIX_REDIST_SPECS.get(image_name, {})
+    for target, (kernel, ranges) in sorted(specs.items()):
+        for va, length, want_sha in ranges:
+            blob = reader(va, length)
+            if len(blob) != length:
+                raise ValueError(f'mnfixes pin read short at 0x{va:x}: got {len(blob)}, want {length}')
+            got_sha = hashlib.sha256(blob).hexdigest()
+            if got_sha != want_sha:
+                raise ValueError(f'mnfixes pin SHA-256 mismatch at 0x{va:x} (target 0x{target:x}): '
+                                 f'got {got_sha}, want {want_sha}')
+        verified[target] = kernel
+    return verified
+
+
+def wrap_mnfixes_body(target, text, kernel):
+    """Wrap `int nt_<target>(SeCpu *C){...}` with the live-gated nt_mnfix64.h kernel + verbatim _orig,
+    or inject a mid-function label_skip / multi_label_skip fast-path when kernel is a spec dict."""
+    if isinstance(kernel, dict):
+        mode = kernel.get('mode')
+        if mode == 'full_wrap_expr':
+            fn = nt_name(target)
+            sig = f'int {fn}(SeCpu *C){{'
+            if sig not in text:
+                raise ValueError(f'mnfixes wrapper anchor missing for 0x{target:x}: {sig}')
+            inner = f'{fn}_mforig' if f'static int {fn}_orig(' in text else f'{fn}_orig'
+            wrapped = text.replace(sig, f'static __attribute__((noinline, cold)) int {inner}(SeCpu *C){{', 1)
+            call_expr = kernel['call'].replace(f'{fn}_orig', inner)
+            wrapped += (f'\nint {fn}(SeCpu *C){{'
+                        f'int _mf=se64_mnfix_mode_c64(C);'
+                        f'if(__builtin_expect(_mf!=0,0)){{'
+                        f'int _mf_rc={call_expr};'
+                        f'if(__builtin_expect(_mf_rc>=0,1))return _mf_rc;'
+                        f'}}return {inner}(C);}}')
+            return wrapped
+        if mode == 'label_skip':
+            sites = (kernel,)
+        elif mode == 'multi_label_skip':
+            sites = kernel['sites']
+        else:
+            raise ValueError(f'mnfixes unknown mode for 0x{target:x}: {mode!r}')
+        out = text
+        for site in sites:
+            lbl = f'L_{site["label_pc"]:x}:;'
+            skip = f'L_{site["skip_pc"]:x}:;'
+            if out.count(lbl) != 1 or out.count(skip) != 1:
+                raise ValueError(f'mnfixes label_skip anchor missing for 0x{target:x}: {lbl} / {skip}')
+            out = out.replace(lbl, lbl + '\n' + site['inject'], 1)
+        return out
+    fn = nt_name(target)
+    sig = f'int {fn}(SeCpu *C){{'
+    if sig not in text:
+        raise ValueError(f'mnfixes wrapper anchor missing for 0x{target:x}: {sig}')
+    inner = f'{fn}_mforig' if f'static int {fn}_orig(' in text else f'{fn}_orig'
+    wrapped = text.replace(sig, f'static __attribute__((noinline, cold)) int {inner}(SeCpu *C){{', 1)
+    wrapped += (f'\nint {fn}(SeCpu *C){{'
+                f'int _mf=se64_mnfix_mode_c64(C);'
+                f'if(__builtin_expect(_mf!=0,0)){{'
+                f'int _mf_rc={kernel}(C,_mf);'
+                f'if(__builtin_expect(_mf_rc>=0,1))return _mf_rc;'
+                f'}}return {inner}(C);}}')
+    return wrapped
 
 
 def verify_engfixes_image(reader):
@@ -4185,6 +5292,21 @@ def _emit_extra_image(an, args, out, ctx, keep=None):
     else:
         texts, callees_all, extras_all = an['texts'], an['callees_all'], an['extras_all']
         final = list(keep)
+    mnfixes_wrapped = []
+    if getattr(args, 'mnfixes', False):
+        try:
+            mf = verify_mnfixes_image(spec['name'], an['view'].read)
+        except ValueError as e:
+            raise SystemExit(f'native_tier64: {e}')
+        for mf_t, kernel in sorted(mf.items()):
+            if mf_t not in final:
+                raise SystemExit(f'native_tier64: --mnfixes target 0x{mf_t:x} not emitted for {spec["name"]}')
+            texts[mf_t] = wrap_mnfixes_body(mf_t, texts[mf_t], kernel)
+            ext = [h for h in extras_all[mf_t].split(',') if h]
+            if 'nt_mnfix64.h' not in ext:
+                ext.append('nt_mnfix64.h')
+            extras_all[mf_t] = ','.join(ext)
+            mnfixes_wrapped.append(f'0x{mf_t:x}')
     units, cur, cur_n = [], [], 0
     for t in final:
         cur.append(t)
@@ -4257,6 +5379,8 @@ def _emit_extra_image(an, args, out, ctx, keep=None):
            'instructions_emitted': sum(sizes[t] for t in final), 'units': len(names),
            'ineligible': an['reasons'].most_common(), 'emit_fail': [],
            'lo': hex(min(final)), 'hi': hex(max(final) + 1), 'emitted_list': sorted(final)}
+    if mnfixes_wrapped:
+        rep['mnfixes'] = mnfixes_wrapped
     if keep is not None:
         rep['subset'] = {'kept': len(final), 'full_eligible': len(an['eligible']),
                          'dropped': len(an['eligible']) - len(final)}
@@ -4542,6 +5666,9 @@ def generate(args):
     if getattr(args, 'switch_relax', False) and not G['switch_heuristic']:
         raise SystemExit('native_tier64: --switch-relax requires --switch-heuristic')
     G['switch_lea_base'] = bool(getattr(args, 'switch_lea_base', False)) and G['switch_heuristic']
+    G['switch_two_level'] = bool(getattr(args, 'switch_two_level', False)) and G['switch_heuristic']
+    G['two_level_exclude'] = (frozenset(int(t, 16) for t in Path(args.switch_two_level_exclude).read_text().split())
+                              if getattr(args, 'switch_two_level_exclude', None) else frozenset())
     if getattr(args, 'switch_lea_base', False) and not G['switch_heuristic']:
         raise SystemExit('native_tier64: --switch-lea-base requires --switch-heuristic')
     G['flags_passthrough'] = bool(getattr(args, 'flags_passthrough', False))
@@ -4595,6 +5722,63 @@ def generate(args):
             seen.update(seeds)
             leaf_added.extend(seeds)
             todo = todo + seeds
+        if G['leaf_targets'] and getattr(args, 'lea_code_pointers', False):
+            # --lea-code-pointers (Odin 3 ntdiag census 2026-11-24, Whiterun: 72 % of the top JobThread burst
+            # fixes were leaf functions with NO pointer in .rdata/.data - job/callback functions whose address is
+            # formed in code by a RIP-relative LEA and stored into a job record at run time). Every
+            # `lea r64, [rip+disp32]` (REX.W 48/4C, 8D, ModRM mod=00 rm=101) in .text whose target passes the SAME
+            # plausibility filter as --data-code-pointers seeds the leaf fixpoint. The byte scan may also hit
+            # non-instruction offsets; a false candidate is harmless for the same reason as above (an NT entry
+            # is only entered on a control transfer to exactly that address) and an unliftable one is dropped.
+            import re as _re, struct as _st
+            lseeds = set()
+            G['lea_pad'] = 0
+            for sec in im.pe.sections:
+                if not sec.Name.rstrip(b'\0').startswith(b'.text'):
+                    continue
+                d = sec.get_data()
+                sva = im.base + sec.VirtualAddress
+                for m in _re.finditer(rb'[\x48\x4c]\x8d[\x05\x0d\x15\x1d\x25\x2d\x35\x3d]', d):
+                    off = m.start()
+                    if off + 7 > len(d):
+                        continue
+                    v = sva + off + 7 + _st.unpack_from('<i', d, off + 3)[0]
+                    if not (text_lo <= v < text_hi) or v in seen or v in lseeds or v in chained or _in_pdata(v):
+                        continue
+                    if not (v & 15):
+                        lseeds.add(v)
+                        continue
+                    try:
+                        prev = im.read(v - 1, 1)[0]
+                    except ValueError:
+                        continue
+                    if prev in (0xCC, 0xC3):
+                        lseeds.add(v)
+                        G['lea_pad'] += 1
+            lseeds = sorted(lseeds)
+            G['lea_seeds'] = len(lseeds)
+            seen.update(lseeds)
+            leaf_added.extend(lseeds)
+            todo = todo + lseeds
+        if G['leaf_targets'] and getattr(args, 'extra_seeds', None):
+            # --extra-seeds FILE: whitespace-separated hex VAs that a device census (se64.ntdiag `ntdtf` keys)
+            # OBSERVED as dispatcher targets leaving NT, e.g. switch cases of an unproven two-level MSVC table
+            # (0x1401d31f9 in 0x1401d31c0). Observed control-transfer targets ARE code starts, so the alignment/
+            # padding filter is not applied; the structural rules stay (in .text, outside .pdata, not chained).
+            xs, xskip = [], 0
+            for tok in Path(args.extra_seeds).read_text().split():
+                v = int(tok, 16)
+                if not (text_lo <= v < text_hi) or v in chained or _in_pdata(v):
+                    xskip += 1
+                    continue
+                if v in seen:
+                    continue
+                seen.add(v)
+                xs.append(v)
+            xs.sort()
+            G['extra_seeds'], G['extra_seeds_skipped'] = len(xs), xskip
+            leaf_added.extend(xs)
+            todo = todo + xs
         while todo:
             found_all = set()
             for res in pool.imap_unordered(_analyse_one, todo, chunksize=32):
@@ -4645,6 +5829,17 @@ def generate(args):
         engfixes_verified = verify_engfixes_image(im.read)
         for ef_t in engfixes_verified:
             inl_summ.pop(ef_t, None)
+    mnfixes_main = {}
+    if getattr(args, 'mnfixes', False):
+        try:
+            mnfixes_main = verify_mnfixes_image(None, im.read)
+        except ValueError as e:
+            raise SystemExit(f'native_tier64: {e}')
+        clash = sorted(set(mnfixes_main) & (set(engfixes_verified) | set(CTDFIXES_SPECS)))
+        if clash:
+            raise SystemExit('native_tier64: --mnfixes target collision: ' + ', '.join(hex(x) for x in clash))
+        for mf_t in mnfixes_main:
+            inl_summ.pop(mf_t, None)
     ctdfixes_pins = 0
     if getattr(args, 'ctdfixes', False):
         try:
@@ -4691,6 +5886,16 @@ def generate(args):
                     prev_ext.append(hdr)
                 extras_all[ef_t] = ','.join(prev_ext)
                 engfixes_wrapped.append(f'0x{ef_t:x}')
+    mnfixes_main_wrapped = []
+    for mf_t, kernel in sorted(mnfixes_main.items()):
+        if mf_t not in texts:
+            raise SystemExit(f'native_tier64: --mnfixes target 0x{mf_t:x} not emitted')
+        texts[mf_t] = wrap_mnfixes_body(mf_t, texts[mf_t], kernel)
+        ext = [h for h in extras_all[mf_t].split(',') if h]
+        if 'nt_mnfix64.h' not in ext:
+            ext.append('nt_mnfix64.h')
+        extras_all[mf_t] = ','.join(ext)
+        mnfixes_main_wrapped.append(f'0x{mf_t:x}')
     ctdfixes_applied = []
     if getattr(args, 'ctdfixes', False):
         for t, spec in sorted(CTDFIXES_SPECS.items()):
@@ -4822,6 +6027,8 @@ def generate(args):
     if getattr(args, 'leaf_targets', False):
         report['leaf_targets'] = {'added': G.get('leaf_added', 0), 'rounds': G.get('leaf_rounds', 0), 'data_seeds': G.get('data_seeds', 0),
                                   'data_seeds_pad': G.get('dcp_pad', 0),
+                                  **({'lea_seeds': G.get('lea_seeds', 0), 'lea_seeds_pad': G.get('lea_pad', 0)} if getattr(args, 'lea_code_pointers', False) else {}),
+                                  **({'extra_seeds': G.get('extra_seeds', 0), 'extra_seeds_skipped': G.get('extra_seeds_skipped', 0)} if getattr(args, 'extra_seeds', None) else {}),
                                   'eligible_leaves': sum(1 for t in eligible if t not in ends)}
     if extra_reports:
         report['extra_images'] = extra_reports
@@ -4899,6 +6106,8 @@ def generate(args):
                             'v2_sites': v2_tot[0], 'rel_units_skipped': v2_tot[1]}
     if G.get('inline_budget'):
         report['inline_leaves'] = {'budget': G['inline_budget'], 'leaves': len(inl_summ), 'sites': inl_sites}
+    if mnfixes_main_wrapped:
+        report['mnfixes_main'] = mnfixes_main_wrapped
     if engfixes_verified:
         report['engfixes'] = {'verified': len(engfixes_verified), 'wrapped': engfixes_wrapped}
     if getattr(args, 'ctdfixes', False):

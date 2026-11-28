@@ -41,7 +41,10 @@ def header_bytes64(root, hwmem=False):
 
 def driver64(text):
  if '#include "managed_identity64.h"' in text:raise ValueError('driver already configured')
- text='#include "managed_identity64.h"\n'+text
+ # R21 ptrfast2: never in front of the gatebr header - runtime.h (via managed_identity64.h) must be parsed
+ # AFTER region_gates64.h's reader redirect, else driver se_ptr keeps the real bionic rwlock pair.
+ gate=re.match(r'#include "region_gates64\.h"[^\n]*\n',text)
+ text=(text[:gate.end()]+'#include "managed_identity64.h"\n'+text[gate.end():]) if gate else '#include "managed_identity64.h"\n'+text
  text=replace_once(text,'int main(int argc,char **argv){',HW_REPORT64+'int main(int argc,char **argv){')
  text=replace_once(text,'int main(int argc,char **argv){','''int main(int argc,char **argv){
     const char*identity_mode=getenv("SE64_MANAGED_IDENTITY");

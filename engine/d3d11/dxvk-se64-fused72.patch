@@ -1,0 +1,208 @@
+--- a/src/d3d11/d3d11_context_imm.h
++++ b/src/d3d11/d3d11_context_imm.h
+@@ -123,6 +123,25 @@
+             void                      (*pfnCallback)(void*, uint64_t),
+             void*                       pUser,
+             uint64_t                    Token);
++
++    /* SE64 Wave 72: fused IB+VB0+DrawIndexed under 1 lock + 1 EmitCs */
++    void Se64IbVb0DrawIndexed(
++            uint32_t                    Flags,
++            D3D11Buffer*                pIb,
++            DXGI_FORMAT                 IbFormat,
++            UINT                        IbOffset,
++            D3D11Buffer*                pVb0,
++            UINT                        Vb0Stride,
++            UINT                        Vb0Offset,
++            UINT                        IndexCount,
++            UINT                        StartIndexLocation,
++            INT                         BaseVertexLocation);
++
++    /* SE64 Wave 72: fused WRITE_DISCARD CB upload under 1 lock, zero Unmap */
++    int Se64UploadCb(
++            D3D11Buffer*                pBuffer,
++      const void*                       pSrc,
++            uint32_t                    Bytes);
+     
+   private:
+     
+--- a/src/d3d11/d3d11_context_imm.cpp
++++ b/src/d3d11/d3d11_context_imm.cpp
+@@ -557,6 +557,132 @@
+     FlushCsChunk();
+   }
+   
++
++  void D3D11ImmediateContext::Se64IbVb0DrawIndexed(
++          uint32_t                    Flags,
++          D3D11Buffer*                pIb,
++          DXGI_FORMAT                 IbFormat,
++          UINT                        IbOffset,
++          D3D11Buffer*                pVb0,
++          UINT                        Vb0Stride,
++          UINT                        Vb0Offset,
++          UINT                        IndexCount,
++          UINT                        StartIndexLocation,
++          INT                         BaseVertexLocation) {
++    D3D10DeviceLock lock = LockContext();
++
++    bool bindIb = false;
++    DxvkBufferSlice ibSlice;
++    VkIndexType ibType = VK_INDEX_TYPE_UINT16;
++    if (Flags & 1u) {
++      bool upd = m_state.ia.indexBuffer.buffer != pIb;
++      if (upd)
++        m_state.ia.indexBuffer.buffer = pIb;
++      upd |= m_state.ia.indexBuffer.offset != IbOffset
++          || m_state.ia.indexBuffer.format != IbFormat;
++      if (upd) {
++        m_state.ia.indexBuffer.offset = IbOffset;
++        m_state.ia.indexBuffer.format = IbFormat;
++        ibType = IbFormat == DXGI_FORMAT_R16_UINT
++          ? VK_INDEX_TYPE_UINT16
++          : VK_INDEX_TYPE_UINT32;
++        if (pIb != nullptr)
++          ibSlice = pIb->GetBufferSlice(IbOffset);
++        bindIb = true;
++      }
++    }
++
++    bool bindVb = false;
++    DxvkBufferSlice vbSlice;
++    if (Flags & 2u) {
++      bool upd = m_state.ia.vertexBuffers[0].buffer != pVb0;
++      if (upd)
++        m_state.ia.vertexBuffers[0].buffer = pVb0;
++      upd |= m_state.ia.vertexBuffers[0].offset != Vb0Offset
++          || m_state.ia.vertexBuffers[0].stride != Vb0Stride;
++      if (upd) {
++        m_state.ia.vertexBuffers[0].offset = Vb0Offset;
++        m_state.ia.vertexBuffers[0].stride = Vb0Stride;
++        if (pVb0 != nullptr)
++          vbSlice = pVb0->GetBufferSlice(Vb0Offset);
++        bindVb = true;
++      }
++    }
++
++    if (bindIb && bindVb) {
++      EmitCs([
++        cIbSlice  = std::move(ibSlice),
++        cIbType   = ibType,
++        cVbSlice  = std::move(vbSlice),
++        cVbStride = Vb0Stride,
++        cIdxCount = IndexCount,
++        cStartIdx = StartIndexLocation,
++        cBaseVtx  = BaseVertexLocation
++      ] (DxvkContext* ctx) {
++        ctx->bindIndexBuffer(cIbSlice, cIbType);
++        ctx->bindVertexBuffer(0, cVbSlice, cVbStride);
++        ctx->drawIndexed(cIdxCount, 1, cStartIdx, cBaseVtx, 0);
++      });
++    } else if (bindVb) {
++      EmitCs([
++        cVbSlice  = std::move(vbSlice),
++        cVbStride = Vb0Stride,
++        cIdxCount = IndexCount,
++        cStartIdx = StartIndexLocation,
++        cBaseVtx  = BaseVertexLocation
++      ] (DxvkContext* ctx) {
++        ctx->bindVertexBuffer(0, cVbSlice, cVbStride);
++        ctx->drawIndexed(cIdxCount, 1, cStartIdx, cBaseVtx, 0);
++      });
++    } else if (bindIb) {
++      EmitCs([
++        cIbSlice  = std::move(ibSlice),
++        cIbType   = ibType,
++        cIdxCount = IndexCount,
++        cStartIdx = StartIndexLocation,
++        cBaseVtx  = BaseVertexLocation
++      ] (DxvkContext* ctx) {
++        ctx->bindIndexBuffer(cIbSlice, cIbType);
++        ctx->drawIndexed(cIdxCount, 1, cStartIdx, cBaseVtx, 0);
++      });
++    } else {
++      EmitCs([
++        cIdxCount = IndexCount,
++        cStartIdx = StartIndexLocation,
++        cBaseVtx  = BaseVertexLocation
++      ] (DxvkContext* ctx) {
++        ctx->drawIndexed(cIdxCount, 1, cStartIdx, cBaseVtx, 0);
++      });
++    }
++  }
++
++
++  int D3D11ImmediateContext::Se64UploadCb(
++          D3D11Buffer*                pBuffer,
++    const void*                       pSrc,
++          uint32_t                    Bytes) {
++    if (unlikely(!pBuffer || pBuffer->GetMapMode() == D3D11_COMMON_BUFFER_MAP_MODE_NONE))
++      return -1;
++
++    D3D10DeviceLock lock = LockContext();
++    auto physSlice = pBuffer->DiscardSlice();
++    if (unlikely(!physSlice.mapPtr))
++      return -1;
++
++    if (pSrc)
++      std::memcpy(physSlice.mapPtr, pSrc, Bytes);
++    else
++      std::memset(physSlice.mapPtr, 0, Bytes);
++
++    EmitCs([
++      cBuffer      = pBuffer->GetBuffer(),
++      cBufferSlice = physSlice
++    ] (DxvkContext* ctx) {
++      ctx->invalidateBuffer(cBuffer, cBufferSlice);
++    });
++    return 0;
++  }
++
+   
+   void D3D11ImmediateContext::SynchronizeDevice() {
+     m_device->waitForIdle();
+--- a/src/d3d11/d3d11_main.cpp
++++ b/src/d3d11/d3d11_main.cpp
+@@ -35,6 +35,42 @@
+     return 0;
+   }
+ 
++
++  DLLEXPORT int se64_dxvk_ib_vb0_draw_indexed64(
++          ID3D11DeviceContext*  pContext,
++          uint32_t              Flags,
++          ID3D11Buffer*         pIb,
++          DXGI_FORMAT           IbFormat,
++          UINT                  IbOffset,
++          ID3D11Buffer*         pVb0,
++          UINT                  Vb0Stride,
++          UINT                  Vb0Offset,
++          UINT                  IndexCount,
++          UINT                  StartIndexLocation,
++          INT                   BaseVertexLocation) {
++    if (unlikely(!pContext || pContext->GetType() != D3D11_DEVICE_CONTEXT_IMMEDIATE))
++      return -1;
++    static_cast<D3D11ImmediateContext*>(pContext)->Se64IbVb0DrawIndexed(
++      Flags,
++      static_cast<D3D11Buffer*>(pIb), IbFormat, IbOffset,
++      static_cast<D3D11Buffer*>(pVb0), Vb0Stride, Vb0Offset,
++      IndexCount, StartIndexLocation, BaseVertexLocation);
++    return 0;
++  }
++
++
++  DLLEXPORT int se64_dxvk_upload_cb64(
++          ID3D11DeviceContext*  pContext,
++          ID3D11Buffer*         pBuffer,
++    const void*                 pSrc,
++          uint32_t              Bytes) {
++    if (unlikely(!pContext || !pBuffer || pContext->GetType() != D3D11_DEVICE_CONTEXT_IMMEDIATE))
++      return -1;
++    return static_cast<D3D11ImmediateContext*>(pContext)->Se64UploadCb(
++      static_cast<D3D11Buffer*>(pBuffer), pSrc, Bytes);
++  }
++
++
+   DLLEXPORT HRESULT __stdcall D3D11CoreCreateDevice(
+           IDXGIFactory*       pFactory,
+           IDXGIAdapter*       pAdapter,

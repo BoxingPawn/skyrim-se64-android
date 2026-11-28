@@ -27,11 +27,16 @@
 #ifndef SE64_NT_TURNFREE_BLOCK64_H
 #define SE64_NT_TURNFREE_BLOCK64_H
 #include "nt_turnfree_ctx64.h"
+#if defined(__aarch64__) && defined(SE64_MANAGED_BACKING64) && defined(SE64_POSTPREFIX_SWAP_DEFAULT) && !defined(SE64_NO_LOCAL_EXEC_TLS)
+#define SE64_NT_TF_TLS_LE64 __attribute__((tls_model("local-exec")))
+#else
+#define SE64_NT_TF_TLS_LE64
+#endif
 /* NT activation depth on this host thread (se64_nt_try64 brackets f(c) with it). */
-__attribute__((weak)) _Thread_local unsigned se64_nt_active64;
+__attribute__((weak)) _Thread_local unsigned se64_nt_active64 SE64_NT_TF_TLS_LE64;
 /* Guest call-out depth (se64_nt_callout_enter64/leave64; was a static of nt_driver64.h -
  * shared now so wrapper fragments and the harness see the same counter). */
-__attribute__((weak)) _Thread_local unsigned se64_nt_callout_nest64;
+__attribute__((weak)) _Thread_local unsigned se64_nt_callout_nest64 SE64_NT_TF_TLS_LE64;
 /* Bound by the driver at parallel arming to its turn impls (se64_nt_turn_release_fn64 /
  * se64_nt_turn_acquire_fn64, injected by nt_driver_patch64.py); the harness binds its own.
  * Invariant: flag == 1 => both bound (arming binds them BEFORE the release store of the

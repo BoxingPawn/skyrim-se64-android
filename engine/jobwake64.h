@@ -159,6 +159,7 @@ static inline void se64_jobwake_dump_all64(FILE *f, unsigned period_s) {
     se64_jobwake_dump64(f, period_s);
     if (__atomic_load_n(&se64_jobwake_diag64, __ATOMIC_RELAXED) == 2) se64_jobwake2_dump64(f, period_s);
     se64_jobspin_stats_line64(f);
+    se64_jp_stats_line64(f); /* R21 jobpath */
 }
 /* driver poll (5 s): <run dir>/se64.jobwake, run dir from SE64_LIVECTL_FILE / _ALT (like se64.mainaff) */
 /* R21 se64-opus-wfsoex1: token `wfsoex` = non-alertable WaitForSingleObjectEx takes the
@@ -277,6 +278,7 @@ static inline void se64_jobwake_apply_text64(const char *text) {
     if (__atomic_exchange_n(&se64_jobwake_stt64, st, __ATOMIC_RELAXED) != st)
         fprintf(stderr, "nt64 control jobwake stt=%d\n", st);
     se64_jobspin_apply_text64(text);
+    se64_jp_apply_text64(text); /* R21 jobpath: jpsem / jpwait[=us] */
     se64_jobwake_parse64(text, &sp, &dg);
     unsigned osp = __atomic_exchange_n(&se64_jobwake_spin_us64, sp, __ATOMIC_RELAXED);
     int odg = __atomic_exchange_n(&se64_jobwake_diag64, dg, __ATOMIC_RELAXED);
@@ -302,11 +304,13 @@ static void se64_jobwake_poll64(void) {
                    __atomic_load_n(&se64_jobwake_spin_us64, __ATOMIC_RELAXED) || se64_jobwake_diag_on64() ||
                    __atomic_load_n(&se64_jobwake_wfsoex64, __ATOMIC_RELAXED) ||
                    __atomic_load_n(&se64_jobwake_stt64, __ATOMIC_RELAXED) ||
+                   se64_jp_nondefault64() ||
                    __atomic_load_n(&se64_jobwake_limsleep64, __ATOMIC_RELAXED) != se64_limsleep_default64() ||
                    __atomic_load_n(&se64_jobspin_max_us64, __ATOMIC_RELAXED) != se64_jobspin_env_default64()))
         se64_jobwake_apply_text64("");
     se64_loadcap_poll64(); /* R21 loadfast1: <run dir>/se64.loadcap, same 5 s cadence */
     if (se64_jobwake_diag_on64()) { if (++ticks % 12 == 0) se64_jobwake_dump_all64(stderr, 60); }
+    else if (se64_jp_any_on64()) { if (++ticks % 12 == 0) se64_jp_stats_line64(stderr); } /* R21 jobpath */
     else ticks = 0;
 }
 #endif

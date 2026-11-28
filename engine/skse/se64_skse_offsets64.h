@@ -57,6 +57,31 @@ extern "C" {
 #define SE64_SKSE_VA_CONTROL_MAP             UINT64_C(0x1430fee10) /* ControlMap* singleton */
 #define SE64_SKSE_VA_USER_EVENTS             UINT64_C(0x14315e040) /* UserEvents* singleton */
 #define SE64_SKSE_VA_TES_DATA_HANDLER        UINT64_C(0x1420f7720) /* TESDataHandler* singleton */
+#define SE64_SKSE_VA_PLAYER_CAMERA           UINT64_C(0x1430febf8) /* PlayerCamera* singleton (GOG 1.6.1179.0) */
+#define SE64_SKSE_VA_MENU_TOPIC_MANAGER      UINT64_C(0x143138b78) /* MenuTopicManager* singleton (GOG 1.6.1179.0) */
+#define SE64_SKSE_VA_PLAYERCAM_FORCE_1ST     UINT64_C(0x1408e5330) /* void(PlayerCamera*) */
+#define SE64_SKSE_VA_PLAYERCAM_FORCE_3RD     UINT64_C(0x1408e5490) /* void(PlayerCamera*) */
+#define SE64_SKSE_VTBL_PLAYER_CAMERA         UINT64_C(0x1418f0628)
+#define SE64_SKSE_VTBL_MENU_TOPIC_MANAGER    UINT64_C(0x141885420)
+#define SE64_SKSE_VTBL_TESOBJECTARMA         UINT64_C(0x14179d7c8)
+#define SE64_SKSE_OFF_PCAM_CUR_STATE         UINT64_C(0x0028)      /* BSTSmartPointer<TESCameraState> */
+#define SE64_SKSE_OFF_PCAM_STATES            UINT64_C(0x00b8)      /* TESCameraState* cameraStates[13] (0=1st, 9=3rd) */
+#define SE64_SKSE_OFF_PCAM_WORLD_FOV         UINT64_C(0x013c)      /* float worldFOV */
+#define SE64_SKSE_OFF_PCAM_1ST_FOV           UINT64_C(0x0140)      /* float firstPersonFOV */
+#define SE64_SKSE_OFF_PCAM_POS               UINT64_C(0x0144)      /* float pos[3] */
+#define SE64_SKSE_OFF_TPS_SHOULDER_EXP       UINT64_C(0x005c)      /* NiPoint3 posOffsetExpected */
+#define SE64_SKSE_OFF_TPS_SHOULDER_ACT       UINT64_C(0x0068)      /* NiPoint3 posOffsetActual */
+#define SE64_SKSE_OFF_TPS_FREE_ROT           UINT64_C(0x00d4)      /* NiPoint2 freeRotation */
+#define SE64_SKSE_OFF_TPS_FREE_ROT_EN        UINT64_C(0x00e0)      /* uint8_t freeRotationEnabled */
+#define SE64_SKSE_OFF_MTM_SPEAKER            UINT64_C(0x0068)      /* ObjectRefHandle speaker */
+#define SE64_SKSE_OFF_MTM_LAST_SPEAKER       UINT64_C(0x006c)      /* ObjectRefHandle lastSpeaker */
+#define SE64_SKSE_OFF_ACTOR_BOOLBITS         UINT64_C(0x00cc)      /* uint32_t bit3 (0x8) = headTracking */
+#define SE64_SKSE_OFF_DH_FORMA_ARMA          UINT64_C(0x09a0)      /* TESDataHandler::formArrays[102] (kARMA) */
+#define SE64_SKSE_OFF_ARMA_BIPED_MASK        UINT64_C(0x0038)      /* uint32_t BGSBipedObjectForm::bipedModelFlags */
+#define SE64_SKSE_OFF_ARMA_MOD2              UINT64_C(0x0058)      /* BSFixedString 3rd-person Male */
+#define SE64_SKSE_OFF_ARMA_MOD3              UINT64_C(0x0090)      /* BSFixedString 3rd-person Female */
+#define SE64_SKSE_OFF_ARMA_MOD4              UINT64_C(0x00c8)      /* BSFixedString 1st-person Male */
+#define SE64_SKSE_OFF_ARMA_MOD5              UINT64_C(0x0100)      /* BSFixedString 1st-person Female */
 
 /* ==============================================================================================
  * 3. Verified GOG 1.6.1179.0 Functions & VTables (ImageBase 0x140000000)

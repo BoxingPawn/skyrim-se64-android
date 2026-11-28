@@ -536,6 +536,7 @@ public final class Se64ModpackAudit {
                 || "physiquewheel.dll".equals(low)
                 || "prioritymod.dll".equals(low)
                 || "mediakeysfix.dll".equals(low)
+                || "alternateconversationcamera.dll".equals(low)
                 || "crashlogger.dll".equals(low)
                 || "msdia140.dll".equals(low);
     }
@@ -569,7 +570,8 @@ public final class Se64ModpackAudit {
                 if (thisOk) allNeedMissing = false;
             }
             anyMissingOnAll = allNeedMissing;
-        } else if ((fnLow.contains("cutting room floor") || fnLow.contains("alternate start"))
+        } else if ((fnLow.contains("cutting room floor") || fnLow.contains("alternate start")
+                || fnLow.contains("open cities"))
                 && !availableMasters.contains("unofficial skyrim special edition patch.esp")) {
             it.missingMasters.add("Unofficial Skyrim Special Edition Patch.esp");
             anyMissingOnAll = true;
@@ -744,6 +746,9 @@ public final class Se64ModpackAudit {
         }
         if (fnLow.contains("cbbe 3ba") || fnLow.contains("physiques of skyrim")) {
             notes.add("CBPC + FSMP/SMP-Physik nativ in SE64-SKSE64 aktiv (BodySlide optional)");
+        }
+        if (fnLow.contains("open cities")) {
+            notes.add("Sp\u00E4t laden (vor Alternate Start); BSAs nicht entpacken");
         }
         if (!it.missingMasters.isEmpty()) {
             notes.add("Optionale FOMOD-Patches (" + joinCommaLimit(it.missingMasters, 2) + ") weglassen");

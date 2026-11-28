@@ -105,7 +105,11 @@ typedef void (*SeMemoryObserver64)(SeCpu *,uint64_t,size_t,int,const uint8_t *);
 typedef void (*SeInstructionObserver64)(SeCpu *,uint64_t);
 #define SE_SHADOW_CONTEXT_MAGIC64 UINT64_C(0x5345363453484457)
 typedef struct {uint64_t magic;void*original;SeMemoryObserver64 observer;SeInstructionObserver64 trace;void*observer_state;SeCpu*owner;} SeShadowPlatform64;
+#if defined(__aarch64__) && defined(SE64_MANAGED_BACKING64) && defined(SE64_POSTPREFIX_SWAP_DEFAULT) && !defined(SE64_NO_LOCAL_EXEC_TLS)
+static __thread SeShadowPlatform64 *se_shadow_active64 __attribute__((tls_model("local-exec")));
+#else
 static __thread SeShadowPlatform64 *se_shadow_active64;
+#endif
 SE_MEMORY_INLINE64 SeShadowPlatform64 *se_shadow_platform64(SeCpu*c){SeShadowPlatform64*s=(SeShadowPlatform64*)c->platform_context;if(s&&s->magic==SE_SHADOW_CONTEXT_MAGIC64)return s;s=se_shadow_active64;return s&&s->owner==c?s:NULL;}
 static inline void *se_platform_context64(SeCpu*c){SeShadowPlatform64*s=se_shadow_platform64(c);return s?s->original:c->platform_context;}
 SE_MEMORY_INLINE64 void se_memory_observe64(SeCpu*c,uint64_t a,size_t n,int w,const uint8_t*p){SeShadowPlatform64*s=se_shadow_platform64(c);if(s&&s->observer)s->observer(c,a,n,w,p);}
@@ -181,6 +185,10 @@ static inline uint64_t se_mask(unsigned n) {
 }
 /* Last matching region index per host thread: a pure lookup cache outside SeCpu (regions never overlap). */
 static __thread size_t se_region_hint; /* __thread: also valid in the C++ bridge */
+/* Direct-mapped 256-slot 64KiB-page region hint cache (512B TLS): eliminates O(N) linear scan ping-pong
+ * in se_ptr when c->region_gate != NULL (parallel NT) across stack/heap/BSS/mod regions. Every slot holds
+ * only a descriptor index verified live against c->regions[i] under c->region_gate (same law as se_region_hint). */
+static __thread uint16_t se_region_h64[256];
 
 /* Opt-in managed-heap accelerator. Cache only descriptor INDICES: bounds,
  * backing, permissions, current count and observer policy remain live reads.
@@ -243,6 +251,20 @@ SE_MEMORY_INLINE64 uint8_t *se_ptr(SeCpu *c, uint64_t addr, size_t n, int write)
         if (addr>=r->base && n<=r->size && addr-r->base<=r->size-n && (!write || r->writable))
             {uint8_t*p=r->data+(addr-r->base);se_memory_observe64(c,addr,n,write,p);if(c->region_gate)pthread_rwlock_unlock(c->region_gate);return p;}
     }
+    const unsigned hk=(unsigned)(((addr>>16)*UINT64_C(0x9e3779b97f4a7c15))>>56);
+    {
+        const size_t hi=(size_t)se_region_h64[hk];
+        if (hi<count) {
+            SeRegion *r=&c->regions[hi];
+            if (addr>=r->base && n<=r->size && addr-r->base<=r->size-n && (!write || r->writable)) {
+                se_region_hint=hi;
+                uint8_t*p=r->data+(addr-r->base);
+                se_memory_observe64(c,addr,n,write,p);
+                if(c->region_gate)pthread_rwlock_unlock(c->region_gate);
+                return p;
+            }
+        }
+    }
 #ifdef SE64_REGION_INDEX
     int cached=se_region_index_active64(c,n);
     if(cached){
@@ -253,6 +275,7 @@ SE_MEMORY_INLINE64 uint8_t *se_ptr(SeCpu *c, uint64_t addr, size_t n, int write)
             SeRegion*r=&c->regions[i];
             if(addr>=r->base&&n<=r->size&&addr-r->base<=r->size-n&&(!write||r->writable)){
                 se_region_hint=i;
+                if(i<UINT16_MAX)se_region_h64[hk]=(uint16_t)i;
                 uint8_t*p=r->data+(addr-r->base);
                 se_memory_observe64(c,addr,n,write,p);
                 return p;
@@ -264,6 +287,7 @@ SE_MEMORY_INLINE64 uint8_t *se_ptr(SeCpu *c, uint64_t addr, size_t n, int write)
         SeRegion *r=&c->regions[i];
         if (addr>=r->base && n<=r->size && addr-r->base<=r->size-n && (!write || r->writable))
             { se_region_hint=i;
+                if(i<UINT16_MAX)se_region_h64[hk]=(uint16_t)i;
 #ifdef SE64_REGION_INDEX
                 if(cached){SeRegionIndex64*m=se_region_index64;m->index[(unsigned)(((addr>>12)*UINT64_C(0x9e3779b97f4a7c15))>>56)]=i;}
 #endif

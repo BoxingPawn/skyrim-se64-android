@@ -39,6 +39,7 @@ static_assert(SE_D3D11_MAP_CHUNK_PIECE==SE_D3D11_GUEST_IDENTITY_MAP_MAX_BYTES,"a
 #include "frame_capture.hpp"
 #include "offscreen_swapchain.hpp"
 #include "gputime64.hpp"
+#include "dd64.h" /* R21 se64-d3ddirect */
 #ifndef SE64_D3D11_GUEST_BRIDGE_API_H
 /* Real ANativeWindow WSI registration lives in platform_se64.cpp inside the
  * native D3D11 library. The weak reference keeps the fake-provider HOST adapter
@@ -47,7 +48,15 @@ static_assert(SE_D3D11_MAP_CHUNK_PIECE==SE_D3D11_GUEST_IDENTITY_MAP_MAX_BYTES,"a
  * header was included, its strong declaration applies. */
 extern "C" void* se_d3d11_android_window_begin(uint32_t width, uint32_t height) __attribute__((weak));
 #endif
-class SeD3D11GuestBridge {
+extern "C" int se64_dxvk_ib_vb0_draw_indexed64(
+ ID3D11DeviceContext*pContext,uint32_t Flags,
+ ID3D11Buffer*pIb,DXGI_FORMAT IbFormat,UINT IbOffset,
+ ID3D11Buffer*pVb0,UINT Vb0Stride,UINT Vb0Offset,
+ UINT IndexCount,UINT StartIndexLocation,INT BaseVertexLocation) __attribute__((weak));
+extern "C" int se64_dxvk_upload_cb64(
+ ID3D11DeviceContext*pContext,ID3D11Buffer*pBuffer,
+ const void*pSrc,uint32_t Bytes) __attribute__((weak));
+class __attribute__((visibility("hidden"))) SeD3D11GuestBridge {
  struct Object {IUnknown*native=nullptr;uint32_t references=0;uint32_t bytes=0;IUnknown*parent=nullptr;unsigned role=UINT32_MAX,parent_slot=9;float min_lod=0.0f;unsigned char tf_flags=0; /* R21 d3dtf4: bit0 = a window of this buffer passed the tf eligibility (immutable D3D11_BUFFER_DESC), bit1 = WRITE_NO_OVERWRITE-legal (VB/IB geometry) */ unsigned char window_hint=0; /* R21 d3dcost1 FASTDISP: this resource's live window k+1, 0 = none (zero-init of Object{} stays "none") */ unsigned char stale_hint=0; unsigned char map_count=0; /* R21 cpumain: exact count of maps[] slots for this resource + last stale window k+1 */};
  static_assert(sizeof(Object)==40,"Object stride 40 invariant (shared with se64_present_ahb_driver64.h)");
  static_assert(offsetof(Object,native)==0,"Object::native offset 0 invariant");
@@ -58,12 +67,48 @@ class SeD3D11GuestBridge {
  // Bounded host copies for texture payloads and readback staging (fits 4096^2 RGBA8 + mips = 85.3 MiB and 8192^2 BC7 + mips).
  static constexpr uint64_t max_texture_transfer_bytes=UINT64_C(256)<<20;
  Object objects[kinds];
+ /* Wave 10: single-cacheline hot dd_serve / dd_serve_map14 gate right after objects[kinds] (preserves offset 0 ABI). */
+ uint64_t dd_ctx_guest=0;
+ uint8_t dd_cfg_static=0,dd_cfg_ok=0,dd_map_ready=0,dd_chunk_win_hint=1u,dd_dedup_on=1u,dd_batch_on=1u;
+ typedef int (*DdDxvkIbVb0DrawFn)(ID3D11DeviceContext*,uint32_t,ID3D11Buffer*,DXGI_FORMAT,UINT,ID3D11Buffer*,UINT,UINT,UINT,UINT,INT);
+ typedef int (*DdDxvkUploadCbFn)(ID3D11DeviceContext*,ID3D11Buffer*,const void*,uint32_t);
+ DdDxvkIbVb0DrawFn dd_dxvk_fused_draw=nullptr;
+ DdDxvkUploadCbFn dd_dxvk_upload_cb=nullptr;
+ /* Wave 38+49 (bfdd20+bfdd26): L1-hot direct-lane pipeline state cache (CB/Shader/Sampler/IA/RS/OM + safe PS SRV[0..15]).
+  * Invalidated on prepare_slot, Release-to-zero, dispatch_body(kind==1), ClearState, live toggle;
+  * ps_srv_valid is additionally cleared on OMSetRenderTargets (case 33), ClearRTV/ClearDSV (50/53), and tileopt hazard flush. */
+ struct DdStateCache {
+  uint32_t vs_cb_valid=0,ps_cb_valid=0,ps_smp_valid=0,vs_smp_valid=0,scalar_valid=0,ps_srv_valid=0;
+  uint32_t topo=0,ib_fmt=0,ib_off=0,vb0_stride=0,vb0_off=0,blend_mask=0,ds_ref=0;
+  uint32_t blend_factor_bits[4]{};
+  int32_t sc_rect[4]{};
+  uint32_t cb_gen=1u;
+  uint64_t vs_cb[D3D11_COMMONSHADER_CONSTANT_BUFFER_API_SLOT_COUNT]{};
+  uint64_t ps_cb[D3D11_COMMONSHADER_CONSTANT_BUFFER_API_SLOT_COUNT]{};
+  uint64_t ps_smp[D3D11_COMMONSHADER_SAMPLER_SLOT_COUNT]{};
+  uint64_t vs_smp[D3D11_COMMONSHADER_SAMPLER_SLOT_COUNT]{};
+  uint64_t ps_srv[16]{};
+  uint64_t vs_sh=0,ps_sh=0,il=0,rs=0,ib=0,vb0=0,blend=0,ds=0;
+  struct CbEntry {
+   uint32_t gen=0,resource=0,bytes=0,is_zero=0;
+   uint8_t data[640]{};
+  };
+  CbEntry cb_cache[64]{};
+  inline __attribute__((always_inline)) void invalidate_cb(unsigned resource){
+   CbEntry&e=cb_cache[resource&63u];
+   if(e.resource==(uint32_t)resource)e.gen=0u;
+  }
+  inline __attribute__((always_inline)) void invalidate(){
+   vs_cb_valid=0;ps_cb_valid=0;ps_smp_valid=0;vs_smp_valid=0;scalar_valid=0;ps_srv_valid=0;
+   if(++cb_gen==0u){cb_gen=1u;for(unsigned i=0u;i<64u;++i)cb_cache[i].gen=0u;}
+  }
+ } dd_cache{};
  /* R21 bootload: opt-in O(1) COM identity index, O(1) pin counts, O(1) free-slot cursor and O(1)
   * quarantine marks (SE64_D3D11_FAST_ADOPT=1 or run-dir switch se64.fastadopt; default OFF = 100%
   * unchanged legacy linear scan). Backward-shift open addressing guarantees zero tombstones over
   * multi-hour sessions; slot selection order and COM identity semantics match legacy bit-for-bit.
   * Sidecar AdoptMeta[] keeps Object at its ABI-frozen 40-byte stride (zero RAM when fastadopt=0). */
- static constexpr unsigned adopt_cap=65536u;
+ static constexpr unsigned adopt_cap=131072u;
  static_assert((adopt_cap&(adopt_cap-1u))==0&&adopt_cap>=kinds*2u,"power-of-two <=50% load factor");
  struct AdoptBucket {IUnknown*canon=nullptr;uint32_t slot=0;};
  struct AdoptMeta {IUnknown*canon=nullptr;uint32_t child_pins=0;unsigned char indexed=0,parent_pinned=0;};
@@ -168,24 +213,24 @@ class SeD3D11GuestBridge {
  uint64_t maps_used_mask=0; /* R21 cpumain: bit k == (maps[k].resource != nullptr) */
  bool cpumain_disabled=false;
  static bool cpumain_env_off64(){const char*e=std::getenv("SE64_BRIDGE_CPUMAIN_OFF");return (e&&e[0]=='1'&&!e[1])||se_d3d11_run_switch64("se64.cpumainoff");}
- bool cpumain_off()const{
+ inline __attribute__((always_inline)) bool cpumain_off()const{
 #ifdef SE64_BRIDGE_PTR64_H
   return cpumain_disabled||__atomic_load_n(&se_bridge_cpumain_off64,__ATOMIC_RELAXED)!=0;
 #else
   return cpumain_disabled;
 #endif
  }
- void map_slot_set(unsigned k,const Mapped&entry){
+ inline __attribute__((always_inline)) void map_slot_set(unsigned k,const Mapped&entry){
   if(maps[k].resource){const unsigned prev=maps[k].resource_slot;if(prev<kinds){if(objects[prev].map_count)--objects[prev].map_count;if(objects[prev].stale_hint==k+1)objects[prev].stale_hint=0;}}
   maps[k]=entry;
   maps_used_mask|=(UINT64_C(1)<<k);
   if(entry.resource_slot<kinds){++objects[entry.resource_slot].map_count;if(entry.stale)objects[entry.resource_slot].stale_hint=(unsigned char)(k+1);else if(objects[entry.resource_slot].stale_hint==k+1)objects[entry.resource_slot].stale_hint=0;}
  }
- void map_slot_mark_stale(unsigned k){
+ inline __attribute__((always_inline)) void map_slot_mark_stale(unsigned k){
   maps[k].stale=true;maps[k].unmapped_at=++unmap_clock;
   if(maps[k].resource_slot<kinds)objects[maps[k].resource_slot].stale_hint=(unsigned char)(k+1);
  }
- void map_slot_revive(unsigned k){
+ inline __attribute__((always_inline)) void map_slot_revive(unsigned k){
   maps[k].stale=false;maps[k].unmapped_at=0;
   if(maps[k].resource_slot<kinds&&objects[maps[k].resource_slot].stale_hint==k+1)objects[maps[k].resource_slot].stale_hint=0;
  }
@@ -199,16 +244,24 @@ class SeD3D11GuestBridge {
  /* Native tier identity windows (SE64_NT_IDENTITY_WINDOWS=1, set by the NT-armed driver before the first
   * Map): the guest receives the native mapped pointer itself, published as an identity region, so guest
   * code can store through it directly. Off (default) = the fixed guest window band, unchanged. */
- static bool identity_windows(){static int v=-1;if(v<0){const char*e=std::getenv("SE64_NT_IDENTITY_WINDOWS");v=(e&&e[0]=='1'&&!e[1])?1:0;}return v==1;}
+ __attribute__((noinline,cold)) static int identity_windows_resolve64(){
+  const char*e=std::getenv("SE64_NT_IDENTITY_WINDOWS");return (e&&e[0]=='1'&&!e[1])?1:0;
+ }
+ static inline __attribute__((always_inline)) bool identity_windows(){
+  static int v=-1;
+  int cur=__atomic_load_n(&v,__ATOMIC_RELAXED);
+  if(__builtin_expect(cur<0,0)){cur=identity_windows_resolve64();__atomic_store_n(&v,cur,__ATOMIC_RELAXED);}
+  return cur==1;
+ }
  uint64_t guest_of(unsigned k)const{return identity_windows()?(uint64_t)(uintptr_t)maps[k].data:window(k);}
  bool any_mapped()const{for(const auto&m:maps)if(m.resource&&!m.stale)return true;return false;}
  bool any_window()const{for(const auto&m:maps)if(m.resource)return true;return false;}
  int free_window()const{if(!cpumain_off()){const uint64_t f=~maps_used_mask;return f?__builtin_ctzll(f):-1;}for(unsigned k=0;k<SE_D3D11_GUEST_MAP_WINDOWS;++k)if(!maps[k].resource)return (int)k;return -1;}
  bool window_available()const{for(const auto&m:maps)if(!m.resource||m.stale)return true;return false;}
- int window_of(unsigned slot)const{
-  if(fastobj){const unsigned char hint=objects[slot].window_hint; /* d3dcost1: 0 = none */
-   if(hint&&hint<=SE_D3D11_GUEST_MAP_WINDOWS){const unsigned k=hint-1;
-    if(maps[k].resource&&!maps[k].stale&&maps[k].resource_slot==slot)return (int)k;}}
+ inline __attribute__((always_inline)) int window_of(unsigned slot)const{
+  if(__builtin_expect(fastobj,1)){const unsigned char hint=objects[slot].window_hint; /* d3dcost1: 0 = none */
+   if(__builtin_expect(hint&&hint<=SE_D3D11_GUEST_MAP_WINDOWS,1)){const unsigned k=hint-1;
+    if(__builtin_expect(maps[k].resource&&!maps[k].stale&&maps[k].resource_slot==slot,1))return (int)k;}}
   for(unsigned k=0;k<SE_D3D11_GUEST_MAP_WINDOWS;++k)if(maps[k].resource&&!maps[k].stale&&maps[k].resource_slot==slot)return (int)k;return -1;}
  /* A free window, else the least recently unmapped stale one after revoking it. */
  int reclaim_window(SeCpu*c){
@@ -383,7 +436,7 @@ class SeD3D11GuestBridge {
   dsdiag_cache.push_back(DsDiagEntry{s,eq,zpre,depth_read,{nullptr,nullptr,nullptr,nullptr}});return &dsdiag_cache.back();
  }
  ID3D11DepthStencilState*dsdiag_map(ID3D11DeviceContext*ctx,ID3D11DepthStencilState*s){
-  if(__builtin_expect(dsdiag_mode<0||!(++dsdiag_poll&((1u<<12)-1u)),0)){
+  if(__builtin_expect(dsdiag_mode<0||!(++dsdiag_poll&((1u<<19)-1u)),0)){
    const int m=se_d3d11_run_switch64("se64.dseqall")?1:se_d3d11_run_switch64("se64.dseqle")?2:se_d3d11_run_switch64("se64.dseqge")?3:0;
    if(m!=dsdiag_mode){std::fprintf(stderr,"d3d11 control dsdiag=%d (0 off 1 always 2 less_equal 3 greater_equal) rebinds=%llu states=%zu\n",m,dsdiag_rebinds,dsdiag_cache.size());dsdiag_mode=m;}}
   if(__builtin_expect(dsdiag_mode<=0||!s,1))return s;
@@ -405,7 +458,7 @@ class SeD3D11GuestBridge {
   * applies the viewport depth range differently from the fragment-shader path. Polled every 2^12 draws. */
  int nullps_mode=-1;unsigned nullps_poll=0;unsigned long long nullps_hits=0;ID3D11PixelShader*nullps_ps=nullptr;bool nullps_failed=false;
  bool nullps_pre(ID3D11DeviceContext*ctx){
-  if(__builtin_expect(nullps_mode<0||!(++nullps_poll&((1u<<12)-1u)),0)){
+  if(__builtin_expect(nullps_mode<0||!(++nullps_poll&((1u<<19)-1u)),0)){
    const int m=se_d3d11_run_switch64("se64.dsnullpsall")?2:se_d3d11_run_switch64("se64.dsnullps")?1:0;
    if(m!=nullps_mode){std::fprintf(stderr,"d3d11 control dsnullps=%d (0 off 1 reduced-depth-range 2 all) hits=%llu\n",m,nullps_hits);nullps_mode=m;}}
   if(__builtin_expect(nullps_mode<=0||nullps_failed,1))return false;
@@ -662,7 +715,7 @@ class SeD3D11GuestBridge {
   if(e<-13)return std::nearbyint(f*16777216.0f)/16777216.0f; /* fp16 subnormal quantum 2^-24 */
   const float q=std::ldexp(1.0f,e-11);return std::nearbyint(f/q)*q;}
  void vp16_apply(D3D11_VIEWPORT*v,uint32_t count){
-  if(__builtin_expect(vp16_mode<0||!(++vp16_poll&((1u<<10)-1u)),0)){const int m=(se_d3d11_run_switch64("se64.vpdepth16")?1:0)|(se_d3d11_run_switch64("se64.vpdepth1")?2:0);
+  if(__builtin_expect(vp16_mode<0||!(++vp16_poll&((1u<<17)-1u)),0)){const int m=(se_d3d11_run_switch64("se64.vpdepth16")?1:0)|(se_d3d11_run_switch64("se64.vpdepth1")?2:0);
    if(m!=vp16_mode){std::fprintf(stderr,"d3d11 control vpdepth16=%d vpdepth1=%d hits=%llu\n",m&1,(m>>1)&1,vp16_hits);vp16_mode=m;}}
   if(__builtin_expect(vp16_mode<=0,1))return;
   /* dsdiag 5 (se64.vpdepth1): exterior world passes use viewport depth 0..0.999998 (frame 31954: 947 EQUAL colour draws incl. the
@@ -683,7 +736,7 @@ class SeD3D11GuestBridge {
  int lrz_mode=-1;unsigned lrz_poll=0;unsigned long long lrz_flips=0;bool lrz_armed=false;
  struct LrzBlend{ID3D11BlendState*orig;ID3D11BlendState*masked;};std::vector<LrzBlend> lrz_blends;
  bool lrz_flip_needed(ID3D11DeviceContext*ctx,ID3D11DepthStencilState**ge_out,UINT*ref_out){
-  if(__builtin_expect(lrz_mode<0||!(++lrz_poll&((1u<<12)-1u)),0)){const int m=se_d3d11_run_switch64("se64.lrzflip")?1:0;
+  if(__builtin_expect(lrz_mode<0||!(++lrz_poll&((1u<<19)-1u)),0)){const int m=se_d3d11_run_switch64("se64.lrzflip")?1:0;
    if(m!=lrz_mode){std::fprintf(stderr,"d3d11 control lrzflip=%d flips=%llu\n",m,lrz_flips);lrz_mode=m;}}
   if(__builtin_expect(lrz_mode<=0,1))return false;
   ID3D11DepthStencilState*cur=nullptr;UINT ref=0;ctx->OMGetDepthStencilState(&cur,&ref);if(!cur){lrz_armed=true;return false;} /* NULL = default LESS + write */
@@ -722,7 +775,7 @@ class SeD3D11GuestBridge {
  struct FsxSaved{ID3D11RasterizerState*rs=nullptr;bool rs_set=false;ID3D11BlendState*bs=nullptr;float bf[4]{};UINT sm=0;bool bs_set=false;};
  FsxSaved fsx_pre(ID3D11DeviceContext*ctx,uint32_t count){
   FsxSaved sv;
-  if(__builtin_expect(fsx_mode<0||!(++fsx_poll&((1u<<12)-1u)),0)){const int m=(se_d3d11_run_switch64("se64.fsnocull")?1:0)|(se_d3d11_run_switch64("se64.fsnobias")?2:0)|(se_d3d11_run_switch64("se64.fswmask")?4:0);
+  if(__builtin_expect(fsx_mode<0||!(++fsx_poll&((1u<<19)-1u)),0)){const int m=(se_d3d11_run_switch64("se64.fsnocull")?1:0)|(se_d3d11_run_switch64("se64.fsnobias")?2:0)|(se_d3d11_run_switch64("se64.fswmask")?4:0);
    if(m!=fsx_mode){std::fprintf(stderr,"d3d11 control fsx nocull=%d nobias=%d wmask=%d hits=%llu\n",m&1,(m>>1)&1,(m>>2)&1,fsx_hits);fsx_mode=m;}}
   if(__builtin_expect(fsx_mode<=0||count!=6,1))return sv;
   ID3D11Device*dev=nullptr;
@@ -745,6 +798,22 @@ class SeD3D11GuestBridge {
  void fsx_post(ID3D11DeviceContext*ctx,FsxSaved&sv){
   if(sv.rs_set){ctx->RSSetState(sv.rs);if(sv.rs)sv.rs->Release();}
   if(sv.bs_set){ctx->OMSetBlendState(sv.bs,sv.bf,sv.sm);if(sv.bs)sv.bs->Release();}
+ }
+ /* Wave 7: unified diagnostic draw-hook poll (replaces 3 separate RMW poll counters per draw in dd_serve). */
+ int draw_diag_active=-1;unsigned draw_diag_poll=0;
+ __attribute__((noinline,cold)) bool draw_diag_refresh_slow(){
+  const int nm=se_d3d11_run_switch64("se64.dsnullpsall")?2:se_d3d11_run_switch64("se64.dsnullps")?1:0;
+  if(nm!=nullps_mode){std::fprintf(stderr,"d3d11 control dsnullps=%d (0 off 1 reduced-depth-range 2 all) hits=%llu\n",nm,nullps_hits);nullps_mode=nm;}
+  const int lm=se_d3d11_run_switch64("se64.lrzflip")?1:0;
+  if(lm!=lrz_mode){std::fprintf(stderr,"d3d11 control lrzflip=%d flips=%llu\n",lm,lrz_flips);lrz_mode=lm;}
+  const int fm=(se_d3d11_run_switch64("se64.fsnocull")?1:0)|(se_d3d11_run_switch64("se64.fsnobias")?2:0)|(se_d3d11_run_switch64("se64.fswmask")?4:0);
+  if(fm!=fsx_mode){std::fprintf(stderr,"d3d11 control fsx nocull=%d nobias=%d wmask=%d hits=%llu\n",fm&1,(fm>>1)&1,(fm>>2)&1,fsx_hits);fsx_mode=fm;}
+  draw_diag_active=(nm>0||lm>0||fm>0)?1:0;
+  return draw_diag_active!=0;
+ }
+ inline __attribute__((always_inline)) bool draw_diag_needed(){
+  if(__builtin_expect(draw_diag_active<0,0))return draw_diag_refresh_slow();
+  return draw_diag_active!=0;
  }
  void release_diag_caches(){
   for(auto&e:dsdiag_cache)for(unsigned i=0;i<4;++i)if(e.v[i]){e.v[i]->Release();e.v[i]=nullptr;}
@@ -811,7 +880,22 @@ class SeD3D11GuestBridge {
    }
   }
  }
- bool lean_now(){if(__builtin_expect(lean_state<0||!(++lean_poll&((1u<<18)-1u)),0)){const char*e=std::getenv("SE64_BRIDGE_LEAN");lean_state=((e&&e[0]=='1'&&!e[1])||se_d3d11_run_switch64("se64.bridgelean"))?1:0;}return lean_state==1;}
+ __attribute__((noinline,cold)) int lean_now_repoll64(){
+  const char*e=std::getenv("SE64_BRIDGE_LEAN");
+  lean_state=((e&&e[0]=='1'&&!e[1])||se_d3d11_run_switch64("se64.bridgelean"))?1:0;
+  dd_cfg_ok=(dd_cfg_static&&lean_state==1)?1u:0u;
+  const char*vdd=std::getenv("SE64_DD_DEDUP");
+  const uint8_t want_dd=((vdd&&vdd[0]=='0'&&!vdd[1])||se_d3d11_run_switch64("se64.dddedupoff"))?0u:1u;
+  if(want_dd!=dd_dedup_on){dd_cache.invalidate();dd_dedup_on=want_dd;std::fprintf(stderr,"d3d11 control dd_dedup=%u\n",(unsigned)dd_dedup_on);}
+  const char*vdb=std::getenv("SE64_DD_BATCH");
+  const uint8_t want_db=((vdb&&vdb[0]=='0'&&!vdb[1])||se_d3d11_run_switch64("se64.ddbatchoff"))?0u:1u;
+  if(want_db!=dd_batch_on){dd_batch_on=want_db;std::fprintf(stderr,"d3d11 control dd_batch=%u\n",(unsigned)dd_batch_on);}
+  return lean_state;
+ }
+ inline __attribute__((always_inline)) bool lean_now(){
+  if(__builtin_expect(lean_state<0,0))return lean_now_repoll64()==1;
+  return lean_state==1;
+ }
  static constexpr const char*fastobj_option64(){return "SE64_D3D11_FASTOBJ";}
  static constexpr const char*fastdisp_option64(){return "SE64_D3D11_FASTDISP";}
  /* O(1) view->resource identity for fastdisp2 hazard tracking: objects[idx].parent is populated
@@ -827,7 +911,11 @@ class SeD3D11GuestBridge {
   return static_cast<IUnknown*>(r);
  }
  static constexpr uint64_t thunks=SE_D3D11_GUEST_THUNKS;
- static uint64_t thunk(unsigned kind,unsigned slot){return (kind<SE_D3D11_GUEST_LEGACY_CAPACITY?thunks:SE_D3D11_GUEST_OVERFLOW_THUNKS)+((kind<SE_D3D11_GUEST_LEGACY_CAPACITY?kind:kind-SE_D3D11_GUEST_LEGACY_CAPACITY)*256+slot)*UINT64_C(16);}
+ static uint64_t thunk(unsigned kind,unsigned slot){
+  if(kind<SE_D3D11_GUEST_LEGACY_CAPACITY)return thunks+(kind*256+slot)*UINT64_C(16);
+  if(kind<SE_D3D11_GUEST_OVERFLOW1_LIMIT)return SE_D3D11_GUEST_OVERFLOW_THUNKS+((kind-SE_D3D11_GUEST_LEGACY_CAPACITY)*256+slot)*UINT64_C(16);
+  return SE_D3D11_GUEST_OVERFLOW2_THUNKS+((kind-SE_D3D11_GUEST_OVERFLOW1_LIMIT)*256+slot)*UINT64_C(16);
+ }
  static int stop(SeCpu*c){return c->error=SE_TARGET;}
  static int finish(SeCpu*c,uint32_t value){c->r[0]=value;c->rip=se_load(c,c->r[4],8);if(!c->error)c->r[4]+=8;return c->error;}
  /* R21 cpumain: reuse the return-slot host pointer already resolved by dispatch_body under the held reader gate. */
@@ -841,12 +929,27 @@ class SeD3D11GuestBridge {
 #endif
   return finish(c,value);
  }
- static HRESULT guest_map(SeCpu*c,ID3D11DeviceContext*context,ID3D11Resource*resource,UINT subresource,UINT type,UINT flags,const char*kind,UINT usage,UINT cpu_access,UINT bind,UINT width,UINT height,DXGI_FORMAT format,D3D11_MAPPED_SUBRESOURCE*out){
-  static const unsigned threshold_us=[](){const char*v=std::getenv("SE64_D3D11_MAP_TIMING_US");if(!v||!*v)return UINT32_MAX;char*end=nullptr;unsigned long n=std::strtoul(v,&end,10);return end&&!*end?(unsigned)std::min<unsigned long>(n,UINT32_MAX):UINT32_MAX;}();
-  if(threshold_us==UINT32_MAX)return context->Map(resource,subresource,(D3D11_MAP)type,flags,out);
+ __attribute__((noinline,cold)) static unsigned guest_map_threshold_resolve64(){
+  const char*v=std::getenv("SE64_D3D11_MAP_TIMING_US");
+  if(!v||!*v)return UINT32_MAX;
+  char*end=nullptr;unsigned long n=std::strtoul(v,&end,10);
+  return end&&!*end?(unsigned)std::min<unsigned long>(n,UINT32_MAX):UINT32_MAX;
+ }
+ __attribute__((noinline,cold)) static HRESULT guest_map_timed64(SeCpu*c,ID3D11DeviceContext*context,ID3D11Resource*resource,UINT subresource,UINT type,UINT flags,const char*kind,UINT usage,UINT cpu_access,UINT bind,UINT width,UINT height,DXGI_FORMAT format,D3D11_MAPPED_SUBRESOURCE*out,unsigned threshold_us){
   const auto begin=std::chrono::steady_clock::now();HRESULT hr=context->Map(resource,subresource,(D3D11_MAP)type,flags,out);const auto elapsed=std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now()-begin).count();
   if((uint64_t)elapsed>=threshold_us)std::fprintf(stderr,"d3d11_guest_map pc=0x%llx type=%s usage=%u map=%u flags=%u cpu=0x%x bind=0x%x extent=%ux%u format=%u sub=%u wait_us=%lld hr=0x%08x\n",(unsigned long long)se_load(c,c->r[4],8),kind,usage,type,flags,cpu_access,bind,width,height,(unsigned)format,subresource,(long long)elapsed,(unsigned)hr);
   return hr;
+ }
+ static inline __attribute__((always_inline)) HRESULT guest_map(SeCpu*c,ID3D11DeviceContext*context,ID3D11Resource*resource,UINT subresource,UINT type,UINT flags,const char*kind,UINT usage,UINT cpu_access,UINT bind,UINT width,UINT height,DXGI_FORMAT format,D3D11_MAPPED_SUBRESOURCE*out){
+  static int resolved=0;
+  static unsigned threshold_us=UINT32_MAX;
+  if(__builtin_expect(!__atomic_load_n(&resolved,__ATOMIC_RELAXED),0)){
+   __atomic_store_n(&threshold_us,guest_map_threshold_resolve64(),__ATOMIC_RELAXED);
+   __atomic_store_n(&resolved,1,__ATOMIC_RELAXED);
+  }
+  const unsigned thr=__atomic_load_n(&threshold_us,__ATOMIC_RELAXED);
+  if(__builtin_expect(thr==UINT32_MAX,1))return context->Map(resource,subresource,(D3D11_MAP)type,flags,out);
+  return guest_map_timed64(c,context,resource,subresource,type,flags,kind,usage,cpu_access,bind,width,height,format,out,thr);
  }
  static unsigned slots(unsigned kind){return (kind==24||kind==25)?11:(kind==21||kind==22||kind==23||kind==26||kind==27||kind==28||kind==29)?7:kind==20?14:(kind==19?9:(kind==18?11:(kind>=14?8:(kind>=10?9:(kind==8?18:(kind>3?11:(kind>1?3:(kind?115:43))))))));}
  /* The first16384 addresses are frozen. New tables fit16 entries and are
@@ -896,7 +999,7 @@ class SeD3D11GuestBridge {
  int prepare_slot(SeCpu*c,unsigned index,unsigned role){
   if(index>=kinds||role>29||(index>=SE_D3D11_GUEST_COMPACT_START&&slots(role)>SE_D3D11_GUEST_COMPACT_TABLE_STRIDE/8)||!se_ptr(c,table(index),slots(role)*8,1)||!se_ptr(c,proxy(index),8,1))return c->error?c->error:stop(c);
   if(fastadopt){adopt_index_remove(index);if(adopt_meta)adopt_meta[index]=AdoptMeta{};}
-  objects[index]=Object{};objects[index].role=role;if(fastdisp_state)fastdisp_state->on_slot_changed(index); /* fastdisp2: slot identity changed */
+  objects[index]=Object{};objects[index].role=role;dd_cache.invalidate();if(fastdisp_state)fastdisp_state->on_slot_changed(index); /* fastdisp2: slot identity changed */
   for(unsigned slot=0;slot<slots(role);++slot)se_store(c,table(index)+slot*8,thunk(index,slot),8);
   se_store(c,proxy(index),table(index),8);return c->error;
  }
@@ -973,11 +1076,16 @@ class SeD3D11GuestBridge {
   return index;
  }
 public:
- explicit SeD3D11GuestBridge(uint64_t guest_base):base(guest_base){cpumain_disabled=cpumain_env_off64();prof.armed=prof_env64()||se_d3d11_run_switch64("se64.d3d11prof");const char*v=std::getenv(fastdisp_option64());bool want_fd=(v&&v[0]=='1'&&!v[1])||se_d3d11_run_switch64("se64.fastdisp");if(want_fd){fastdisp_state.reset(new(std::nothrow)se64_fastdisp::State());if(fastdisp_state&&fastdisp_state->init(kinds))fastdisp=true;else fastdisp_state.reset();}const char*vo=std::getenv(fastobj_option64());fastobj=fastdisp||(vo&&vo[0]=='1'&&!vo[1])||se_d3d11_run_switch64("se64.fastobj");const char*va=std::getenv(fastadopt_option64());bool want_fa=(va&&va[0]=='1'&&!va[1])||se_d3d11_run_switch64("se64.fastadopt");if(want_fa){adopt_buckets.reset(new(std::nothrow)AdoptBucket[adopt_cap]);recent_marks.reset(new(std::nothrow)uint8_t[kinds]{});adopt_meta.reset(new(std::nothrow)AdoptMeta[kinds]{});if(adopt_buckets&&recent_marks&&adopt_meta)fastadopt=true;else{adopt_buckets.reset();recent_marks.reset();adopt_meta.reset();}}std::fprintf(stderr,"d3d11 control fastadopt=%d fastdisp=%d fastobj=%d\n",fastadopt?1:0,fastdisp?1:0,fastobj?1:0); /* root: run-dir switch files, libmain drops non-allow-listed env keys */}
+ explicit SeD3D11GuestBridge(uint64_t guest_base):base(guest_base){cpumain_disabled=cpumain_env_off64();prof.armed=prof_env64()||se_d3d11_run_switch64("se64.d3d11prof");const char*v=std::getenv(fastdisp_option64());bool want_fd=(v&&v[0]=='1'&&!v[1])||se_d3d11_run_switch64("se64.fastdisp");if(want_fd){fastdisp_state.reset(new(std::nothrow)se64_fastdisp::State());if(fastdisp_state&&fastdisp_state->init(kinds))fastdisp=true;else fastdisp_state.reset();}const char*vo=std::getenv(fastobj_option64());fastobj=fastdisp||(vo&&vo[0]=='1'&&!vo[1])||se_d3d11_run_switch64("se64.fastobj");const char*va=std::getenv(fastadopt_option64());bool want_fa=(va&&va[0]=='1'&&!va[1])||se_d3d11_run_switch64("se64.fastadopt");if(want_fa){adopt_buckets.reset(new(std::nothrow)AdoptBucket[adopt_cap]);recent_marks.reset(new(std::nothrow)uint8_t[kinds]{});adopt_meta.reset(new(std::nothrow)AdoptMeta[kinds]{});if(adopt_buckets&&recent_marks&&adopt_meta)fastadopt=true;else{adopt_buckets.reset();recent_marks.reset();adopt_meta.reset();}}dd_ctx_guest=base+0x8010;dd_cfg_static=(!prof.armed&&fastobj&&!fastdisp&&!cpumain_disabled)?1u:0u;dd_cfg_ok=0;dd_map_ready=0;const char*vdd=std::getenv("SE64_DD_DEDUP");dd_dedup_on=((vdd&&vdd[0]=='0'&&!vdd[1])||se_d3d11_run_switch64("se64.dddedupoff"))?0u:1u;const char*vdb=std::getenv("SE64_DD_BATCH");dd_batch_on=((vdb&&vdb[0]=='0'&&!vdb[1])||se_d3d11_run_switch64("se64.ddbatchoff"))?0u:1u;const char*vdf=std::getenv("SE64_DD_DXVK_FUSED");const bool want_df=!((vdf&&vdf[0]=='0'&&!vdf[1])||se_d3d11_run_switch64("se64.dddxvkfusedoff"));dd_dxvk_fused_draw=want_df?se64_dxvk_ib_vb0_draw_indexed64:nullptr;dd_dxvk_upload_cb=want_df?se64_dxvk_upload_cb64:nullptr;dd_cache.invalidate();std::fprintf(stderr,"d3d11 control fastadopt=%d fastdisp=%d fastobj=%d dd_dedup=%u dd_batch=%u dd_dxvk_fused=%d\n",fastadopt?1:0,fastdisp?1:0,fastobj?1:0,(unsigned)dd_dedup_on,(unsigned)dd_batch_on,(dd_dxvk_fused_draw&&dd_dxvk_upload_cb)?1:0); /* root: run-dir switch files, libmain drops non-allow-listed env keys */}
  bool fastadopt_armed()const{return fastadopt;}
  /* d3dmap1: the chunk arm resolves at FIRST USE (chunks_armed), not here - the driver arms the
   * identity-window env before the first Map, which can be after provider creation. */
- int chunks_armed(){return se_d3d11_chunks_arm64(&map_chunks,(int)identity_windows());}
+ inline __attribute__((always_inline)) int chunks_armed(){
+  if(__builtin_expect(map_chunks.arm_resolved,1))return map_chunks.armed;
+  return se_d3d11_chunks_arm64(&map_chunks,(int)identity_windows());
+ }
+#include "bfl64.hpp" /* R21 se64-bridgefast: lean fast lane (members; used only by se_d3d11_guest_dispatch_scoped64 with se64.bfl on) */
+#include "dd64.hpp" /* R21 se64-d3ddirect: direct-path bridge lane (members; used only by se_d3d11_dd_serve64) */
  /* d3dcost1 census entry: one branch on the resolved arm flag, then the unchanged body. */
  int dispatch(SeCpu*c,uint64_t target){
   if(!prof.armed)return dispatch_body(c,target);
@@ -986,6 +1094,7 @@ public:
   uint64_t number;unsigned bank=0;
   if(target>=thunks&&target-thunks<SE_D3D11_GUEST_THUNK_BANK_BYTES)number=target-thunks;
   else if(target>=SE_D3D11_GUEST_OVERFLOW_THUNKS&&target-SE_D3D11_GUEST_OVERFLOW_THUNKS<SE_D3D11_GUEST_OVERFLOW_THUNK_BYTES){number=target-SE_D3D11_GUEST_OVERFLOW_THUNKS;bank=SE_D3D11_GUEST_LEGACY_CAPACITY;}
+  else if(target>=SE_D3D11_GUEST_OVERFLOW2_THUNKS&&target-SE_D3D11_GUEST_OVERFLOW2_THUNKS<SE_D3D11_GUEST_OVERFLOW2_THUNK_BYTES){number=target-SE_D3D11_GUEST_OVERFLOW2_THUNKS;bank=SE_D3D11_GUEST_OVERFLOW1_LIMIT;}
   else number=1; /* out-of-bank target: odd -> the other bucket, the body's stop keeps rc */
   unsigned role=UINT32_MAX,slot=0;
   if(!(number%16)){number/=16;const unsigned kind=bank+(unsigned)(number/256);slot=(unsigned)(number%256);role=kind<kinds?objects[kind].role:UINT32_MAX;}
@@ -1023,7 +1132,7 @@ public:
   gputime.release();
   release_diag_caches();
   for(int k=(int)kinds-1;k>=0;--k)while(objects[k].references){--objects[k].references;objects[k].native->Release();}}
- int set_mapping(const SeD3D11GuestMapping&m){if(any_mapped()||!m.check||!m.publish||!m.revoke)return SE_TARGET;mapping=m;return SE_OK;}
+ int set_mapping(const SeD3D11GuestMapping&m){if(any_mapped()||!m.check||!m.publish||!m.revoke)return SE_TARGET;mapping=m;dd_map_ready=0;return SE_OK;}
  bool live()const{if(any_window())return true;for(const auto&o:objects)if(o.references)return true;return false;}
  /* SE64_D3D11_SINGLE_VIEWPORT: unset/empty = strict default. "1" = documented
   * single-viewport profile for the game driver on GPUs without Vulkan
@@ -1474,6 +1583,7 @@ static inline unsigned bc_block_bytes(DXGI_FORMAT f){
   uint64_t number;unsigned bank;
   if(target>=thunks&&target-thunks<SE_D3D11_GUEST_THUNK_BANK_BYTES){number=target-thunks;bank=0;}
   else if(target>=SE_D3D11_GUEST_OVERFLOW_THUNKS&&target-SE_D3D11_GUEST_OVERFLOW_THUNKS<SE_D3D11_GUEST_OVERFLOW_THUNK_BYTES){number=target-SE_D3D11_GUEST_OVERFLOW_THUNKS;bank=SE_D3D11_GUEST_LEGACY_CAPACITY;}
+  else if(target>=SE_D3D11_GUEST_OVERFLOW2_THUNKS&&target-SE_D3D11_GUEST_OVERFLOW2_THUNKS<SE_D3D11_GUEST_OVERFLOW2_THUNK_BYTES){number=target-SE_D3D11_GUEST_OVERFLOW2_THUNKS;bank=SE_D3D11_GUEST_OVERFLOW1_LIMIT;}
   else return 0;
   if(number%16)return 0;number/=16;unsigned kind=bank+(unsigned)(number/256),slot=(unsigned)(number%256);
   if(kind!=1||(slot!=SE_D3D11_CONTEXT_MAP&&slot!=SE_D3D11_CONTEXT_UNMAP))return 0;
@@ -1976,6 +2086,7 @@ static inline unsigned bc_block_bytes(DXGI_FORMAT f){
   uint64_t number;unsigned bank;
   if(target>=thunks&&target-thunks<SE_D3D11_GUEST_THUNK_BANK_BYTES){number=target-thunks;bank=0;}
   else if(target>=SE_D3D11_GUEST_OVERFLOW_THUNKS&&target-SE_D3D11_GUEST_OVERFLOW_THUNKS<SE_D3D11_GUEST_OVERFLOW_THUNK_BYTES){number=target-SE_D3D11_GUEST_OVERFLOW_THUNKS;bank=SE_D3D11_GUEST_LEGACY_CAPACITY;}
+  else if(target>=SE_D3D11_GUEST_OVERFLOW2_THUNKS&&target-SE_D3D11_GUEST_OVERFLOW2_THUNKS<SE_D3D11_GUEST_OVERFLOW2_THUNK_BYTES){number=target-SE_D3D11_GUEST_OVERFLOW2_THUNKS;bank=SE_D3D11_GUEST_OVERFLOW1_LIMIT;}
   else return stop(c);
   if(number%16)return stop(c);number/=16;unsigned kind=bank+number/256,slot=number%256;
   if(kind>=kinds||objects[kind].role==UINT32_MAX||slot>=slots(objects[kind].role))return stop(c);
@@ -1995,6 +2106,7 @@ static inline unsigned bc_block_bytes(DXGI_FORMAT f){
    if(se_winarg(c,0)!=base+0x8010||!objects[1].references||!objects[1].native)return c->error?c->error:stop(c);
   }else if(object(c,se_winarg(c,0))!=(int)kind)return c->error?c->error:stop(c);
   Object&o=objects[kind];unsigned role=o.role;uint8_t*const ret_ptr=se_ptr(c,c->r[4],8,0);if(!ret_ptr)return c->error;
+  if(__builtin_expect(kind==1,0))dd_cache.invalidate();
   if(kind==1&&role==1&&lean_now()){switch(slot){case 7:case 16:case 22:case 62:case 66:case 71:case 8:case 25:case 31:case 59:case 63:case 67:case 10:case 26:case 32:case 61:case 65:case 70:goto lean_setters;case 9:case 11:case 69:case 23:case 60:case 64:goto lean_shaders;case 17:case 43:goto lean_ia17;case 24:goto lean_ia24;case 18:goto lean_ia18;case 19:goto lean_ia19;case 35:goto lean_om35;case 36:goto lean_om36;case 44:case 45:goto lean_om44;case 20:case 21:goto lean_draw20;case 12:case 13:goto lean_draw12;case 33:goto lean_om33;default:break;}} /* R21 bridgefast1 lever 3 (se64.bridgelean): hot context methods skip the block chain; tools/se64/bridgefast1/lean_jumps.py proves every skipped block is false for the slot */
   if(kind==1&&slot==SE_D3D11_CONTEXT_MAP){
    int resource=object(c,se_winarg(c,1));uint32_t sub=(uint32_t)se_winarg(c,2),type=(uint32_t)se_winarg(c,3),flags=(uint32_t)se_winarg(c,4);uint64_t output=se_winarg(c,5);if(c->error)return c->error;
@@ -2859,7 +2971,7 @@ lean_draw12:
     const uint64_t rw=copied_use?copied_box.right-copied_box.left:sw,rh=copied_use?copied_box.bottom-copied_box.top:sh,rz=copied_use?copied_box.back-copied_box.front:sz;
     if(copied_use&&(copied_box.right>sw||copied_box.bottom>sh||copied_box.back>sz))return stop(c);
     if((uint64_t)x+rw>dw||(uint64_t)y+rh>dh||(uint64_t)z+rz>dz)return stop(c);
-    tileopt.before_transfer(static_cast<ID3D11DeviceContext*>(o.native));
+    tileopt.before_transfer(static_cast<ID3D11DeviceContext*>(o.native),dr,sr);
     static_cast<ID3D11DeviceContext*>(o.native)->CopySubresourceRegion(dr,dst_sub,x,y,z,sr,src_sub,copied_use);return finish(c,0);
    }
    D3D11_TEXTURE2D_DESC a{},b{};auto*d=static_cast<ID3D11Texture2D*>(objects[dst].native);auto*s=static_cast<ID3D11Texture2D*>(objects[src].native);d->GetDesc(&a);s->GetDesc(&b);
@@ -2876,7 +2988,7 @@ lean_draw12:
    /* A partial BC box must stay block aligned in both dimensions. */
    if(copy_block&&use&&((box.left|box.top|rw|rh)&(edge-1)))return stop(c);
    if((uint64_t)x+rw>dw||(uint64_t)y+rh>dh||z||(copy_block&&((x|y)&(edge-1))))return stop(c);
-   tileopt.before_transfer(static_cast<ID3D11DeviceContext*>(o.native));
+   tileopt.before_transfer(static_cast<ID3D11DeviceContext*>(o.native),d,s);
    static_cast<ID3D11DeviceContext*>(o.native)->CopySubresourceRegion(d,dst_sub,x,y,z,s,src_sub,use);zfill_lrz_reset();return finish(c,0);
   }
   if(kind==1&&slot==54){
@@ -2897,7 +3009,7 @@ lean_draw12:
       ((a.BindFlags|b.BindFlags)&D3D11_BIND_DEPTH_STENCIL)||FAILED(supported)||!(support&D3D11_FORMAT_SUPPORT_MULTISAMPLE_RESOLVE))return stop(c);
    unsigned dm=ds%a.MipLevels,sm=ss%b.MipLevels;
    if(dm>=32||sm>=32||std::max(1u,a.Width>>dm)!=std::max(1u,b.Width>>sm)||std::max(1u,a.Height>>dm)!=std::max(1u,b.Height>>sm))return stop(c);
-   tileopt.before_transfer(static_cast<ID3D11DeviceContext*>(o.native));
+   tileopt.before_transfer(static_cast<ID3D11DeviceContext*>(o.native),d,s);
    static_cast<ID3D11DeviceContext*>(o.native)->ResolveSubresource(d,ds,s,ss,(DXGI_FORMAT)format);return finish(c,0);
   }
   if(kind==1&&slot==30){
@@ -3037,7 +3149,7 @@ lean_om33:
    else if(ok&&td==D3D11_RESOURCE_DIMENSION_TEXTURE2D){D3D11_TEXTURE2D_DESC a{},b{};static_cast<ID3D11Texture2D*>(d)->GetDesc(&a);static_cast<ID3D11Texture2D*>(s)->GetDesc(&b);ok=a.Width==b.Width&&a.Height==b.Height&&a.MipLevels==b.MipLevels&&a.ArraySize==b.ArraySize&&a.Format==b.Format&&a.SampleDesc.Count==b.SampleDesc.Count&&a.SampleDesc.Quality==b.SampleDesc.Quality&&(copy_texel_bytes(a.Format)!=0||bc_block_bytes(a.Format)!=0)&&a.Usage!=D3D11_USAGE_IMMUTABLE;}
    else if(ok&&td==D3D11_RESOURCE_DIMENSION_TEXTURE3D){D3D11_TEXTURE3D_DESC a{},b{};static_cast<ID3D11Texture3D*>(d)->GetDesc(&a);static_cast<ID3D11Texture3D*>(s)->GetDesc(&b);ok=a.Width==b.Width&&a.Height==b.Height&&a.Depth==b.Depth&&a.MipLevels==b.MipLevels&&a.Format==b.Format&&a.Usage!=D3D11_USAGE_IMMUTABLE;}
    else ok=false;
-   if(ok){tileopt.before_transfer(static_cast<ID3D11DeviceContext*>(o.native));static_cast<ID3D11DeviceContext*>(o.native)->CopyResource(d,s);dseqd0_on_copy_resource(d,s);zfill_lrz_reset();}
+   if(ok){tileopt.before_transfer(static_cast<ID3D11DeviceContext*>(o.native),d,s);static_cast<ID3D11DeviceContext*>(o.native)->CopyResource(d,s);dseqd0_on_copy_resource(d,s);zfill_lrz_reset();}
    d->Release();s->Release();return ok?finish(c,0):stop(c);
   }
   if(kind==1&&slot==89){
@@ -3187,6 +3299,7 @@ lean_om33:
    shadowopt.on_present();
    se64_frame_capture::capture_present(frame_capture,static_cast<IDXGISwapChain*>(o.native),static_cast<ID3D11DeviceContext*>(objects[1].native),interval,flags);
    HRESULT hr=static_cast<IDXGISwapChain*>(o.native)->Present(interval,flags);++frame_capture.frame;frame_capture.poll_request();zfill_lrz_reset();
+   lean_now_repoll64();(void)draw_diag_refresh_slow();
    gputime.on_present(static_cast<ID3D11Device*>(objects[0].native),static_cast<ID3D11DeviceContext*>(objects[1].native),frame_capture.frame-1);
    if(fastdisp_state)fastdisp_state->on_present();
    return finish(c,(uint32_t)hr);
@@ -3267,7 +3380,7 @@ lean_om33:
    objects[dest].native=pointer;++objects[dest].references;se_store(c,out,proxy(dest),8);return finish(c,(uint32_t)hr);
   }
   if(slot==1){if(o.references==UINT32_MAX)return stop(c);uint32_t n=o.native->AddRef();++o.references;return finish(c,n);}
-  if(slot==2){IUnknown*identity=o.native;auto*dsv_rel=(role==13&&o.references==1)?static_cast<ID3D11DepthStencilView*>(identity):nullptr;auto*ds_rel=(role==16&&o.references==1)?static_cast<ID3D11DepthStencilState*>(identity):nullptr;uint32_t n=o.native->Release();--o.references;if(!o.references){if(role==10||role==13)gputime.on_view_released(identity);if(dsv_rel){tileopt.on_dsv_released(dsv_rel);shadowopt.on_dsv_released(dsv_rel);}else if(ds_rel)tileopt.on_ds_state_released(ds_rel);if(role==9||role==13||role==15||role==16||role==17)evict_diag_state(role,identity);if(fastadopt){detach_parent(kind);if(recent_marks){if(recent_count==64){unsigned ev=recent[recent_head];if(ev<kinds&&recent_marks[ev]>0)--recent_marks[ev];if(ev>=12u&&ev<kinds&&!recent_marks[ev]&&ev<free_hint&&available(ev))free_hint=ev;}if(kind<kinds)++recent_marks[kind];}recent[recent_head]=kind;recent_head=(recent_head+1)%64;if(recent_count<64)++recent_count;if(!is_pinned_slot(kind)){adopt_index_remove(kind);o.native=nullptr;}if(fastdisp_state)fastdisp_state->on_slot_changed(kind);}else{IUnknown*old_parent=o.parent;unsigned old_ps=o.parent_slot;o.parent=nullptr;o.parent_slot=0;if(old_parent&&old_ps<kinds&&!objects[old_ps].references&&objects[old_ps].native==old_parent&&!pinned(old_parent))objects[old_ps].native=nullptr;recent[recent_head]=kind;recent_head=(recent_head+1)%64;if(recent_count<64)++recent_count;if(!pinned(identity))o.native=nullptr;if(fastdisp_state)fastdisp_state->on_slot_changed(kind); /* fastdisp2: bump per-slot obj_gen */}}return finish(c,n);}
+  if(slot==2){IUnknown*identity=o.native;auto*dsv_rel=(role==13&&o.references==1)?static_cast<ID3D11DepthStencilView*>(identity):nullptr;auto*ds_rel=(role==16&&o.references==1)?static_cast<ID3D11DepthStencilState*>(identity):nullptr;uint32_t n=o.native->Release();--o.references;if(!o.references){dd_cache.invalidate();if(role==10||role==13)gputime.on_view_released(identity);if(dsv_rel){tileopt.on_dsv_released(dsv_rel);shadowopt.on_dsv_released(dsv_rel);}else if(ds_rel)tileopt.on_ds_state_released(ds_rel);if(role==9||role==13||role==15||role==16||role==17)evict_diag_state(role,identity);if(fastadopt){detach_parent(kind);if(recent_marks){if(recent_count==64){unsigned ev=recent[recent_head];if(ev<kinds&&recent_marks[ev]>0)--recent_marks[ev];if(ev>=12u&&ev<kinds&&!recent_marks[ev]&&ev<free_hint&&available(ev))free_hint=ev;}if(kind<kinds)++recent_marks[kind];}recent[recent_head]=kind;recent_head=(recent_head+1)%64;if(recent_count<64)++recent_count;if(!is_pinned_slot(kind)){adopt_index_remove(kind);o.native=nullptr;}if(fastdisp_state)fastdisp_state->on_slot_changed(kind);}else{IUnknown*old_parent=o.parent;unsigned old_ps=o.parent_slot;o.parent=nullptr;o.parent_slot=0;if(old_parent&&old_ps<kinds&&!objects[old_ps].references&&objects[old_ps].native==old_parent&&!pinned(old_parent))objects[old_ps].native=nullptr;recent[recent_head]=kind;recent_head=(recent_head+1)%64;if(recent_count<64)++recent_count;if(!pinned(identity))o.native=nullptr;if(fastdisp_state)fastdisp_state->on_slot_changed(kind); /* fastdisp2: bump per-slot obj_gen */}}return finish(c,n);}
   if(!kind&&slot==29){
    uint32_t format=(uint32_t)se_winarg(c,1);uint64_t output=se_winarg(c,2);if(c->error)return c->error;
    if(!output||!se_ptr(c,output,4,1))return c->error?c->error:stop(c);UINT support=0;

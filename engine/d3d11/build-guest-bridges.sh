@@ -22,6 +22,15 @@ else
   flags='-std=c++17 -O2 -ffp-contract=off -fPIC -shared -DNOMINMAX -DDXVK_NATIVE -DSE64_D3D11_PROBE_READBACK'
   link_profile='-L provider-dir -lse64_d3d11 -lse64_dxgi -Wl,-z,max-page-size=16384 -Wl,-rpath,$ORIGIN -lc++_shared'
 fi
+# R21 se64-bridgediet5 (opt-in, SE64_BRIDGE_BSYMBOLIC=1): bind the DSO's own default-visibility FUNCTION definitions
+# locally at link time (-Bsymbolic-functions). Every implicitly-inline SeD3D11GuestBridge member (object, proxy,
+# lean_now, dispatch, dispatch_body, finish, ...) is a weak default-visibility export, so each internal call went
+# through a PLT stub + GOT load (dispatch_body alone has 336 PLT call sites). The export table is unchanged;
+# only interposition is given up - and no other DSO of the process defines these functions (the two libc++
+# template instantiations libse64_d3d11/libse64_dxgi also define are the same NDK libc++ code). Data symbols
+# (typeinfo, vtables) keep global binding.
+bsym=
+if [ "${SE64_BRIDGE_BSYMBOLIC:-0}" = 1 ]; then bsym='-Wl,-Bsymbolic-functions'; link_profile="$link_profile $bsym"; fi
 
 # Include all bridge source/header content and native API headers in the key;
 # provider DSOs and compiler identity are link inputs as well.
@@ -56,7 +65,7 @@ build_one() {
     temp="$out/.$name.$hash.$$.so.tmp"
     # shellcheck disable=SC2086
     "$cxx" $flags -I"$repo" -I"$native_include" -I"$native_include/windows" -I"$native_include/directx" \
-      "$repo/$source" $extra $linkflags $runtimeflags -o "$temp"
+      "$repo/$source" $extra $linkflags $runtimeflags $bsym -o "$temp"
     mv "$temp" "$versioned"
   fi
   # Validate every C ABI function declared in its public bridge header.

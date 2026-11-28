@@ -65,8 +65,10 @@ static inline int se_crt_setup(SeCpu *c,SeCrt *p,uint64_t base,size_t size,
     se_store(c,base+CRT_ARGC_INPUT,argc,4);se_store(c,base+CRT_ARGV_INPUT,av,8);se_store(c,base+CRT_ENV_INPUT,ev,8);
     return c->error;
 }
+#include "se_crt_win64.h"
 static inline int se_crt_return(SeCpu *c,uint64_t value){
-    c->r[0]=value;c->rip=se_load(c,c->r[4],8);if(c->error)return c->error;c->r[4]+=8;return SE_OK;
+    uint64_t resume=se_crt_load8_fast64(c,c->r[4]);if(c->error)return c->error;
+    c->r[0]=value;c->rip=resume;c->r[4]+=8;return SE_OK;
 }
 static inline int se_crt_callback(SeCpu *c,uint64_t target){
     /* Enter a Win64 callback with 32-byte home space and RSP % 16 == 8.
@@ -373,6 +375,23 @@ static inline int se_crt_import(SeCpu *c,SeCrt *p,unsigned service){
     case SE_CRT_MEMCPY:{
         uint64_t source=se_winarg(c,1),length=se_winarg(c,2);result=arg;
         if(length>SIZE_MAX)return c->error=SE_MEMORY;
+#ifdef SE64_REGION_GATES64_H
+        {
+            SeCrtWin64 *w = NULL;
+            const uint64_t rsp = c->r[4];
+            if (__builtin_expect(se_crt_fast_ready64(c, &w) && se_crt_win_covers64(w, rsp, 8u, 0) &&
+                (!length || (se_crt_win_covers64(w, source, length, 0) && se_crt_win_covers64(w, arg, length, 1))), 1)) {
+                if (length) {
+                    if (__builtin_expect(source < arg + length && arg < source + length, 0)) return c->error = SE_TRAP;
+                    memcpy((void *)(uintptr_t)arg, (const void *)(uintptr_t)source, (size_t)length);
+                }
+                c->r[0] = result;
+                c->rip = __atomic_load_n((const uint64_t *)(uintptr_t)rsp, __ATOMIC_RELAXED);
+                c->r[4] = rsp + 8u;
+                return SE_OK;
+            }
+        }
+#endif
         if(length){
             const uint8_t *in=se_ptr(c,source,(size_t)length,0);uint8_t *out=se_ptr(c,arg,(size_t)length,1);
             if(!in||!out)return c->error;
@@ -382,22 +401,62 @@ static inline int se_crt_import(SeCpu *c,SeCrt *p,unsigned service){
             if(source<arg+length&&arg<source+length)return c->error=SE_TRAP;
             memcpy(out,in,(size_t)length);
         }
+#ifdef SE64_REGION_GATES64_H
+        se_crt_win_learn_one64(c, c->r[4], 8u, 0);
+        if (length) { se_crt_win_learn_one64(c, source, length, 0); se_crt_win_learn_one64(c, arg, length, 1); }
+#endif
         break;
     }
     case SE_CRT_MEMMOVE:{
         uint64_t source=se_winarg(c,1),length=se_winarg(c,2);result=arg;
         if(length>SIZE_MAX)return c->error=SE_MEMORY;
+#ifdef SE64_REGION_GATES64_H
+        {
+            SeCrtWin64 *w = NULL;
+            const uint64_t rsp = c->r[4];
+            if (__builtin_expect(se_crt_fast_ready64(c, &w) && se_crt_win_covers64(w, rsp, 8u, 0) &&
+                (!length || (se_crt_win_covers64(w, source, length, 0) && se_crt_win_covers64(w, arg, length, 1))), 1)) {
+                if (length) memmove((void *)(uintptr_t)arg, (const void *)(uintptr_t)source, (size_t)length);
+                c->r[0] = result;
+                c->rip = __atomic_load_n((const uint64_t *)(uintptr_t)rsp, __ATOMIC_RELAXED);
+                c->r[4] = rsp + 8u;
+                return SE_OK;
+            }
+        }
+#endif
         if(length){
             const uint8_t *in=se_ptr(c,source,(size_t)length,0);uint8_t *out=se_ptr(c,arg,(size_t)length,1);
             if(!in||!out)return c->error;
             memmove(out,in,(size_t)length);
         }
+#ifdef SE64_REGION_GATES64_H
+        se_crt_win_learn_one64(c, c->r[4], 8u, 0);
+        if (length) { se_crt_win_learn_one64(c, source, length, 0); se_crt_win_learn_one64(c, arg, length, 1); }
+#endif
         break;
     }
     case SE_CRT_MEMSET:{
         uint64_t length=se_winarg(c,2);result=arg;
         if(length>SIZE_MAX)return c->error=SE_MEMORY;
+#ifdef SE64_REGION_GATES64_H
+        {
+            SeCrtWin64 *w = NULL;
+            const uint64_t rsp = c->r[4];
+            if (__builtin_expect(se_crt_fast_ready64(c, &w) && se_crt_win_covers64(w, rsp, 8u, 0) &&
+                (!length || se_crt_win_covers64(w, arg, length, 1)), 1)) {
+                if (length) memset((void *)(uintptr_t)arg, (unsigned char)se_winarg(c, 1), (size_t)length);
+                c->r[0] = result;
+                c->rip = __atomic_load_n((const uint64_t *)(uintptr_t)rsp, __ATOMIC_RELAXED);
+                c->r[4] = rsp + 8u;
+                return SE_OK;
+            }
+        }
+#endif
         if(length){uint8_t *out=se_ptr(c,arg,(size_t)length,1);if(!out)return c->error;memset(out,(unsigned char)se_winarg(c,1),(size_t)length);}
+#ifdef SE64_REGION_GATES64_H
+        se_crt_win_learn_one64(c, c->r[4], 8u, 0);
+        if (length) se_crt_win_learn_one64(c, arg, length, 1);
+#endif
         break;
     }
     case SE_CRT_SLIST:

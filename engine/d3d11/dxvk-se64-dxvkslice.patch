@@ -1,0 +1,231 @@
+--- a/src/dxvk/dxvk_buffer.cpp
++++ b/src/dxvk/dxvk_buffer.cpp
+@@ -218,20 +218,152 @@
+   }
+   
+   
++  struct DxvkBufferTracker::State {
++    struct Bucket {
++      Rc<DxvkBuffer>                     buffer;
++      VkBuffer                           firstHandle  = VK_NULL_HANDLE;
++      bool                               mixedHandles = false;
++      std::vector<DxvkBufferSliceHandle> slices;
++    };
++
++    struct HashSlot {
++      DxvkBuffer* key     = nullptr;
++      uint32_t    version = 0;
++      uint32_t    bucket  = 0;
++    };
++
++    static size_t hashBufferPtr(const DxvkBuffer* buffer) {
++      uintptr_t h = reinterpret_cast<uintptr_t>(buffer) >> 5;
++      h ^= h >> 16;
++      return size_t(h);
++    }
++
++    void growHashTable() {
++      size_t newSize = hashTable.empty() ? 64u : hashTable.size() * 2u;
++      size_t mask    = newSize - 1u;
++
++      std::vector<HashSlot> next(newSize);
++
++      for (uint32_t i = 0; i < activeCount; i++) {
++        DxvkBuffer* key = buckets[i].buffer.ptr();
++        size_t pos = hashBufferPtr(key) & mask;
++        while (next[pos].version == version)
++          pos = (pos + 1u) & mask;
++        next[pos] = { key, version, i };
++      }
++
++      hashTable = std::move(next);
++    }
++
++    uint32_t              version     = 1;
++    uint32_t              activeCount = 0;
++    std::vector<HashSlot> hashTable;
++    std::vector<Bucket>   buckets;
++  };
++
++
+   DxvkBufferTracker:: DxvkBufferTracker() { }
+-  DxvkBufferTracker::~DxvkBufferTracker() { }
+-  
+-  
++  DxvkBufferTracker::~DxvkBufferTracker() {
++    delete m_state;
++  }
++
++
++  void DxvkBufferTracker::freeBufferSlice(
++    const Rc<DxvkBuffer>&         buffer,
++    const DxvkBufferSliceHandle&  slice) {
++    DxvkBuffer* key = buffer.ptr();
++    if (unlikely(key == nullptr))
++      return;
++
++    if (unlikely(m_state == nullptr))
++      m_state = new State();
++
++    State& st = *m_state;
++
++    if (key == m_lastBuffer) {
++      auto& b = st.buckets[m_lastBucket];
++      b.mixedHandles |= (slice.handle != b.firstHandle);
++      b.slices.push_back(slice);
++      return;
++    }
++
++    if (likely(!st.hashTable.empty())) {
++      size_t mask = st.hashTable.size() - 1u;
++      size_t pos  = State::hashBufferPtr(key) & mask;
++
++      while (st.hashTable[pos].version == st.version) {
++        if (st.hashTable[pos].key == key) {
++          uint32_t idx = st.hashTable[pos].bucket;
++          m_lastBuffer = key;
++          m_lastBucket = idx;
++          auto& b = st.buckets[idx];
++          b.mixedHandles |= (slice.handle != b.firstHandle);
++          b.slices.push_back(slice);
++          return;
++        }
++        pos = (pos + 1u) & mask;
++      }
++    }
++
++    if (unlikely(st.activeCount * 2u >= st.hashTable.size()))
++      st.growHashTable();
++
++    uint32_t idx = st.activeCount++;
++    if (unlikely(idx == st.buckets.size()))
++      st.buckets.emplace_back();
++
++    auto& b = st.buckets[idx];
++    b.buffer       = buffer;
++    b.firstHandle  = slice.handle;
++    b.mixedHandles = false;
++    b.slices.push_back(slice);
++
++    size_t mask = st.hashTable.size() - 1u;
++    size_t pos  = State::hashBufferPtr(key) & mask;
++    while (st.hashTable[pos].version == st.version)
++      pos = (pos + 1u) & mask;
++    st.hashTable[pos] = { key, st.version, idx };
++
++    m_lastBuffer = key;
++    m_lastBucket = idx;
++  }
++
++
+   void DxvkBufferTracker::reset() {
+-    std::sort(m_entries.begin(), m_entries.end(),
+-      [] (const Entry& a, const Entry& b) {
+-        return a.slice.handle < b.slice.handle;
+-      });
++    if (unlikely(m_state == nullptr))
++      return;
+ 
+-    for (const auto& e : m_entries)
+-      e.buffer->freeSlice(e.slice);
+-      
+-    m_entries.clear();
++    State& st = *m_state;
++
++    for (uint32_t i = 0; i < st.activeCount; i++) {
++      auto& b = st.buckets[i];
++
++      if (b.mixedHandles) {
++        std::sort(b.slices.begin(), b.slices.end(),
++          [] (const DxvkBufferSliceHandle& a, const DxvkBufferSliceHandle& c) {
++            return a.handle < c.handle;
++          });
++      }
++
++      b.buffer->freeSlices(b.slices.data(), b.slices.size());
++      b.slices.clear();
++      b.buffer = nullptr;
++    }
++
++    st.activeCount = 0;
++    m_lastBuffer   = nullptr;
++    m_lastBucket   = 0;
++
++    if (unlikely(++st.version == 0)) {
++      for (auto& slot : st.hashTable)
++        slot.version = 0;
++      st.version = 1;
++    }
++
++    if (unlikely(st.buckets.size() > 256u))
++      st.buckets.resize(256u);
++    if (unlikely(st.hashTable.size() > 1024u))
++      std::vector<State::HashSlot>().swap(st.hashTable);
+   }
+   
+ }
+\ No newline at end of file
+--- a/src/dxvk/dxvk_buffer.h
++++ b/src/dxvk/dxvk_buffer.h
+@@ -279,6 +279,22 @@
+       std::unique_lock<sync::Spinlock> swapLock(m_swapMutex);
+       m_nextSlices.push_back(slice);
+     }
++
++    /**
++     * \brief Frees a batch of buffer slices
++     *
++     * Appends all slices under a single lock acquisition to avoid
++     * per-slice spinlock contention on high-discard dynamic buffers.
++     * \param [in] slices Pointer to slice array
++     * \param [in] count Number of slices to free
++     */
++    void freeSlices(const DxvkBufferSliceHandle* slices, size_t count) {
++      if (unlikely(count == 0))
++        return;
++
++      std::unique_lock<sync::Spinlock> swapLock(m_swapMutex);
++      m_nextSlices.insert(m_nextSlices.end(), slices, slices + count);
++    }
+     
+   private:
+ 
+@@ -656,6 +672,9 @@
+     
+     DxvkBufferTracker();
+     ~DxvkBufferTracker();
++
++    DxvkBufferTracker(const DxvkBufferTracker&) = delete;
++    DxvkBufferTracker& operator = (const DxvkBufferTracker&) = delete;
+     
+     /**
+      * \brief Add buffer slice for tracking
+@@ -665,9 +684,7 @@
+      * \param [in] buffer The parent buffer
+      * \param [in] slice The buffer slice
+      */
+-    void freeBufferSlice(const Rc<DxvkBuffer>& buffer, const DxvkBufferSliceHandle& slice) {
+-      m_entries.push_back({ buffer, slice });
+-    }
++    void freeBufferSlice(const Rc<DxvkBuffer>& buffer, const DxvkBufferSliceHandle& slice);
+     
+     /**
+      * \brief Returns tracked buffer slices
+@@ -676,12 +693,11 @@
+     
+   private:
+     
+-    struct Entry {
+-      Rc<DxvkBuffer>        buffer;
+-      DxvkBufferSliceHandle slice;
+-    };
+-    
+-    std::vector<Entry> m_entries;
++    struct State;
++
++    State*      m_state      = nullptr;
++    DxvkBuffer* m_lastBuffer = nullptr;
++    uint64_t    m_lastBucket = 0;
+     
+   };
+   

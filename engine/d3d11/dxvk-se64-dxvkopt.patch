@@ -1,0 +1,81 @@
+--- a/src/d3d11/d3d11_options.h
++++ b/src/d3d11/d3d11_options.h
+@@ -104,6 +104,11 @@
+     /// Apitrace mode: Maps all buffers in cached memory.
+     /// Enabled automatically if dxgitrace.dll is attached.
+     bool apitraceMode;
++
++    /// SE64 dxvkopt: opt-in minimum implicit-flush interval in microseconds
++    /// when the GPU already has pending submissions (0 = stock 750 us).
++    /// Clamped to [0, 32000].
++    int32_t minFlushIntervalUs;
+   };
+   
+ }
+\ No newline at end of file
+--- a/src/d3d11/d3d11_options.cpp
++++ b/src/d3d11/d3d11_options.cpp
+@@ -1,3 +1,4 @@
++#include <algorithm>
+ #include <unordered_map>
+ 
+ #include "d3d11_options.h"
+@@ -34,6 +35,8 @@
+     #endif
+ 
+     this->apitraceMode = config.getOption<bool>("d3d11.apitraceMode", apitraceAttached);
++    this->minFlushIntervalUs = std::clamp<int32_t>(
++      config.getOption<int32_t>("d3d11.minFlushIntervalUs", 0), 0, 32000);
+ 
+     // Inform user in case they have the option enabled or a game
+     // ships a file called dxgitrace.dll for whatever reason.
+--- a/src/d3d11/d3d11_context_imm.h
++++ b/src/d3d11/d3d11_context_imm.h
+@@ -119,6 +119,7 @@
+     
+     DxvkCsThread m_csThread;
+     bool         m_csIsBusy = false;
++    uint32_t     m_minFlushIntervalUs = 0;
+ 
+ #ifndef DXVK_NATIVE
+     Rc<sync::CallbackFence> m_eventSignal;
+--- a/src/d3d11/d3d11_context_imm.cpp
++++ b/src/d3d11/d3d11_context_imm.cpp
+@@ -1,3 +1,4 @@
++#include <algorithm>
+ #include "d3d11_cmdlist.h"
+ #include "d3d11_context_imm.h"
+ #include "d3d11_device.h"
+@@ -14,6 +15,7 @@
+     const Rc<DxvkDevice>& Device)
+   : D3D11DeviceContext(pParent, Device, DxvkCsChunkFlag::SingleUse),
+     m_csThread(Device->createContext()),
++    m_minFlushIntervalUs(uint32_t(std::max<int32_t>(0, pParent->GetOptions()->minFlushIntervalUs))),
+     m_videoContext(this, Device) {
+     EmitCs([
+       cDevice                 = m_device,
+@@ -586,6 +588,24 @@
+     // Flush only if the GPU is about to go idle, in
+     // order to keep the number of submissions low.
+     uint32_t pending = m_device->pendingSubmissions();
++
++    if (m_minFlushIntervalUs != 0) {
++      if (pending <= MaxPendingSubmits) {
++        auto now = dxvk::high_resolution_clock::now();
++
++        // Keep an idle GPU (pending == 0) fed promptly (<= 2 ms), while
++        // batching draws & D3D11Initializer transfers when work is already
++        // in flight so OMSetRenderTargets does not split a frame into 10-20
++        // tiny submits + main-thread vkResetCommandPool storms.
++        uint32_t delay = pending == 0
++          ? std::min<uint32_t>(m_minFlushIntervalUs, 2000u)
++          : std::min<uint32_t>(32000u, m_minFlushIntervalUs + (m_minFlushIntervalUs / 2u) * (pending - 1u));
++
++        if (now - m_lastFlush >= std::chrono::microseconds(delay))
++          Flush();
++      }
++      return;
++    }
+ 
+     if (StrongHint || pending <= MaxPendingSubmits) {
+       auto now = dxvk::high_resolution_clock::now();

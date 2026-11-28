@@ -38,10 +38,18 @@ typedef struct{uint64_t token;int fd;int writer;uint32_t access,share;int save_p
 /* Native cache policy is independent of the guest's sector/alignment policy.
  * Immutable readonly assets may use buffered pread when the filesystem lacks
  * direct I/O. This does not promise native page-cache bypass on that backend.
- * libc exposes O_DIRECT publicly with GNU feature selection; glibc also
- * supplies its underlying constant without it. */
+ * On Android, shared storage (/sdcard/Android/obb) runs over MediaProvider
+ * FUSE backed by 4 KiB-sector UFS storage: open(O_DIRECT) succeeds on FUSE,
+ * pread() fails with EINVAL on any 512-byte-aligned non-4 KiB offset/count
+ * (e.g. Skyrim ReadFileEx SFX/BSA loads), and fcntl(F_SETFL, ~O_DIRECT) cannot
+ * clear O_DIRECT on the FUSE daemon's lower fd (FUSE has no SETFL opcode).
+ * Keep the 512-byte guest-sector contract in file_async64.h, using buffered
+ * pread on Android. libc exposes O_DIRECT publicly with GNU feature selection;
+ * glibc also supplies its underlying constant without it. */
 static inline int se_file64_direct_flag(void){
-#if defined(O_DIRECT)
+#if defined(__ANDROID__)
+ return 0;
+#elif defined(O_DIRECT)
  return O_DIRECT;
 #elif defined(__linux__) && defined(__O_DIRECT)
  return __O_DIRECT;

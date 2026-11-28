@@ -294,7 +294,7 @@ static inline int se_srwlock_import64(SeCpu*c,SeExecutionTurn*turn,unsigned op){
  uint64_t address=se_winarg(c,0);if(c->error)return c->error;
  int tf=se64_nt_tf_ctx64(c);
  if(!turn||(!tf&&!turn->held)||(tf&&!turn->process)||!address||(address&7)||op>SE_SRW_RELEASE_SHARED64)return c->error=SE_TARGET;
- if(!se_ptr(c,c->r[4],8,0))return c->error; /* return slot readable before any change */
+ if(!se_crt_ptr_fast64(c,c->r[4],8,0))return c->error; /* return slot readable before any change */
  SeSrwNode64*node=se_srw_node64(address); /* per-thread cache hit: no registry gate, no pin pair */
  if(!node)return c->error=SE_TARGET;
  int fast=se_srw_fast64(c,node,address,op); /* registry-free uncontended fast path */

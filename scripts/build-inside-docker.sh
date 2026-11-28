@@ -90,21 +90,36 @@ if want_stage "deps" || [ "$STAGE" = "all" ]; then
   # ----------------------------------------------------------------------------
   # Stage 4: SDL2 + DXVK-Native (libSDL2.so, libse64_d3d11.so, libse64_dxgi.so)
   # ----------------------------------------------------------------------------
-  echo "=== [4/8] Building SDL2 + DXVK-Native (ARM64 Vulkan) ==="
+  echo "=== [4/8] Building SDL2 + DXVK-Native (ARM64 Vulkan, -O2 LSE + SE64 fused patches) ==="
   DXVK_SRC=/opt/upstream/dxvk-android/android/app/jni/dxvk
   SDL2_SRC=/opt/upstream/dxvk-android/android/app/jni/SDL2
   if [ ! -s "$WORK/dxvk-arm64/libse64_d3d11.so" ] || [ ! -s "$WORK/dxvk-arm64/SDL2/libSDL2.so" ]; then
+    DXVK_PATCHED="$WORK/dxvk-src-patched"
+    DXVK_CMAKE="$WORK/dxvk-cmake-d3d11"
+    rm -rf "$DXVK_PATCHED" "$DXVK_CMAKE"
+    cp -a "$DXVK_SRC" "$DXVK_PATCHED"
+    cp -a "$ENG/d3d11" "$DXVK_CMAKE"
+    sed -i 's/PRIVATE -O1/PRIVATE -O2 -march=armv8.2-a+lse/g' "$DXVK_CMAKE/CMakeLists.txt"
+    (
+      cd "$DXVK_PATCHED"
+      for pf in dxvk-se64-dxvkopt.patch dxvk-se64-dxvkslice.patch dxvk-se64-fbds-copy.patch \
+                dxvk-se64-presentcb.patch dxvk-se64-qdeadlock.patch dxvk-se64-fused72.patch; do
+        [ -f "$ENG/d3d11/$pf" ] && patch -p1 --no-backup-if-mismatch -i "$ENG/d3d11/$pf"
+      done
+    )
     mkdir -p "$WORK/dxvk-arm64"
-    cmake -S "$ENG/d3d11" -B "$WORK/dxvk-arm64" -G Ninja \
+    cmake -S "$DXVK_CMAKE" -B "$WORK/dxvk-arm64" -G Ninja \
       -DCMAKE_TOOLCHAIN_FILE="$NDK/build/cmake/android.toolchain.cmake" \
+      -DANDROID_NDK="$NDK" \
       -DANDROID_ABI=arm64-v8a \
       -DANDROID_PLATFORM=android-33 \
       -DANDROID_STL=c++_shared \
       -DCMAKE_BUILD_TYPE=Release \
-      -DDXVK_SOURCE="$DXVK_SRC" \
+      -DDXVK_SOURCE="$DXVK_PATCHED" \
       -DSDL2_SOURCE="$SDL2_SRC" \
       -DSE64_CPUFEATURES="$NDK/sources/android/cpufeatures" \
       -DSHADER_COMPILER="$(command -v glslangValidator)" \
+      -DSE64_SDL_PRESENTATION=ON \
       -DSE64_DXVK_BGRAVTX=ON \
       -DCMAKE_SHARED_LINKER_FLAGS="-Wl,-z,max-page-size=16384"
     cmake --build "$WORK/dxvk-arm64" --target se64_d3d11 se64_dxgi SDL2 -j"$JOBS"
@@ -128,6 +143,7 @@ if want_stage "deps" || [ "$STAGE" = "all" ]; then
     "$FFMPEG/lib/libswscale.a" "$FFMPEG/lib/libswresample.a" "$FFMPEG/lib/libavutil.a" -Wl,--end-group \
     -lm -ldl -llog -landroid
 
+  SE64_BRIDGE_BSYMBOLIC=1 \
   SE64_GUEST_BRIDGE_OUT="$WORK/bridges" \
   SE64_D3D11_PROVIDER="$WORK/jnilibs/arm64-v8a/libse64_d3d11.so" \
   SE64_DXGI_PROVIDER="$WORK/jnilibs/arm64-v8a/libse64_dxgi.so" \
@@ -303,7 +319,7 @@ PY
       --flags-passthrough --test-mem-flags --rep-string-flags \
       --switch-heuristic --switch-lea-base --itail-fast --call-check-split \
       --inline-leaves 12 --abi-v2-pub --abi-v2 --bridge-direct \
-      --engfixes --ctdfixes \
+      --engfixes --ctdfixes --mnfixes \
       --jobs "$JOBS"
 
     NT_CDIR="$NTSRC/src"

@@ -887,6 +887,68 @@ static inline int se64_wh_read_active_actors64(
     return SE64_WH_OK;
 }
 
+/* Lightweight active-actor snapshot for high-frequency per-frame SKSE consumers (CBPC/FSMP/MPF):
+ * reads only (actor_va, form_id, pos[3]) — 5 se_loads/actor instead of 19. */
+typedef struct Se64WhLightActor64 {
+    uint64_t actor_va;
+    uint32_t form_id;
+    float    pos[3];
+} Se64WhLightActor64;
+
+static inline int se64_wh_read_active_actors_light64(
+    SeCpu *c, Se64WhLightActor64 *out, uint32_t cap, uint32_t *count_out
+) {
+    if (!count_out) return SE64_WH_ERR_ARG;
+    *count_out = 0u;
+    if (!c || c->error != SE_OK || (cap > 0u && !out)) return SE64_WH_ERR_ARG;
+
+    uint64_t pl = 0u;
+    if (!se64_wh_try_load_u64(c, SE64_WH_VA_PROCESS_LISTS, &pl)) return SE64_WH_ERR_MEMORY;
+    if (!pl) return SE64_WH_ERR_NULL_SINGLETON;
+
+    uint64_t arr_va = pl + SE64_WH_OFF_PL_HIGH_ACTORS;
+    uint64_t data_va = 0u;
+    uint32_t sz = 0u;
+    if (!se64_wh_try_load_u64(c, arr_va + SE64_WH_OFF_BSTARRAY_DATA, &data_va) ||
+        !se64_wh_try_load_u32(c, arr_va + SE64_WH_OFF_BSTARRAY_SIZE, &sz)) {
+        return SE64_WH_ERR_MEMORY;
+    }
+    if (sz == 0u) return SE64_WH_OK;
+    if (!data_va) return SE64_WH_ERR_CORRUPT;
+    uint32_t limit = sz < SE64_WH_MAX_ACTORS_SCAN ? sz : (uint32_t)SE64_WH_MAX_ACTORS_SCAN;
+    if ((uint64_t)limit > (UINT64_MAX - data_va) / 4u) return SE64_WH_ERR_CORRUPT;
+
+    uint32_t written = 0u;
+    for (uint32_t i = 0u; i < limit && written < cap; ++i) {
+        uint32_t handle = 0u;
+        if (!se64_wh_try_load_u32(c, data_va + (uint64_t)i * 4u, &handle))
+            return SE64_WH_ERR_MEMORY;
+        uint64_t actor_va = 0u;
+        int hrc = se64_wh_resolve_handle64(c, handle, &actor_va);
+        if (hrc == SE64_WH_ERR_MEMORY) return SE64_WH_ERR_MEMORY;
+        if (hrc != SE64_WH_OK || !actor_va) continue;
+
+        uint8_t ftype = 0u;
+        if (!se64_wh_try_load_u8(c, actor_va + SE64_WH_OFF_FORM_TYPE, &ftype))
+            return SE64_WH_ERR_MEMORY;
+        if (ftype != SE64_WH_FORMTYPE_ACHR) continue;
+
+        Se64WhLightActor64 snap;
+        snap.actor_va = actor_va;
+        snap.form_id = 0u;
+        snap.pos[0] = snap.pos[1] = snap.pos[2] = 0.0f;
+        if (!se64_wh_try_load_u32(c, actor_va + SE64_WH_OFF_FORM_ID, &snap.form_id) ||
+            !se64_wh_try_load_f32(c, actor_va + SE64_WH_OFF_REFR_POSITION + 0u, &snap.pos[0]) ||
+            !se64_wh_try_load_f32(c, actor_va + SE64_WH_OFF_REFR_POSITION + 4u, &snap.pos[1]) ||
+            !se64_wh_try_load_f32(c, actor_va + SE64_WH_OFF_REFR_POSITION + 8u, &snap.pos[2])) {
+            return SE64_WH_ERR_MEMORY;
+        }
+        out[written++] = snap;
+    }
+    *count_out = written;
+    return SE64_WH_OK;
+}
+
 /* Reader 4: Quest stage, flags & bounded stage/objective counts by FormID. */
 static inline int se64_wh_read_quest_stage64(SeCpu *c, uint32_t quest_form_id, Se64WhQuestState64 *out) {
     if (!out) return SE64_WH_ERR_ARG;

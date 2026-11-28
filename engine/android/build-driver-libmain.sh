@@ -19,7 +19,7 @@ set -eu
 
 here=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
 repo=$(CDPATH= cd -- "$here/.." && pwd)
-ndk=${SE64_ANDROID_NDK:-${ANDROID_NDK_HOME:-/opt/android-ndk}}
+ndk=${SE64_ANDROID_NDK:-/sdk/ndk/27.2.12479018}
 staged=${SE64_DRIVER_SOURCE:-/staging/native-local}
 armfull=${SE64_ARMFULL:-/armfull}
 pool=${SE64_POOL:-/pool}
@@ -149,9 +149,8 @@ if [ "$linkage" = exec ]; then
     "${cc}++" -std=gnu++17 -O2 -ffp-contract=off -pthread -fPIC${se64_cpu_flags:+ $se64_cpu_flags} \
         $incs -I"$here/app/src/main/cpp" \
         -c "$here/app/src/main/cpp/se64_present_ahb.cpp" -o "$out/se64_present_ahb.o"
-    "$cc" $flags $incs -c "$repo/android_perf64.c" -o "$out/android_perf64.o"
     "$cc" -shared -o "$out/libmain.so" "$out/se64_main.o" "$out/se64-diagnostics.o" \
-        "$out/se64_present_sw.o" "$out/se64_present_row.o" "$out/se64_present_ahb.o" "$out/android_perf64.o" -L"$armfull/lib" \
+        "$out/se64_present_sw.o" "$out/se64_present_row.o" "$out/se64_present_ahb.o" -L"$armfull/lib" \
         -lSDL2 -llog -landroid -lz -Wl,--no-undefined -Wl,-soname,libmain.so -Wl,-z,max-page-size=16384
     "$cc" $flags $incs -c "$here/driver_exec_entry64.c" -o "$out/driver-exec-entry.o"
 else

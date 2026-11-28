@@ -1672,9 +1672,13 @@ public final class Se64VortexCatalog {
 
         /* Late overrides & compatibility patches (win over base mods) */
         if (n.contains("patch collection") || n.contains("jk's interiors patch")) return 65;
+        if (n.contains("open cities")) return 62;
         if (n.contains("landscape and water fixes") || n.contains("slwf")) return 60;
+        if (n.contains("cinematic conversation camera")
+                || (n.contains("conversation camera") && n.contains("preset"))) return 56;
         if (n.contains("tawoba 6.1 unofficial tweaks") || n.contains("random tawoba")
                 || n.contains("resqueeze")) return 55;
+        if (n.contains("yuriana") && n.contains("holiday")) return 50;
         if (n.contains("cbbe 3ba") || n.contains("3bbb")) return 48;
         if (n.contains("fair skin")) return 46;
         if (n.contains("fnis sexy move") || n.contains("sexy move")) return 44;
@@ -1684,6 +1688,7 @@ public final class Se64VortexCatalog {
         if (n.contains("cutting room floor") || n.contains("alternate start")) return 40;
         if (n.contains("pan_npcs") || n.contains("pandorable")
                 || n.contains("bijin") || n.contains("seranaholic")) return 38;
+        if (n.contains("yuriana") || n.contains("buxom wench")) return 36;
         if (n.contains("ai overhaul") || n.contains("stendarr rising")
                 || n.contains("violens") || n.contains("deadly spell")
                 || n.contains("frozen electrocuted combustion") || n.contains("fec")
@@ -1703,7 +1708,9 @@ public final class Se64VortexCatalog {
                 || n.contains("fores new idles") || n.contains("fnis")
                 || n.contains("cbpc") || n.contains("racemenu") || n.contains("skee")
                 || n.contains("mu dynamic normalmap") || n.contains("modern physique")) return 20;
+        if (n.contains("joy of perspective")) return 19;
         if (n.contains("caliente's beautiful bodies") || n.contains("cbbe")) return 18;
+        if (n.contains("alternate conversation camera")) return 16;
 
         /* UI & Core SKSE Frameworks */
         if (n.contains("skyui") || n.contains("uiextensions")
@@ -1898,6 +1905,7 @@ public final class Se64VortexCatalog {
     private static ModCategory inferModCategory(ManagedMod mod) {
         if ("se64coop".equals(mod.id)) return ModCategory.COOP;
         String nl = mod.name.toLowerCase(Locale.ROOT);
+        if (nl.contains("open cities")) return ModCategory.WORLD;
         if (nl.contains("patch") || nl.contains("fix") || nl.contains("ussep")) return ModCategory.PATCHES;
         if (nl.contains("skyui") || nl.contains("hud") || nl.contains("ui") || nl.contains("sound") || nl.contains("audio")) {
             return ModCategory.UI_AUDIO;
@@ -2460,6 +2468,12 @@ public final class Se64VortexCatalog {
             return 80;
         }
         if (low.startsWith("alternate start")) return 75;
+        if (low.equals("open cities skyrim.esp")) return 70;
+        if (low.startsWith("ocs +") || low.startsWith("ocs_")
+                || low.contains(" - ocs") || low.contains("open cities")
+                || low.endsWith("ocs.esp")) {
+            return 72;
+        }
 
         if (low.contains("patch")
                 || (low.contains(" - ") && (low.contains("ai overhaul") || low.contains("elfx")
@@ -2468,6 +2482,7 @@ public final class Se64VortexCatalog {
                         || low.contains("rskyrimchildren") || low.contains("stendarr")))) {
             return 65;
         }
+        if (low.equals("joy of perspective.esp")) return 62;
         if (low.contains("bijin") || low.contains("seranaholic")
                 || low.contains("pan_npcs") || low.contains("pandorable")
                 || low.contains("rschildren") || low.contains("rs children")) {
@@ -2484,7 +2499,8 @@ public final class Se64VortexCatalog {
         if (low.contains("ai overhaul") || low.contains("cutting room floor")
                 || low.contains("enhancedlightsandfx") || low.contains("elfx")
                 || low.contains("vivid weathers") || low.contains("stendarr")
-                || low.contains("holidays") || low.contains("jk's")
+                || low.contains("holidays") || low.contains("yuriana")
+                || low.contains("buxom wench") || low.contains("jk's")
                 || low.contains("jks ") || low.contains("better roads")
                 || low.contains("point the way") || low.contains("landscape and water fixes")
                 || low.contains("slwf")) {
@@ -2500,6 +2516,10 @@ public final class Se64VortexCatalog {
                 ? Se64ModManager.parseTes4Header(pluginFile) : null;
         if ((hdr != null && hdr.isEsm) || low.endsWith(".esm")) return PluginGroup.MASTER;
         if (low.contains("alternate start")
+                || low.equals("open cities skyrim.esp")
+                || low.startsWith("ocs +")
+                || low.contains(" - ocs")
+                || low.endsWith("ocs.esp")
                 || (low.contains("patch") && !low.contains("unofficial"))) {
             return PluginGroup.LATE;
         }

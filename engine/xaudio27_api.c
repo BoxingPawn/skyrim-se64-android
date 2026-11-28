@@ -309,7 +309,8 @@ struct SeXAudio27{uint64_t base,object,engine;uint32_t refs,generation,voice_cou
   * audio_lock; the switch applier also writes turnfree under audio_lock). */
  uint32_t turnfree,pass_turnfree;
  SeXAudioMixerGuest64 guest_mixer;SeXAudioMixerTurn64 native_turn;FILE*capture;uint64_t capture_frames;uint32_t capture_rate,capture_channels,mix_channels,callback_output;uint64_t delivered_frames;
- SeXAudioOperation*operations,*operation_tail;uint32_t operation_count;};
+ SeXAudioOperation*operations,*operation_tail;uint32_t operation_count;
+ float*mix_bus;size_t mix_bus_cap;};
 /* Guest callbacks can yield their process turn while another guest thread
  * calls XAudio. A global depth protects the live graph; this per-native-thread
  * scope distinguishes illegal same-callback lifecycle calls from another
@@ -828,7 +829,7 @@ static void se_xaudio_diet_read_env64(SeXAudio27*p){
  const char*rb=getenv("SE64_REVERB_BYPASS");p->reverb_bypass=rb&&!strcmp(rb,"1");
 }
 SeXAudio27*se_xaudio27_new(uint64_t base,SeAudioBackend64*b){if(!b||base<=UINT32_MAX||(base&65535)||base>UINT64_MAX-65536)return NULL;SeXAudio27*p=calloc(1,sizeof(*p));if(p){if(pthread_mutex_init(&p->audio_lock,NULL)){free(p);return NULL;}p->base=base;p->backend=b;p->master_index=-1;p->mixer_joined=1;const char*profile=getenv("SE64_REVERB_PROFILE");p->approximate_reverb=profile&&!strcmp(profile,"approximate");se_xaudio_diet_read_env64(p);}return p;}
-int se_xaudio27_delete(SeXAudio27*p){if(!p)return SE_AUDIO_ARGUMENT;if(p->refs||p->engine)return SE_AUDIO_BUSY;if(p->mixer_run||!p->mixer_joined||p->capture)return SE_AUDIO_BUSY;for(unsigned i=0;i<XAUDIO_MAX_XAPOS;i++){se_xapo_reverb_destroy64(&p->xapos[i].reverb);if(p->xapos[i].reverb.original)p->xapos[i].reverb.original_ops->destroy(p->xapos[i].reverb.original);}if(p->original_library)dlclose(p->original_library);if(p->null_sink)fclose(p->null_sink);pthread_mutex_destroy(&p->audio_lock);free(p);return SE_AUDIO_OK;}
+int se_xaudio27_delete(SeXAudio27*p){if(!p)return SE_AUDIO_ARGUMENT;if(p->refs||p->engine)return SE_AUDIO_BUSY;if(p->mixer_run||!p->mixer_joined||p->capture)return SE_AUDIO_BUSY;for(unsigned i=0;i<XAUDIO_MAX_XAPOS;i++){se_xapo_reverb_destroy64(&p->xapos[i].reverb);if(p->xapos[i].reverb.original)p->xapos[i].reverb.original_ops->destroy(p->xapos[i].reverb.original);}if(p->original_library)dlclose(p->original_library);if(p->null_sink)fclose(p->null_sink);free(p->mix_bus);pthread_mutex_destroy(&p->audio_lock);free(p);return SE_AUDIO_OK;}
 /* Guest-turn state is only contested once the native mixer thread exists; the
  * synchronous render path keeps its single-thread behaviour unchanged. */
 static int alock(SeCpu*c,SeXAudio27*p,const char**why){
@@ -1666,30 +1667,95 @@ static int native_effects_block64(SeCpu*c,SeXAudio27*p,SeXAudioVoice*v,
  return rc&&c?(c->error=rc):rc;
 }
 /* Retail 2.7 state-variable filter, independently replayed at original
- * 0x180044940/0x180044bd0/0x18004483c. Separate volatile products preserve
- * x86 MULSS then ADDSS rounding on ARM compilers that otherwise fuse FMA.
+ * 0x180044940/0x180044bd0/0x18004483c. Scoped FP_CONTRACT OFF preserves
+ * exact x86 MULSS then ADDSS rounding on ARM without volatile stack spills.
  * LowPass F=0 and HighPass F=1 follow the original APO's zero/reset path. */
+#pragma STDC FP_CONTRACT OFF
 static void filter_frame64(SeXAudioFilter*f,float*frame,uint32_t channels){
  SeXAudioFilterParameters*p=&f->parameters;
- if((p->type==0&&p->frequency==0)||(p->type==2&&p->frequency==1)){
+ const uint32_t type=p->type;
+ const float freq=p->frequency,ooq=p->one_over_q;
+ if(__builtin_expect((type==0&&freq==0)||(type==2&&freq==1),0)){
   memset(f->low,0,(size_t)channels*4);memset(f->band,0,(size_t)channels*4);memset(frame,0,(size_t)channels*4);return;
  }
  for(uint32_t ch=0;ch<channels;ch++){
-  volatile float damp=p->one_over_q*f->band[ch];
-  float high=(frame[ch]-f->low[ch])-damp;
-  volatile float move=p->frequency*high;
-  float band=move+f->band[ch];
-  volatile float lift=p->frequency*band;
-  float low=lift+f->low[ch];f->low[ch]=low;f->band[ch]=band;
-  frame[ch]=p->type==0?low:p->type==1?band:p->type==2?high:low+high;
+  const float b0=f->band[ch],l0=f->low[ch];
+  const float damp=ooq*b0;
+  const float high=(frame[ch]-l0)-damp;
+  const float move=freq*high;
+  const float band=move+b0;
+  const float lift=freq*band;
+  const float low=lift+l0;
+  f->low[ch]=low;f->band[ch]=band;
+  frame[ch]=type==0?low:type==1?band:type==2?high:low+high;
  }
 }
-static void send_frame64(SeXAudio27*p,SeXAudioVoice*v,const float*src,float*bus,uint32_t frames,uint32_t frame,uint32_t bus_channels){
+static inline void send_frame64(SeXAudio27*p,SeXAudioVoice*v,const float*src,float*bus,uint32_t frames,uint32_t frame,uint32_t bus_channels){
+ const unsigned sc_cnt=v->channels;
+ const float vol=v->volume;
+ const float*const chv=v->channel_volume;
  for(unsigned si=0;si<v->send_count;si++){
-  SeXAudioVoice*d=&p->voices[v->send_index[si]];const float*input=src;float filtered[XAUDIO2_MAX_AUDIO_CHANNELS];
-  if(v->send_flags[si]&0x80){memcpy(filtered,src,(size_t)v->channels*4);filter_frame64(&v->send_filter[si],filtered,v->channels);input=filtered;}
-  float*dst=bus+((size_t)v->send_index[si]*frames+frame)*bus_channels;
-  for(unsigned dc=0;dc<d->channels;dc++){float value=0;for(unsigned sc=0;sc<v->channels;sc++)value+=input[sc]*v->channel_volume[sc]*v->send_matrix[si][sc*d->channels+dc];dst[dc]+=value*v->volume;}
+  SeXAudioVoice*const d=&p->voices[v->send_index[si]];
+  const float*input=src;float filtered[XAUDIO2_MAX_AUDIO_CHANNELS];
+  if(__builtin_expect((v->send_flags[si]&0x80)!=0,0)){memcpy(filtered,src,(size_t)sc_cnt*4);filter_frame64(&v->send_filter[si],filtered,sc_cnt);input=filtered;}
+  float*const dst=bus+((size_t)v->send_index[si]*frames+frame)*bus_channels;
+  const unsigned dc_cnt=d->channels;
+  const float*const mat=v->send_matrix[si];
+  if(__builtin_expect(sc_cnt==1u&&dc_cnt==2u,1)){
+   const float s0=input[0]*chv[0];
+   dst[0]+=(s0*mat[0])*vol;
+   dst[1]+=(s0*mat[1])*vol;
+  }else if(__builtin_expect(sc_cnt==2u&&dc_cnt==2u,1)){
+   const float s0=input[0]*chv[0],s1=input[1]*chv[1];
+   dst[0]+=(s0*mat[0]+s1*mat[2])*vol;
+   dst[1]+=(s0*mat[1]+s1*mat[3])*vol;
+  }else{
+   for(unsigned dc=0;dc<dc_cnt;dc++){float value=0;for(unsigned sc=0;sc<sc_cnt;sc++)value+=input[sc]*chv[sc]*mat[sc*dc_cnt+dc];dst[dc]+=value*vol;}
+  }
+ }
+}
+static void send_block64(SeXAudio27*p,SeXAudioVoice*v,const float*block,float*bus,uint32_t frames,uint32_t bus_channels){
+ const unsigned sc_cnt=v->channels;
+ const float vol=v->volume;
+ const float*const chv=v->channel_volume;
+ for(unsigned si=0;si<v->send_count;si++){
+  SeXAudioVoice*const d=&p->voices[v->send_index[si]];
+  const unsigned dc_cnt=d->channels;
+  const float*const mat=v->send_matrix[si];
+  float*const dst_base=bus+(size_t)v->send_index[si]*frames*bus_channels;
+  if(__builtin_expect((v->send_flags[si]&0x80)!=0,0)){
+   for(uint32_t f=0;f<frames;f++){
+    float filtered[XAUDIO2_MAX_AUDIO_CHANNELS];
+    memcpy(filtered,block+(size_t)f*bus_channels,(size_t)sc_cnt*4);
+    filter_frame64(&v->send_filter[si],filtered,sc_cnt);
+    float*const dst=dst_base+(size_t)f*bus_channels;
+    for(unsigned dc=0;dc<dc_cnt;dc++){float value=0;for(unsigned sc=0;sc<sc_cnt;sc++)value+=filtered[sc]*chv[sc]*mat[sc*dc_cnt+dc];dst[dc]+=value*vol;}
+   }
+  }else if(__builtin_expect(sc_cnt==2u&&dc_cnt==2u,1)){
+   const float c0=chv[0],c1=chv[1],m00=mat[0],m01=mat[1],m10=mat[2],m11=mat[3];
+   for(uint32_t f=0;f<frames;f++){
+    const float*const in=block+(size_t)f*bus_channels;
+    float*const dst=dst_base+(size_t)f*bus_channels;
+    const float s0=in[0]*c0,s1=in[1]*c1;
+    dst[0]+=(s0*m00+s1*m10)*vol;
+    dst[1]+=(s0*m01+s1*m11)*vol;
+   }
+  }else if(__builtin_expect(sc_cnt==1u&&dc_cnt==2u,1)){
+   const float c0=chv[0],m00=mat[0],m01=mat[1];
+   for(uint32_t f=0;f<frames;f++){
+    const float*const in=block+(size_t)f*bus_channels;
+    float*const dst=dst_base+(size_t)f*bus_channels;
+    const float s0=in[0]*c0;
+    dst[0]+=(s0*m00)*vol;
+    dst[1]+=(s0*m01)*vol;
+   }
+  }else{
+   for(uint32_t f=0;f<frames;f++){
+    const float*const in=block+(size_t)f*bus_channels;
+    float*const dst=dst_base+(size_t)f*bus_channels;
+    for(unsigned dc=0;dc<dc_cnt;dc++){float value=0;for(unsigned sc=0;sc<sc_cnt;sc++)value+=in[sc]*chv[sc]*mat[sc*dc_cnt+dc];dst[dc]+=value*vol;}
+   }
+  }
  }
 }
 /* Documented source shortfall, not mastering output bytes. xWMA packet
@@ -1814,7 +1880,10 @@ static int mix_pass(SeCpu*c,SeXAudio27*p,float*out,uint32_t frames,int*advanced)
   return SE_OK;
  }
  unsigned bus_channels=1;for(unsigned i=0;i<p->voice_count;i++)if(p->voices[i].alive&&p->voices[i].channels>bus_channels)bus_channels=p->voices[i].channels;
- size_t bus_samples=(size_t)p->voice_count*frames*bus_channels;float*bus=calloc(bus_samples,sizeof(float));if(!bus)return SE_TARGET;
+ size_t bus_samples=(size_t)p->voice_count*frames*bus_channels;
+ if(bus_samples>p->mix_bus_cap){float*nb=realloc(p->mix_bus,bus_samples*sizeof(float));if(!nb)return SE_TARGET;p->mix_bus=nb;p->mix_bus_cap=bus_samples;}
+ float*bus=p->mix_bus;
+ if(bus_samples)memset(bus,0,bus_samples*sizeof(float));
  unsigned order[XAUDIO_MAX_VOICES],order_count=0;
  for(unsigned i=0;i<p->voice_count;i++)if(p->voices[i].alive&&p->voices[i].kind==1)order[order_count++]=i;
  unsigned source_count=order_count;
@@ -1823,66 +1892,74 @@ static int mix_pass(SeCpu*c,SeXAudio27*p,float*out,uint32_t frames,int*advanced)
  }
  for(unsigned oi=0;oi<order_count;oi++){unsigned vi=order[oi];SeXAudioVoice*v=&p->voices[vi];
   if(v->kind==1){unsigned vi_slot=vi;
-   if(v->flush_count){for(unsigned j=0;j<v->flush_count;j++){int rc=push_event(c,p,vi_slot,v,4,v->flush_contexts[j]);if(rc){free(bus);return rc;}}v->flush_count=0;}
+   if(v->flush_count){for(unsigned j=0;j<v->flush_count;j++){int rc=push_event(c,p,vi_slot,v,4,v->flush_contexts[j]);if(rc)return rc;}v->flush_count=0;}
    if(!(v->flags&1)){
     if(v->flags&2)for(uint32_t f=0;f<frames;f++){
      float src[XAUDIO2_MAX_AUDIO_CHANNELS]={0};
      if(v->creation_flags&8)filter_frame64(&v->filter,src,v->channels);
-     if(v->effect_count&&process_voice_effects64(c,p,v,src)){free(bus);return c?c->error:SE_TARGET;}
+     if(v->effect_count&&process_voice_effects64(c,p,v,src))return c?c->error:SE_TARGET;
      send_frame64(p,v,src,bus,frames,f,bus_channels);
     }
     continue;
    }
-   if(push_event(c,p,vi_slot,v,0,source_bytes_required64(v,m,frames))){free(bus);return SE_TARGET;}
+   if(push_event(c,p,vi_slot,v,0,source_bytes_required64(v,m,frames)))return SE_TARGET;
+   float advance=v->ratio*(float)v->rate/(float)m->rate;
    for(uint32_t f=0;f<frames&&v->queued&&(v->flags&1);f++){SeXAudioBuffer*b=&v->buffers[v->head];
     uint32_t pos=(uint32_t)v->phase;
-    if(!b->started){b->started=1;if(push_event(c,p,vi_slot,v,3,b->context)){free(bus);return SE_TARGET;}if(!(v->flags&1)||!v->queued)break;b=&v->buffers[v->head];pos=(uint32_t)v->phase;}
-    if(b->loops_left&&b->loop_end>b->loop_begin&&pos>=b->loop_end){uint64_t context=b->context;if(b->loops_left!=255)b->loops_left--;v->phase=(double)b->loop_begin+(v->phase-(double)b->loop_end);if(push_event(c,p,vi_slot,v,5,context)){free(bus);return SE_TARGET;}if(!(v->flags&1)||!v->queued)break;b=&v->buffers[v->head];pos=(uint32_t)v->phase;}
-    if(pos>=b->end){/* finish: OnBufferEnd, retire slot, then OnStreamEnd */
-     if(source_finish_buffer64(c,p,vi_slot,v)){free(bus);return SE_TARGET;}
+    if(__builtin_expect(!b->started,0)){b->started=1;if(push_event(c,p,vi_slot,v,3,b->context))return SE_TARGET;if(!(v->flags&1)||!v->queued)break;b=&v->buffers[v->head];pos=(uint32_t)v->phase;advance=v->ratio*(float)v->rate/(float)m->rate;}
+    if(__builtin_expect(b->loops_left&&b->loop_end>b->loop_begin&&pos>=b->loop_end,0)){uint64_t context=b->context;if(b->loops_left!=255)b->loops_left--;v->phase=(double)b->loop_begin+(v->phase-(double)b->loop_end);if(push_event(c,p,vi_slot,v,5,context))return SE_TARGET;if(!(v->flags&1)||!v->queued)break;b=&v->buffers[v->head];pos=(uint32_t)v->phase;advance=v->ratio*(float)v->rate/(float)m->rate;}
+    if(__builtin_expect(pos>=b->end,0)){/* finish: OnBufferEnd, retire slot, then OnStreamEnd */
+     if(source_finish_buffer64(c,p,vi_slot,v))return SE_TARGET;
      if(!v->queued||!(v->flags&1))break;b=&v->buffers[v->head];
-     v->phase=(double)b->cursor;if(!b->started){b->started=1;if(push_event(c,p,vi_slot,v,3,b->context)){free(bus);return SE_TARGET;}if(!(v->flags&1)||!v->queued)break;b=&v->buffers[v->head];}
-     pos=(uint32_t)v->phase;}
+     v->phase=(double)b->cursor;if(!b->started){b->started=1;if(push_event(c,p,vi_slot,v,3,b->context))return SE_TARGET;if(!(v->flags&1)||!v->queued)break;b=&v->buffers[v->head];}
+     pos=(uint32_t)v->phase;advance=v->ratio*(float)v->rate/(float)m->rate;}
     float src[XAUDIO2_MAX_AUDIO_CHANNELS]={0};uint32_t next=pos+1;
 #ifdef XWMA_MIX_DEBUG
     if(v->wma&&pos>=10238&&pos<=10250)fprintf(stderr,"MIXDBG pos=%u next=%u phase=%.9g frac=%.9g ch=%u\n",pos,next,v->phase,v->phase-floor(v->phase),v->channels);
 #endif
     if(b->loops_left&&b->loop_end>b->loop_begin&&next>=b->loop_end)next=b->loop_begin;else if(next>=b->end)next=pos;
-    float frac=v->phase-floor(v->phase);
+    float frac=(float)(v->phase-(double)pos);
     /* The decoder admits at most8 channels (production WMA2 at most2). */
     int16_t wa[8]={0},wz[8]={0};
     if(v->wma){int ready=0;int rc=se_xwma_stream_read64(v->wma,b->wma_stream,b->wma_begin+(uint64_t)pos*v->block_align,(uint8_t*)wa,v->block_align,&ready);
-     if(rc){fprintf(stderr,"xaudio27_wma_processing_stop reason=incremental_decode decoder_status=%d voice=%u position=%u\n",rc,vi_slot,pos);free(bus);return c?stop(c):SE_TARGET;}if(!ready)break;
+     if(rc){fprintf(stderr,"xaudio27_wma_processing_stop reason=incremental_decode decoder_status=%d voice=%u position=%u\n",rc,vi_slot,pos);return c?stop(c):SE_TARGET;}if(!ready)break;
      memcpy(wz,wa,v->block_align);
-     if(frac!=0){rc=se_xwma_stream_read64(v->wma,b->wma_stream,b->wma_begin+(uint64_t)next*v->block_align,(uint8_t*)wz,v->block_align,&ready);if(rc){free(bus);return c?stop(c):SE_TARGET;}if(!ready)break;}
+     if(frac!=0){rc=se_xwma_stream_read64(v->wma,b->wma_stream,b->wma_begin+(uint64_t)next*v->block_align,(uint8_t*)wz,v->block_align,&ready);if(rc)return c?stop(c):SE_TARGET;if(!ready)break;}
+     for(unsigned ch=0;ch<v->channels;ch++){float a=(float)wa[ch]/32768.0f,z=(float)wz[ch]/32768.0f;src[ch]=a+(z-a)*frac;}
+    }else if(__builtin_expect(b->native!=NULL&&v->format!=3&&v->bits==16,1)){
+     const uint8_t*pa=b->native+(uint64_t)pos*v->block_align;
+     const uint8_t*pz=b->native+(uint64_t)next*v->block_align;
+     for(unsigned ch=0;ch<v->channels;ch++){int16_t qa,qz;memcpy(&qa,pa+ch*2,2);memcpy(&qz,pz+ch*2,2);float a=(float)qa/32768.0f,z=(float)qz/32768.0f;src[ch]=a+(z-a)*frac;}
+    }else{
+     for(unsigned ch=0;ch<v->channels;ch++){float a=0,z=0;
+      if(sample_at(c,v,b,pos,ch,&a))return c?c->error:SE_TARGET;
+      z=a;if(sample_at(c,v,b,next,ch,&z))return c?c->error:SE_TARGET;
+      src[ch]=a+(z-a)*frac;}
     }
-    for(unsigned ch=0;ch<v->channels;ch++){float a=0,z=0;
-     if(v->wma){a=(float)wa[ch]/32768.0f;z=(float)wz[ch]/32768.0f;}
-     else{if(sample_at(c,v,b,pos,ch,&a)){int rc=c?c->error:SE_TARGET;free(bus);return rc;}z=a;if(sample_at(c,v,b,next,ch,&z)){int rc=c?c->error:SE_TARGET;free(bus);return rc;}}
-     src[ch]=a+(z-a)*frac;}
     if(v->creation_flags&8)filter_frame64(&v->filter,src,v->channels);
-    if(v->effect_count&&process_voice_effects64(c,p,v,src)){free(bus);return c?c->error:SE_TARGET;}
+    if(v->effect_count&&process_voice_effects64(c,p,v,src))return c?c->error:SE_TARGET;
     send_frame64(p,v,src,bus,frames,f,bus_channels);
-    float advance=v->ratio*(float)v->rate/(float)m->rate;v->phase+=advance;double played=v->sample_frac+advance;uint64_t whole=(uint64_t)played;v->samples_played+=whole;v->sample_frac=played-(double)whole;
+    v->phase+=advance;double played=v->sample_frac+advance;uint64_t whole=(uint64_t)played;v->samples_played+=whole;v->sample_frac=played-(double)whole;
     /* Completion belongs to this pass, including an exact quantum boundary.
      * Keep loop-end handling at the next source position while loops remain. */
-    if(!b->loops_left&&v->phase>=(double)b->end){
-     if(source_finish_buffer64(c,p,vi_slot,v)){free(bus);return SE_TARGET;}
+    if(__builtin_expect(!b->loops_left&&v->phase>=(double)b->end,0)){
+     if(source_finish_buffer64(c,p,vi_slot,v))return SE_TARGET;
+     advance=v->ratio*(float)v->rate/(float)m->rate;
     }
    }
-   if(push_event(c,p,vi_slot,v,1,0)){free(bus);return SE_TARGET;}
+   if(push_event(c,p,vi_slot,v,1,0))return SE_TARGET;
   }else if(v->kind==3){
    float*block=bus+(size_t)vi*frames*bus_channels;
    if(v->guest_effect.xapo){
-    for(uint32_t f=0;f<frames;f++)if(v->creation_flags&8)filter_frame64(&v->filter,block+(size_t)f*bus_channels,v->channels);
+    if(v->creation_flags&8)for(uint32_t f=0;f<frames;f++)filter_frame64(&v->filter,block+(size_t)f*bus_channels,v->channels);
     se_ntdiag_audio_out64();int gb_held=seam_turn_in64(p,&c);
     int gb_rc=gb_held<0?(c?(c->error=SE_TARGET):SE_TARGET):guest_effect_block64(c,p,v,block,frames,bus_channels);
     seam_turn_out64(p,gb_held);se_ntdiag_audio_in64();
-    if(gb_rc){free(bus);return c?c->error:SE_TARGET;}
-    for(uint32_t f=0;f<frames;f++)send_frame64(p,v,block+(size_t)f*bus_channels,bus,frames,f,bus_channels);
+    if(gb_rc)return c?c->error:SE_TARGET;
+    send_block64(p,v,block,bus,frames,bus_channels);
    }else{
-    if(native_effects_block64(c,p,v,block,frames,bus_channels,(v->creation_flags&8)!=0)){free(bus);return c?c->error:SE_TARGET;}
-    for(uint32_t f=0;f<frames;f++)send_frame64(p,v,block+(size_t)f*bus_channels,bus,frames,f,bus_channels);
+    if(native_effects_block64(c,p,v,block,frames,bus_channels,(v->creation_flags&8)!=0))return c?c->error:SE_TARGET;
+    send_block64(p,v,block,bus,frames,bus_channels);
    }
   }
  }
@@ -1890,8 +1967,8 @@ static int mix_pass(SeCpu*c,SeXAudio27*p,float*out,uint32_t frames,int*advanced)
  if(m->guest_effect.xapo){se_ntdiag_audio_out64();int mb_held=seam_turn_in64(p,&c);
   int mb_rc=mb_held<0?(c?(c->error=SE_TARGET):SE_TARGET):guest_effect_block64(c,p,m,master,frames,bus_channels);
   seam_turn_out64(p,mb_held);se_ntdiag_audio_in64();
-  if(mb_rc){free(bus);return c?c->error:SE_TARGET;}}
- if(!m->guest_effect.xapo&&native_effects_block64(c,p,m,master,frames,bus_channels,0)){free(bus);return c?c->error:SE_TARGET;}
+  if(mb_rc)return c?c->error:SE_TARGET;}
+ if(!m->guest_effect.xapo&&native_effects_block64(c,p,m,master,frames,bus_channels,0))return c?c->error:SE_TARGET;
  if(p->native_mix&&p->callback_output){
   /* Preserve final mastering bus, including LFE and out-of-range headroom.
    * AAudio converts to the opened endpoint and saturates exactly once. */
@@ -1901,7 +1978,6 @@ static int mix_pass(SeCpu*c,SeXAudio27*p,float*out,uint32_t frames,int*advanced)
   for(uint32_t f=0;f<frames;f++){float*sample=master+(size_t)f*bus_channels;for(unsigned d=0;d<2;d++){float value=0;for(unsigned ch=0;ch<m->channels;ch++)value+=sample[ch]*m->volume*m->channel_volume[ch]*output_matrix[ch*2+d];out[f*2+d]=value;}}
   for(uint32_t i=0;i<frames*2;i++){if(out[i]>1)out[i]=1;if(out[i]<-1)out[i]=-1;}
  }
- free(bus);
  if(push_engine_callbacks(c,p,1,0))return c?c->error:SE_TARGET;
  return SE_OK;}
 /* round21:se64-glm-revfix Sink parameters snapshotted under audio_lock so the

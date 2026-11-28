@@ -51,11 +51,23 @@ typedef struct Se64SkseMenuWrapSlot64 {
     uint64_t injected_movie;
 } Se64SkseMenuWrapSlot64;
 
+#define SE64_SKSE_MAX_INTERN_FS 64u
+typedef struct Se64SkseInternFs64 {
+    char     name[64];
+    uint64_t bs_va;
+} Se64SkseInternFs64;
+
 typedef struct Se64SkseScaleformCtx64 {
     /* Persistent guest bump arena (allocated via MemoryManager::Allocate) */
     uint64_t guest_arena_base;
     uint32_t guest_arena_cap;
     uint32_t guest_arena_pos;
+
+    /* sksefast: reusable 16-byte NiUpdateData + interned BSFixedString cache (eliminates per-frame arena leak + ctor/dtor/_stricmp storm) */
+    uint64_t           intern_arena_base;
+    uint64_t           upd_ctx_va;
+    Se64SkseInternFs64 intern_fs[SE64_SKSE_MAX_INTERN_FS];
+    uint32_t           intern_fs_count;
 
     /* Guest GFxFunctionHandler vtable & object */
     uint64_t gfx_handler_vtbl_va;
@@ -433,6 +445,43 @@ static inline int se64_skse_scaleform_wrap_menumap64(
     return 0;
 }
 
+/* SKSE64 InputManager::GetMappedKey + InputMap::GamepadMaskToKeycode parity (Odin 3 2026-11-25: the Scaleform and
+ * Papyrus GetMappedKey returned -1, so SkyUI drew "???" / no button art). Layout verified on the live process:
+ * ControlMap* @0x1430fee10 -> InputContext* [18] @+0x60 -> per device (0 kbd, 1 mouse, 2 gamepad, 3 virtual)
+ * BSTArray<UserEventMapping> stride 0x18 {data@0, size@0x10} -> mapping stride 0x18 {BSFixedString eventID@0,
+ * int32 inputKey@8}. Returns the raw inputKey or 0xFF. */
+static inline uint32_t se64_skse_controlmap_lookup64(SeCpu *c, const char *name, uint32_t device, uint32_t context) {
+    if (!name || !name[0] || device > 3u || context >= SE64_SKSE_CONTROLMAP_NUM_CONTEXTS) return 0xFFu;
+    uint64_t cm = 0u, ctx = 0u, data = 0u; uint32_t size = 0u;
+    if (!se64_wh_try_load_u64(c, SE64_SKSE_VA_CONTROL_MAP, &cm) || !cm) return 0xFFu;
+    if (!se64_wh_try_load_u64(c, cm + SE64_SKSE_OFF_CONTROLMAP_CONTEXTS + 8u * context, &ctx) || !ctx) return 0xFFu;
+    const uint64_t arr = ctx + 0x18u * device;
+    if (!se64_wh_try_load_u64(c, arr, &data) || !data || !se64_wh_try_load_u32(c, arr + 0x10u, &size) || size > 512u) return 0xFFu;
+    for (uint32_t k = 0u; k < size; ++k) {
+        uint64_t ev = 0u; uint32_t key = 0u; char nm[64];
+        const uint64_t e = data + 0x18u * (uint64_t)k;
+        if (!se64_wh_try_load_u64(c, e, &ev) || !ev || se64_skse_read_cstr64(c, ev, nm, sizeof nm) <= 0) continue;
+        { const char *x = nm, *y = name; while (*x && *y && (*x | 0x20) == (*y | 0x20)) { ++x; ++y; } if (*x || *y) continue; }
+        if (!se64_wh_try_load_u32(c, e + 8u, &key)) return 0xFFu;
+        return key;
+    }
+    return 0xFFu;
+}
+static inline int32_t se64_skse_mapped_keycode64(uint32_t key, uint32_t device) {
+    if (key == 0xFFu) return -1;
+    if (device == 1u) return (int32_t)key + 256;                       /* kMacro_MouseButtonOffset */
+    if (device == 2u) {
+        switch (key) {                                                  /* GamepadMaskToKeycode */
+            case 0x0001u: return 266; case 0x0002u: return 267; case 0x0004u: return 268; case 0x0008u: return 269;
+            case 0x0010u: return 270; case 0x0020u: return 271; case 0x0040u: return 272; case 0x0080u: return 273;
+            case 0x0100u: return 274; case 0x0200u: return 275; case 0x1000u: return 276; case 0x2000u: return 277;
+            case 0x4000u: return 278; case 0x8000u: return 279; case 0x0009u: return 280; case 0x000au: return 281;
+            default: return -1;
+        }
+    }
+    return (int32_t)key;
+}
+
 static inline int se64_skse_scaleform_handle_gfx_call64(Se64SkseScaleformCtx64 *sf, SeCpu *c) {
     /* Win64: RCX = this (GFxFunctionHandler*), RDX = Params* */
     uint64_t params_va = c->r[2];
@@ -531,7 +580,15 @@ static inline int se64_skse_scaleform_handle_gfx_call64(Se64SkseScaleformCtx64 *
             break;
         }
         case SE64_SKSE_GFXM_GET_MAPPED_KEY: {
-            if (retval_va) (void)se64_skse_gfx_write_number64(c, retval_va, -1.0);
+            /* skse.GetMappedKey(name, deviceType, contextIdx) */
+            int32_t out = -1;
+            char nm[64];
+            if (argc >= 3u && args_va && se64_skse_gfx_read_string64(c, args_va, nm, sizeof nm) >= 0) {
+                const uint32_t dev = (uint32_t)se64_skse_gfx_read_number64(c, args_va + SE64_SKSE_SIZE_GFXVALUE, 0.0);
+                const uint32_t ctx = (uint32_t)se64_skse_gfx_read_number64(c, args_va + 2u * SE64_SKSE_SIZE_GFXVALUE, 0.0);
+                out = se64_skse_mapped_keycode64(se64_skse_controlmap_lookup64(c, nm, dev, ctx), dev);
+            }
+            if (retval_va) (void)se64_skse_gfx_write_number64(c, retval_va, (double)out);
             break;
         }
         default: {

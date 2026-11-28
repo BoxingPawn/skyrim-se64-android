@@ -292,10 +292,8 @@ static inline void se64_skee_mat3_to_quat64(const float m[9], float q[4]) {
 
 /* ---- Shared Guest SceneGraph & NiExtraData Helpers (reused by ExtendedVanilla / PO3 / CBPC) ---- */
 
-static inline uint64_t se64_skee_find_ni_node_ctx64(
-    Se64SkseScaleformCtx64 *arena, SeCpu *c, uint64_t refr_va, const char *node_name
-) {
-    if (!arena || !c || !refr_va || c->r[4] < 0x1000u + 256u) return 0u;
+static inline uint64_t se64_skee_get_root_3d_ctx64(SeCpu *c, uint64_t refr_va) {
+    if (!c || !refr_va || c->r[4] < 0x1000u + 256u) return 0u;
     uint64_t refr_vt = 0u, get3d_fn = 0u;
     if (!se64_wh_try_load_u64(c, refr_va, &refr_vt) || !refr_vt) return 0u;
     if (!se64_wh_try_load_u64(c, refr_vt + SE64_SKSE_VT_REFR_GET3D, &get3d_fn) || !get3d_fn) return 0u;
@@ -305,33 +303,85 @@ static inline uint64_t se64_skee_find_ni_node_ctx64(
     cc.va = get3d_fn; cc.arg_count = 1u; cc.iargs[0] = refr_va;
     uint64_t root_va = 0u;
     if (se64_coop_guest_call64(c, &cc, &root_va) != SE64_WH_OK || !root_va) return 0u;
+    return root_va;
+}
+
+/* sksefast: intern a BSFixedString once per arena lifetime (0 per-frame ctor/dtor/_stricmp, 0 arena leak). */
+static inline uint64_t se64_skee_intern_bsfixed64(
+    Se64SkseScaleformCtx64 *arena, SeCpu *c, const char *node_name, int *is_temp_out
+) {
+    if (is_temp_out) *is_temp_out = 0;
+    if (!arena || !c || !node_name || !node_name[0]) return 0u;
+    if (arena->guest_arena_base && arena->intern_arena_base != arena->guest_arena_base) {
+        arena->intern_arena_base = arena->guest_arena_base;
+        arena->intern_fs_count = 0u;
+        arena->upd_ctx_va = 0u;
+    }
+    const size_t nlen = strlen(node_name);
+    if (nlen < sizeof(arena->intern_fs[0].name)) {
+        for (uint32_t i = 0u; i < arena->intern_fs_count; ++i) {
+            if (strcmp(arena->intern_fs[i].name, node_name) == 0) return arena->intern_fs[i].bs_va;
+        }
+    }
+    uint64_t bs_va = se64_skse_guest_arena_alloc64(arena, c, 16u);
+    uint64_t s_va  = se64_skse_guest_alloc_str64(arena, c, node_name);
+    if (!bs_va || !s_va) return 0u;
+    if (arena->guest_arena_base && arena->intern_arena_base != arena->guest_arena_base) {
+        arena->intern_arena_base = arena->guest_arena_base;
+        arena->intern_fs_count = 0u;
+        arena->upd_ctx_va = 0u;
+    }
+    Se64CoopWin64Call64 cc;
+    memset(&cc, 0, sizeof(cc));
+    cc.va = SE64_SKSE_VA_BSFIXEDSTRING_CTOR; cc.arg_count = 2u;
+    cc.iargs[0] = bs_va; cc.iargs[1] = s_va;
+    (void)se64_coop_guest_call64(c, &cc, NULL);
+    if (nlen < sizeof(arena->intern_fs[0].name) && arena->intern_fs_count < SE64_SKSE_MAX_INTERN_FS) {
+        Se64SkseInternFs64 *ent = &arena->intern_fs[arena->intern_fs_count++];
+        memcpy(ent->name, node_name, nlen + 1u);
+        ent->bs_va = bs_va;
+    } else if (is_temp_out) {
+        *is_temp_out = 1;
+    }
+    return bs_va;
+}
+
+static inline uint64_t se64_skee_find_ni_node_from_root64(
+    Se64SkseScaleformCtx64 *arena, SeCpu *c, uint64_t root_va, const char *node_name
+) {
+    if (!arena || !c || !root_va || c->r[4] < 0x1000u + 256u) return 0u;
     if (!node_name || !node_name[0]) return root_va;
 
     uint64_t root_vt = 0u, byname_fn = 0u;
     if (!se64_wh_try_load_u64(c, root_va, &root_vt) || !root_vt) return 0u;
     if (!se64_wh_try_load_u64(c, root_vt + SE64_SKSE_VT_NIAVOBJ_GETBYNAME, &byname_fn) || !byname_fn) return 0u;
 
-    uint64_t bs_va = se64_skse_guest_arena_alloc64(arena, c, 16u);
-    uint64_t s_va  = se64_skse_guest_alloc_str64(arena, c, node_name);
-    if (!bs_va || !s_va) return 0u;
+    int is_temp = 0;
+    uint64_t bs_va = se64_skee_intern_bsfixed64(arena, c, node_name, &is_temp);
+    if (!bs_va) return 0u;
 
-    memset(&cc, 0, sizeof(cc));
-    cc.va = SE64_SKSE_VA_BSFIXEDSTRING_CTOR; cc.arg_count = 2u;
-    cc.iargs[0] = bs_va; cc.iargs[1] = s_va;
-    (void)se64_coop_guest_call64(c, &cc, NULL);
-
+    Se64CoopWin64Call64 cc;
     memset(&cc, 0, sizeof(cc));
     cc.va = byname_fn; cc.arg_count = 2u;
     cc.iargs[0] = root_va; cc.iargs[1] = bs_va;
     uint64_t node_va = 0u;
     (void)se64_coop_guest_call64(c, &cc, &node_va);
 
-    memset(&cc, 0, sizeof(cc));
-    cc.va = SE64_SKSE_VA_BSFIXEDSTRING_DTOR; cc.arg_count = 1u;
-    cc.iargs[0] = bs_va;
-    (void)se64_coop_guest_call64(c, &cc, NULL);
-
+    if (is_temp) {
+        memset(&cc, 0, sizeof(cc));
+        cc.va = SE64_SKSE_VA_BSFIXEDSTRING_DTOR; cc.arg_count = 1u;
+        cc.iargs[0] = bs_va;
+        (void)se64_coop_guest_call64(c, &cc, NULL);
+    }
     return node_va;
+}
+
+static inline uint64_t se64_skee_find_ni_node_ctx64(
+    Se64SkseScaleformCtx64 *arena, SeCpu *c, uint64_t refr_va, const char *node_name
+) {
+    uint64_t root_va = se64_skee_get_root_3d_ctx64(c, refr_va);
+    if (!root_va) return 0u;
+    return se64_skee_find_ni_node_from_root64(arena, c, root_va, node_name);
 }
 
 static inline void se64_skee_call_update_world64(
@@ -341,8 +391,21 @@ static inline void se64_skee_call_update_world64(
     uint64_t vt = 0u, fn = 0u;
     if (!se64_wh_try_load_u64(c, node_va, &vt) || !vt) return;
     if (!se64_wh_try_load_u64(c, vt + SE64_SKSE_VT_NIAVOBJ_UPDATE_WORLD, &fn) || !fn) return;
-    uint64_t upd_ctx = se64_skse_guest_arena_alloc64(arena, c, 16u);
-    if (!upd_ctx) return;
+    if (arena->guest_arena_base && arena->intern_arena_base != arena->guest_arena_base) {
+        arena->intern_arena_base = arena->guest_arena_base;
+        arena->intern_fs_count = 0u;
+        arena->upd_ctx_va = 0u;
+    }
+    uint64_t upd_ctx = arena->upd_ctx_va;
+    if (!upd_ctx) {
+        upd_ctx = se64_skse_guest_arena_alloc64(arena, c, 16u);
+        if (!upd_ctx) return;
+        if (arena->guest_arena_base && arena->intern_arena_base != arena->guest_arena_base) {
+            arena->intern_arena_base = arena->guest_arena_base;
+            arena->intern_fs_count = 0u;
+        }
+        arena->upd_ctx_va = upd_ctx;
+    }
     (void)se64_coop_try_store_u32(c, upd_ctx + 0u, 0u);
     (void)se64_coop_try_store_u32(c, upd_ctx + 4u, 1u); /* flags bit 0 = update world */
     (void)se64_coop_try_store_u64(c, upd_ctx + 8u, 0u);

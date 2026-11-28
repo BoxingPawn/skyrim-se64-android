@@ -27,10 +27,16 @@
 #ifndef SE64_NT_ENGFIXES64_H
 #define SE64_NT_ENGFIXES64_H
 #pragma STDC FP_CONTRACT OFF
+#if defined(__clang__)
+#pragma clang fp contract(off)
+#endif
 #include "runtime.h"
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
+#if defined(__aarch64__)
+#include <arm_neon.h>
+#endif
 
 #ifdef __cplusplus
 extern "C" {
@@ -51,6 +57,14 @@ static inline int se64_engfixes_on64(void) {
 }
 
 /* Explicit override for HOST A/B differential contracts (-1 resets to re-read env). */
+static inline void se64_ef_fence_rel(void) {
+#if defined(__aarch64__)
+    __asm__ __volatile__("dmb ishst" ::: "memory");
+#else
+    __atomic_thread_fence(__ATOMIC_RELEASE);
+#endif
+}
+
 static inline void se64_engfixes_set64(int mode) {
     __atomic_store_n(&se64_engfixes_state64, mode < 0 ? -1 : (mode ? 1 : 0), __ATOMIC_RELEASE);
 }
@@ -191,7 +205,7 @@ static inline int se64_ef_nitransform_mul64(SeCpu *C) {
     for (unsigned i = 0; i < 13u; ++i) any_nan |= !(o[i] == o[i]);
     if (__builtin_expect(any_nan, 0)) return -1;
     memcpy((void *)(uintptr_t)out_va, o, sizeof o);
-    __atomic_thread_fence(__ATOMIC_RELEASE);
+    se64_ef_fence_rel();
     uint64_t ra = 0;
     memcpy(&ra, (const void *)(uintptr_t)rsp, 8);
     C->r[0] = out_va;
@@ -360,7 +374,7 @@ static inline int se64_ef_frustum_sphere_vis64(SeCpu *C) {
                 wrote_mask = 1;
             }
         }
-        if (wrote_mask) __atomic_thread_fence(__ATOMIC_RELEASE);
+        if (wrote_mask) se64_ef_fence_rel();
     }
     uint64_t ra = 0;
     memcpy(&ra, (const void *)(uintptr_t)rsp, 8);
@@ -415,7 +429,7 @@ static inline int se64_ef_xform_to_shader_mat4_at64(SeCpu *C, uint64_t eye_va) {
     for (unsigned i = 0; i < 16u; ++i) any_nan |= !(o[i] == o[i]);
     if (__builtin_expect(any_nan, 0)) return -1;
     memcpy((void *)(uintptr_t)out_va, o, sizeof o);
-    __atomic_thread_fence(__ATOMIC_RELEASE);
+    se64_ef_fence_rel();
     uint64_t ra = 0;
     memcpy(&ra, (const void *)(uintptr_t)rsp, 8);
     C->r[0] = 0u;
@@ -440,7 +454,11 @@ static inline int se64_ef_aabb_frustum_vis64(SeCpu *C) {
     if (__builtin_expect(!C || C->error || (C->mxcsr & 0xFFC0u) != 0x1F80u, 0)) return -1;
     uint64_t rcx = C->r[1], rdx = C->r[2], rsp = C->r[4];
     if (__builtin_expect(!rdx || !rsp || rdx > UINT64_MAX - 0x64u, 0)) return -1;
+#if defined(__aarch64__)
+    __asm__ __volatile__("dmb ishld" ::: "memory");
+#else
     __atomic_thread_fence(__ATOMIC_ACQUIRE);
+#endif
     uint32_t mask = 0;
     memcpy(&mask, (const void *)(uintptr_t)(rdx + 0x60u), 4);
     uint8_t visible = 1u;
@@ -460,26 +478,103 @@ static inline int se64_ef_aabb_frustum_vis64(SeCpu *C) {
                              !(x_hi == x_hi) || !(x_lo == x_lo) || !(y_hi == y_hi) ||
                              !(y_lo == y_lo) || !(z_hi == z_hi) || !(z_lo == z_lo), 0))
             return -1;
-        int skip_even = (ext[2] == 0.0f);
+        const int skip_even = (ext[2] == 0.0f);
+        const int monotone_box = (ext[0] >= 0.0f && ext[1] >= 0.0f && ext[2] >= 0.0f);
+#if defined(__aarch64__) && defined(__ARM_NEON)
+        const uint32_t am = mask & 0x3fu;
+        if (__builtin_expect(monotone_box && am != 0u, 1)) {
+            const float *const pf = (const float *)(uintptr_t)rdx;
+            const float32x4x4_t p03 = vld4q_f32(pf);
+            const float32x2x4_t p45 = vld4_f32(pf + 16);
+            const float32x4_t z03 = vdupq_n_f32(0.0f);
+            const float32x2_t z45 = vdup_n_f32(0.0f);
+            const float32x4_t vx03 = vbslq_f32(vcgeq_f32(p03.val[0], z03), vdupq_n_f32(x_hi), vdupq_n_f32(x_lo));
+            const float32x4_t vy03 = vbslq_f32(vcgeq_f32(p03.val[1], z03), vdupq_n_f32(y_hi), vdupq_n_f32(y_lo));
+            const float32x4_t vz03 = skip_even ? vdupq_n_f32(z_lo)
+                : vbslq_f32(vcgeq_f32(p03.val[2], z03), vdupq_n_f32(z_hi), vdupq_n_f32(z_lo));
+            const float32x4_t d03 = vsubq_f32(
+                vaddq_f32(
+                    vaddq_f32(vmulq_f32(p03.val[0], vx03), vmulq_f32(p03.val[1], vy03)),
+                    vmulq_f32(vz03, p03.val[2])),
+                p03.val[3]);
+            const float32x2_t vx45 = vbsl_f32(vcge_f32(p45.val[0], z45), vdup_n_f32(x_hi), vdup_n_f32(x_lo));
+            const float32x2_t vy45 = vbsl_f32(vcge_f32(p45.val[1], z45), vdup_n_f32(y_hi), vdup_n_f32(y_lo));
+            const float32x2_t vz45 = skip_even ? vdup_n_f32(z_lo)
+                : vbsl_f32(vcge_f32(p45.val[2], z45), vdup_n_f32(z_hi), vdup_n_f32(z_lo));
+            const float32x2_t d45 = vsub_f32(
+                vadd_f32(
+                    vadd_f32(vmul_f32(p45.val[0], vx45), vmul_f32(p45.val[1], vy45)),
+                    vmul_f32(vz45, p45.val[2])),
+                p45.val[3]);
+            const uint32x4_t ok03 = vandq_u32(
+                vandq_u32(vceqq_f32(p03.val[0], p03.val[0]), vceqq_f32(p03.val[1], p03.val[1])),
+                vandq_u32(vandq_u32(vceqq_f32(p03.val[2], p03.val[2]), vceqq_f32(p03.val[3], p03.val[3])),
+                          vceqq_f32(d03, d03)));
+            const uint32x2_t ok45 = vand_u32(
+                vand_u32(vceq_f32(p45.val[0], p45.val[0]), vceq_f32(p45.val[1], p45.val[1])),
+                vand_u32(vand_u32(vceq_f32(p45.val[2], p45.val[2]), vceq_f32(p45.val[3], p45.val[3])),
+                         vceq_f32(d45, d45)));
+            const uint32x4_t b03 = { 1u, 2u, 4u, 8u };
+            const uint32x2_t b45 = { 16u, 32u };
+            const uint32_t valid6 = vaddvq_u32(vandq_u32(ok03, b03)) |
+                                    vaddv_u32(vand_u32(ok45, b45));
+            if (__builtin_expect((am & ~valid6) == 0u, 1)) {
+                const uint32_t ge0_6 = vaddvq_u32(vandq_u32(vcgeq_f32(d03, z03), b03)) |
+                                       vaddv_u32(vand_u32(vcge_f32(d45, z45), b45));
+                visible = ((am & ~ge0_6) == 0u) ? 1u : 0u;
+                goto ef_aabb_done;
+            }
+        }
+#endif
         for (uint32_t p = 0; p < 6u; ++p) {
             if ((mask & (UINT32_C(1) << p)) == 0u) continue;
             float pl[4];
             memcpy(pl, (const void *)(uintptr_t)(rdx + (uint64_t)p * 16u), sizeof pl);
             int pass = 0;
-            for (unsigned k = 0; k < 8u; ++k) {
-                if (skip_even && !(k & 1u)) continue;
-                float vx = (k & 4u) ? x_lo : x_hi;
-                float vy = (k & 2u) ? y_lo : y_hi;
-                float vz = (k & 1u) ? z_lo : z_hi;
-                float d = se64_ef_fsub32(
+            if (__builtin_expect(monotone_box && pl[0] == pl[0] && pl[1] == pl[1] && pl[2] == pl[2] && pl[3] == pl[3], 1)) {
+                /* IEEE-754 RN monotone P-vertex test: bit-exact iff d is non-NaN; fallback to 8 corners on NaN. */
+                const float vx = (pl[0] >= 0.0f) ? x_hi : x_lo;
+                const float vy = (pl[1] >= 0.0f) ? y_hi : y_lo;
+                const float vz = skip_even ? z_lo : ((pl[2] >= 0.0f) ? z_hi : z_lo);
+                const float d = se64_ef_fsub32(
                     se64_ef_fadd32(
                         se64_ef_fadd32(se64_ef_fmul32(pl[0], vx), se64_ef_fmul32(pl[1], vy)),
                         se64_ef_fmul32(vz, pl[2])),
                     pl[3]);
-                /* comiss d, 0.0f; jae next_plane -> ordered d >= 0.0f (NaN is false) */
                 if (d >= 0.0f) {
                     pass = 1;
-                    break;
+                } else if (__builtin_expect(d < 0.0f, 1)) {
+                    pass = 0;
+                } else {
+                    for (unsigned k = 0; k < 8u; ++k) {
+                        if (skip_even && !(k & 1u)) continue;
+                        const float kx = (k & 4u) ? x_lo : x_hi;
+                        const float ky = (k & 2u) ? y_lo : y_hi;
+                        const float kz = (k & 1u) ? z_lo : z_hi;
+                        const float kd = se64_ef_fsub32(
+                            se64_ef_fadd32(
+                                se64_ef_fadd32(se64_ef_fmul32(pl[0], kx), se64_ef_fmul32(pl[1], ky)),
+                                se64_ef_fmul32(kz, pl[2])),
+                            pl[3]);
+                        if (kd >= 0.0f) { pass = 1; break; }
+                    }
+                }
+            } else {
+                for (unsigned k = 0; k < 8u; ++k) {
+                    if (skip_even && !(k & 1u)) continue;
+                    const float vx = (k & 4u) ? x_lo : x_hi;
+                    const float vy = (k & 2u) ? y_lo : y_hi;
+                    const float vz = (k & 1u) ? z_lo : z_hi;
+                    const float d = se64_ef_fsub32(
+                        se64_ef_fadd32(
+                            se64_ef_fadd32(se64_ef_fmul32(pl[0], vx), se64_ef_fmul32(pl[1], vy)),
+                            se64_ef_fmul32(vz, pl[2])),
+                        pl[3]);
+                    /* comiss d, 0.0f; jae next_plane -> ordered d >= 0.0f (NaN is false) */
+                    if (d >= 0.0f) {
+                        pass = 1;
+                        break;
+                    }
                 }
             }
             if (!pass) {
@@ -488,6 +583,9 @@ static inline int se64_ef_aabb_frustum_vis64(SeCpu *C) {
             }
         }
     }
+#if defined(__aarch64__) && defined(__ARM_NEON)
+ef_aabb_done:;
+#endif
     uint64_t ra = 0;
     memcpy(&ra, (const void *)(uintptr_t)rsp, 8);
     C->r[0] = (uint64_t)visible;
@@ -629,7 +727,7 @@ static inline int se64_ef_bone_quat_sync64(SeCpu *C) {
     for (int32_t i = 0; i < n; ++i) {
         if (dst_vas[i]) memcpy((void *)(uintptr_t)dst_vas[i], out_u32[i], 48u);
     }
-    __atomic_thread_fence(__ATOMIC_RELEASE);
+    se64_ef_fence_rel();
     uint64_t ra = 0;
     memcpy(&ra, (const void *)(uintptr_t)rsp, 8);
     C->r[4] = rsp + 8u;
@@ -669,7 +767,7 @@ static inline int se64_ef_nibound_update64(SeCpu *C) {
     for (unsigned i = 0; i < 4u; ++i) any_nan |= !(o[i] == o[i]);
     if (__builtin_expect(any_nan, 0)) return -1;
     memcpy((void *)(uintptr_t)out_va, o, sizeof o);
-    __atomic_thread_fence(__ATOMIC_RELEASE);
+    se64_ef_fence_rel();
     uint64_t ra = 0;
     memcpy(&ra, (const void *)(uintptr_t)rsp, 8);
     C->r[4] = rsp + 8u;
@@ -752,7 +850,7 @@ static inline int se64_ef_cull_process_with64(SeCpu *C, Se64EfIcallFn64 icall, v
             memcpy(&fl, (const void *)(uintptr_t)(obj_va + 0xf4u), 4);
             fl &= UINT32_C(0xfbffffff);
             memcpy((void *)(uintptr_t)(obj_va + 0xf4u), &fl, 4);
-            __atomic_thread_fence(__ATOMIC_RELEASE);
+            se64_ef_fence_rel();
         }
         uint64_t ra = 0;
         memcpy(&ra, (const void *)(uintptr_t)rsp, 8);
@@ -787,7 +885,7 @@ static inline int se64_ef_cull_process_with64(SeCpu *C, Se64EfIcallFn64 icall, v
     C->r[7]  = obj_va;
     C->r[8]  = (uint64_t)alpha_grp;
     C->r[10] = (uint64_t)alpha_grp;
-    __atomic_thread_fence(__ATOMIC_RELEASE);
+    se64_ef_fence_rel();
 
     int rc = icall(C, vfn, UINT64_C(0x140d419fd), UINT64_C(0x140d41a03), icall_ctx);
     if (__builtin_expect(rc != SE_OK || C->error || C->rip != UINT64_C(0x140d41a03), 0)) {
@@ -811,7 +909,7 @@ static inline int se64_ef_cull_process_with64(SeCpu *C, Se64EfIcallFn64 icall, v
     memcpy(&ra, (const void *)(uintptr_t)rsp, 8);
     C->r[4] = rsp + 8u;
     C->rip = ra;
-    __atomic_thread_fence(__ATOMIC_RELEASE);
+    se64_ef_fence_rel();
     return SE_OK;
 }
 
@@ -822,7 +920,7 @@ static inline int se64_ef_nt_icall64(SeCpu *C, uint64_t target, uint64_t call_pc
     if (NT_LIKELY(nf != 0)) {
         C->r[4] -= 8u;
         memcpy((void *)(uintptr_t)C->r[4], &resume, 8);
-        __atomic_thread_fence(__ATOMIC_RELEASE);
+        se64_ef_fence_rel();
         int rc = nf(C);
         if (NT_UNLIKELY(rc | C->error | (C->rip != resume)))
             return (rc || C->rip != resume) ? nt_bubble64(C, rc, resume) : nt_error64(C, resume);
@@ -947,7 +1045,7 @@ static inline int se64_ef_local_to_model_pose64(SeCpu *C) {
     }
 
     memcpy((void *)(uintptr_t)out_va, out_buf, (size_t)pose_bytes);
-    __atomic_thread_fence(__ATOMIC_RELEASE);
+    se64_ef_fence_rel();
     uint64_t ra = 0;
     memcpy(&ra, (const void *)(uintptr_t)rsp, 8);
     C->r[4] = rsp + 8u;
@@ -1062,7 +1160,7 @@ static inline int se64_ef_fade_update_dist_at64(SeCpu *C, uint64_t tbl_va, uint6
     memcpy((void *)(uintptr_t)outd_va, &dist, 4);
     memcpy((void *)(uintptr_t)(node_va + 0x148u), &old_cur, 4);
     memcpy((void *)(uintptr_t)(node_va + 0x144u), &final_144, 4);
-    __atomic_thread_fence(__ATOMIC_RELEASE);
+    se64_ef_fence_rel();
 
     memset(C->xmm[0], 0, 16);
     memcpy(C->xmm[0], &ret_val, 4);
@@ -1150,7 +1248,7 @@ static inline int se64_ef_nibound_merge_at64(SeCpu *C, uint64_t eps_va) {
     }
 
     memcpy((void *)(uintptr_t)a_va, out, sizeof out);
-    __atomic_thread_fence(__ATOMIC_RELEASE);
+    se64_ef_fence_rel();
     uint64_t ra = 0;
     memcpy(&ra, (const void *)(uintptr_t)rsp, 8);
     C->r[4] = rsp + 8u;
@@ -1192,7 +1290,7 @@ static inline int se64_ef_rpass_list_splice64(SeCpu *C) {
     memcpy(&old_b, (const void *)(uintptr_t)head_b, 8);
     memcpy((void *)(uintptr_t)link_va, &old_b, 8);
     memcpy((void *)(uintptr_t)head_b, &node, 8);
-    __atomic_thread_fence(__ATOMIC_RELEASE);
+    se64_ef_fence_rel();
 
     uint64_t ra = 0;
     memcpy(&ra, (const void *)(uintptr_t)rsp, 8);
@@ -1228,7 +1326,7 @@ static inline int se64_ef_hk_crc32_write64(SeCpu *C) {
             crc = tbl[(crc ^ p[i]) & 0xffu] ^ (crc >> 8);
     }
     memcpy((void *)(uintptr_t)(writer_va + 0x10u), &crc, 4);
-    __atomic_thread_fence(__ATOMIC_RELEASE);
+    se64_ef_fence_rel();
     uint64_t ra = 0;
     memcpy(&ra, (const void *)(uintptr_t)rsp, 8);
     C->r[0] = (uint64_t)(uint32_t)len;
@@ -1316,7 +1414,7 @@ static inline int se64_ef_unpack_quat40_at64(SeCpu *C, uint64_t tls_idx_va, uint
     if (__builtin_expect(any_nan, 0)) return -1;
 
     memcpy((void *)(uintptr_t)dst_va, q, sizeof q);
-    __atomic_thread_fence(__ATOMIC_RELEASE);
+    se64_ef_fence_rel();
     uint64_t ra = 0;
     memcpy(&ra, (const void *)(uintptr_t)rsp, 8);
     C->r[4] = rsp + 8u;

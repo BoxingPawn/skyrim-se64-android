@@ -45,7 +45,11 @@ typedef struct { SeCrashVmDesc64 vm[SE_CRASH_REGS64]; SeCrashHeapDesc64 heap[SE_
 
 __attribute__((weak, visibility("hidden"))) SeCrashRing64 se_crash_ring64;
 __attribute__((weak, visibility("hidden"))) SeCrashRegs64 se_crash_regs64;
+#if defined(__aarch64__) && defined(SE64_MANAGED_BACKING64) && defined(SE64_POSTPREFIX_SWAP_DEFAULT) && !defined(SE64_NO_LOCAL_EXEC_TLS)
+__attribute__((weak, visibility("hidden"), tls_model("local-exec"))) _Thread_local void *se_crash_cpu64;
+#else
 __attribute__((weak, visibility("hidden"))) _Thread_local void *se_crash_cpu64;
+#endif
 __attribute__((weak, visibility("hidden"))) _Thread_local uint32_t se_crash_tid64;
 /* refresh hook for the dumper's module table (set by the installer; NULL = not installed) */
 __attribute__((weak, visibility("hidden"))) void (*se_crash_refresh64)(void);
@@ -75,7 +79,7 @@ static inline void se_crash_event64(uint32_t op, uint64_t address, uint64_t size
     e->op = op; e->tid = se_crash_mytid64();
     __atomic_store_n(&e->seq, i + 1, __ATOMIC_RELEASE);
 }
-static inline void se_crash_note_cpu64(void *cpu) { se_crash_cpu64 = cpu; }
+static inline void se_crash_note_cpu64(void *cpu) { if (__builtin_expect(se_crash_cpu64 != cpu, 0)) se_crash_cpu64 = cpu; }
 
 static inline void se_crash_register_vm64(const SeCrashVmDesc64 *d) {
     int free_slot = -1;

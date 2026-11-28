@@ -686,7 +686,8 @@ public final class Se64VortexModTabController {
                 || low.contains("landscape and water fixes") || low.contains("slwf")) {
             return 3;
         }
-        if (low.contains("tawoba 6.1 unofficial tweaks") || low.contains("random tawoba")
+        if ((low.contains("yuriana") && low.contains("holidays"))
+                || low.contains("tawoba 6.1 unofficial tweaks") || low.contains("random tawoba")
                 || low.contains("resqueeze") || low.contains("3ba") || low.contains("3bbb")
                 || low.contains("fair skin") || low.contains("bijin") || low.contains("seranaholic")
                 || low.contains("pan_npcs") || low.contains("pandorable") || low.contains("fsmp")
