@@ -119,7 +119,7 @@ if want_stage "deps" || [ "$STAGE" = "all" ]; then
       -DSDL2_SOURCE="$SDL2_SRC" \
       -DSE64_CPUFEATURES="$NDK/sources/android/cpufeatures" \
       -DSHADER_COMPILER="$(command -v glslangValidator)" \
-      -DSE64_SDL_PRESENTATION=ON \
+      -DSE64_SDL_PRESENTATION=OFF \
       -DSE64_DXVK_BGRAVTX=ON \
       -DCMAKE_SHARED_LINKER_FLAGS="-Wl,-z,max-page-size=16384"
     cmake --build "$WORK/dxvk-arm64" --target se64_d3d11 se64_dxgi SDL2 -j"$JOBS"
