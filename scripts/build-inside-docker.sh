@@ -50,16 +50,14 @@ want_stage() {
 }
 
 # Run a shell script from read-only /repo after stripping any Windows CR (\r),
-# so Windows Git checkouts (CRLF / no +x bit) never break inside Linux Docker.
+# preserving $0 as the original script path so relative `dirname "$0"` lookups
+# still resolve inside /repo/engine/...!
 run_lf_sh() {
   local src="$1"
   shift
-  local tmp="/tmp/se64_lf_$(basename -- "$src").$$"
-  tr -d '\r' < "$src" > "$tmp"
-  bash "$tmp" "$@"
-  local rc=$?
-  rm -f "$tmp"
-  return "$rc"
+  local body
+  body="$(tr -d '\r' < "$src")"
+  bash -c "$body" "$src" "$@"
 }
 
 # ------------------------------------------------------------------------------
@@ -109,9 +107,10 @@ if want_stage "deps" || [ "$STAGE" = "all" ]; then
   if [ ! -s "$WORK/dxvk-arm64/libse64_d3d11.so" ] || [ ! -s "$WORK/dxvk-arm64/SDL2/libSDL2.so" ]; then
     DXVK_PATCHED="$WORK/dxvk-src-patched"
     DXVK_CMAKE="$WORK/dxvk-cmake-d3d11"
-    rm -rf "$DXVK_PATCHED" "$DXVK_CMAKE"
+    rm -rf "$DXVK_PATCHED" "$DXVK_CMAKE" "$WORK/dxvk-arm64"
     cp -a "$DXVK_SRC" "$DXVK_PATCHED"
     cp -a "$ENG/d3d11" "$DXVK_CMAKE"
+    sed -i 's/\r$//' "$DXVK_CMAKE/CMakeLists.txt" "$DXVK_CMAKE/dxvk-se64-bgravtx.patch"
     sed -i 's/PRIVATE -O1/PRIVATE -O2 -march=armv8.2-a+lse/g; s/platform_se64\.cpp/platform_offscreen.cpp/g' "$DXVK_CMAKE/CMakeLists.txt"
     (
       cd "$DXVK_PATCHED"

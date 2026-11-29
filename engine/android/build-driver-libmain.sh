@@ -120,7 +120,7 @@ fi
 # Native providers are recompiled from this checkout with -fPIC: the armfull
 # package objects were built -fPIE and their local-exec TLS relocations
 # (se_region_hint) cannot be linked into a shared object.
-SE64_ANDROID_NDK="$ndk" sh "$here/build-audio-providers.sh" "$repo" "$out" "$sdl_inc" "$ffmpeg"
+SE64_ANDROID_NDK="$ndk" sh -c "$(tr -d '\r' < "$here/build-audio-providers.sh")" "$here/build-audio-providers.sh" "$repo" "$out" "$sdl_inc" "$ffmpeg"
 "$cc" $flags $incs -c "$repo/input/dinput8_api.c" -o "$out/dinput8.o"
 "$cc" $flags $incs -c "$repo/native_window_sdl.c" -o "$out/native-window-sdl.o"
 # WIC lossless BMP/PNG provider uses Android system libz (no libpng/FFmpeg codec).
@@ -209,6 +209,7 @@ if [ "$link_mode" = '-pie' ]; then
         --readelf "$readelf" \
         --objdump "$ndk/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-objdump" || exit 2
     if [ "${SE64_SKIP_DRIVER_START_GATE:-0}" != 1 ] \
+       && [ -s "$repo/driver_start_gate64.sh" ] \
        && command -v qemu-aarch64-static >/dev/null 2>&1 \
        && [ -s "$ffmpeg/lib/libavcodec.a" ]; then
         gate_inputs="$out/driverstart-inputs"
