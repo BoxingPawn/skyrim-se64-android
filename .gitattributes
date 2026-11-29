@@ -1,0 +1,29 @@
+# Enforce Unix LF line endings across all platforms (prevents Windows Git CRLF
+# from breaking Linux Docker builds, shell scripts, and git apply / patch files).
+* text=auto eol=lf
+*.sh text eol=lf
+*.patch text eol=lf
+*.py text eol=lf
+*.c text eol=lf
+*.cc text eol=lf
+*.cpp text eol=lf
+*.h text eol=lf
+*.hpp text eol=lf
+*.S text eol=lf
+*.java text eol=lf
+*.rs text eol=lf
+*.toml text eol=lf
+*.lock text eol=lf
+*.yml text eol=lf
+*.yaml text eol=lf
+*.json text eol=lf
+*.xml text eol=lf
+*.md text eol=lf
+Dockerfile* text eol=lf
+CMakeLists.txt text eol=lf
+*.png binary
+*.jpg binary
+*.jpeg binary
+*.webp binary
+*.ico binary
+*.bin binary

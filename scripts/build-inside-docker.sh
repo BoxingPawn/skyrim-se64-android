@@ -49,6 +49,19 @@ want_stage() {
   [ "$STAGE" = "all" ] || [ "$STAGE" = "$1" ]
 }
 
+# Run a shell script from read-only /repo after stripping any Windows CR (\r),
+# so Windows Git checkouts (CRLF / no +x bit) never break inside Linux Docker.
+run_lf_sh() {
+  local src="$1"
+  shift
+  local tmp="/tmp/se64_lf_$(basename -- "$src").$$"
+  tr -d '\r' < "$src" > "$tmp"
+  bash "$tmp" "$@"
+  local rc=$?
+  rm -f "$tmp"
+  return "$rc"
+}
+
 # ------------------------------------------------------------------------------
 # Stage 1: Verify GOG SkyrimSE.exe pin
 # ------------------------------------------------------------------------------
@@ -67,7 +80,7 @@ echo "OK: SkyrimSE.exe verified ($GOT_SHA)"
 if want_stage "deps" || [ "$STAGE" = "all" ]; then
   echo "=== [2/8] Building Berkeley SoftFloat-3e (ARM64 PIC) ==="
   if [ ! -s "$WORK/softfloat-arm64.a" ]; then
-    sh "$ENG/build_softfloat_pic64.sh" \
+    run_lf_sh "$ENG/build_softfloat_pic64.sh" \
       "$ENG/third_party/softfloat" \
       "$WORK/softfloat-arm64.a" \
       "$CC" "$AR"
@@ -85,7 +98,7 @@ if want_stage "deps" || [ "$STAGE" = "all" ]; then
   SE64_FFMPEG_ARM64="$WORK/ffmpeg-arm64/install" \
   SE64_FFMPEG_JOBS="$JOBS" \
   ANDROID_NDK_HOME="$NDK" \
-    sh "$ENG/armrun/build-ffmpeg-arm64.sh"
+    run_lf_sh "$ENG/armrun/build-ffmpeg-arm64.sh"
 
   # ----------------------------------------------------------------------------
   # Stage 4: SDL2 + DXVK-Native (libSDL2.so, libse64_d3d11.so, libse64_dxgi.so)
@@ -105,7 +118,7 @@ if want_stage "deps" || [ "$STAGE" = "all" ]; then
       for pf in dxvk-se64-dxvkopt.patch dxvk-se64-dxvkslice.patch dxvk-se64-fbds-copy.patch \
                 dxvk-se64-presentcb.patch dxvk-se64-qdeadlock.patch dxvk-se64-fused72.patch \
                 dxvk-se64-fused73.patch dxvk-se64-gpu77.patch; do
-        [ -f "$ENG/d3d11/$pf" ] && patch -p1 --no-backup-if-mismatch -i "$ENG/d3d11/$pf"
+        [ -f "$ENG/d3d11/$pf" ] && tr -d '\r' < "$ENG/d3d11/$pf" | patch -p1 --no-backup-if-mismatch
       done
     )
     mkdir -p "$WORK/dxvk-arm64"
@@ -150,7 +163,7 @@ if want_stage "deps" || [ "$STAGE" = "all" ]; then
   SE64_DXGI_PROVIDER="$WORK/jnilibs/arm64-v8a/libse64_dxgi.so" \
   SE64_DXVK_NATIVE_INCLUDE="$DXVK_SRC/include/native" \
   CXX="$CXX" NM="$NM" \
-    sh "$ENG/d3d11/build-guest-bridges.sh" arm64
+    run_lf_sh "$ENG/d3d11/build-guest-bridges.sh" arm64
   cp -L "$WORK/bridges/libse64_d3d11_guest_bridge.so" "$WORK/jnilibs/arm64-v8a/"
   cp -L "$WORK/bridges/libse64_dxgi_guest_bridge.so"  "$WORK/jnilibs/arm64-v8a/"
 fi
@@ -466,7 +479,7 @@ PY
   SE64_SDL_INCLUDE="/opt/upstream/dxvk-android/android/app/jni/SDL2/include" \
   SE64_FFMPEG_ARM64="$WORK/ffmpeg-arm64/install" \
   SE64_DRIVER_OUT="$DRV_OUT" \
-    sh "$ENG/android/build-driver-libmain.sh"
+    run_lf_sh "$ENG/android/build-driver-libmain.sh"
 
   # Driver gates: exports + no se_f_* leak + LRCPC2=0
   "$PY" "$ENG/driver_exports64.py" check --driver "$DRV_OUT/libse64_driver_exec.so" --nm "$NM"
@@ -500,7 +513,7 @@ if want_stage "java" || want_stage "apk" || [ "$STAGE" = "all" ]; then
   echo "OK: classes.dex built ($(du -h "$APK_WORK/dex/classes.dex" | awk '{print $1}'))"
 
   if want_stage "apk" || [ "$STAGE" = "all" ]; then
-    SE64_LLVM_NM="$NM" "$ENG/android/check-jni-natives.sh" "$APK_WORK/classes" "$WORK/jnilibs/arm64-v8a"
+    SE64_LLVM_NM="$NM" run_lf_sh "$ENG/android/check-jni-natives.sh" "$APK_WORK/classes" "$WORK/jnilibs/arm64-v8a"
     "$BT/aapt2" compile --dir "$ENG/android/app/src/main/res" -o "$APK_WORK/res.zip"
     "$BT/aapt2" link -o "$APK_WORK/base.apk" -I "$JAR" \
       "$APK_WORK/res.zip" \

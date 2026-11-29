@@ -81,11 +81,13 @@ RUN mkdir -p /opt/upstream/ffmpeg \
     && (cd /opt/upstream/ffmpeg && sha256sum -c ffmpeg-6.1.2.tar.xz.sha256)
 
 # Pre-fetch upstream DXVK-Native + SDL2 Android base (ttom795/Skyrim_Android @ 0819237) and apply SE64 patch
+# Strip CR (\r) defensively so Windows Git CRLF checkouts never break git apply.
 COPY patches/dxvk-android-se64.patch /opt/upstream/dxvk-android-se64.patch
-RUN git clone --depth 1 https://github.com/ttom795/Skyrim_Android.git /opt/upstream/dxvk-android \
+RUN sed -i 's/\r$//' /opt/upstream/dxvk-android-se64.patch \
+    && git clone --depth 1 https://github.com/ttom795/Skyrim_Android.git /opt/upstream/dxvk-android \
     && cd /opt/upstream/dxvk-android \
-    && git fetch --depth 1 origin 0819237bac51dc6f68c1a299c30359376ba0331d || true \
-    && git checkout 0819237bac51dc6f68c1a299c30359376ba0331d || true \
+    && git fetch --depth 1 origin 0819237bac51dc6f68c1a299c30359376ba0331d \
+    && git checkout 0819237bac51dc6f68c1a299c30359376ba0331d \
     && git apply /opt/upstream/dxvk-android-se64.patch \
     && rm -rf .git
 

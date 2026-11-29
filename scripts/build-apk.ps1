@@ -21,10 +21,11 @@ param(
     [string]$WorkDir = "",
     [int]$Jobs = [Environment]::ProcessorCount,
     [string]$Image = "skyrim-se64-builder:latest",
-    [string]$PullImage = "",
+    [string]$PullImage = "ghcr.io/zwaetschge/skyrim-se64-builder:latest",
     [ValidateSet("all", "deps", "sidecar", "esp", "java", "lift", "driver", "apk")]
     [string]$Stage = "all",
     [switch]$NoBuildImage,
+    [switch]$LocalBuildImage,
     [string]$Version = "0.1.0-se64",
     [int]$VersionCode = 11,
     [string]$Keystore = "",
@@ -101,21 +102,26 @@ New-Item -ItemType Directory -Force -Path $OutDir, $WorkDir | Out-Null
 $OutDir  = (Resolve-Path $OutDir).Path
 $WorkDir = (Resolve-Path $WorkDir).Path
 
-# 3. Pull or build clean-room Docker builder image
-if (-not [string]::IsNullOrWhiteSpace($PullImage)) {
-    Write-Host "==> [Host] Pulling prebuilt clean-room builder image ($PullImage)..." -ForegroundColor Cyan
-    & docker pull $PullImage
-    if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-    & docker tag $PullImage $Image
-    if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-    $NoBuildImage = $true
-}
-
+# 3. Pull prebuilt clean-room Docker builder image (or build locally if requested/unavailable)
 $imgExists = $false
 & docker image inspect $Image *> $null
 if ($LASTEXITCODE -eq 0) { $imgExists = $true }
 
-if (-not $NoBuildImage -or -not $imgExists) {
+if (-not $LocalBuildImage -and -not $imgExists -and -not [string]::IsNullOrWhiteSpace($PullImage)) {
+    Write-Host "==> [Host] Pulling prebuilt clean-room builder image ($PullImage)..." -ForegroundColor Cyan
+    & docker pull $PullImage
+    if ($LASTEXITCODE -eq 0) {
+        & docker tag $PullImage $Image
+        if ($LASTEXITCODE -eq 0) {
+            $imgExists = $true
+            $NoBuildImage = $true
+        }
+    } else {
+        Write-Host "    Pull unavailable; falling back to local Docker image build..." -ForegroundColor Yellow
+    }
+}
+
+if ($LocalBuildImage -or (-not $NoBuildImage -and -not $imgExists)) {
     Write-Host "==> [Host] Building clean-room Docker builder image ($Image)..." -ForegroundColor Cyan
     Write-Host "    (First build downloads Android NDK/SDK, Rust, FFmpeg, and DXVK sources ~10-20 min; cached afterwards.)"
     & docker build --progress=plain -f (Join-Path $Repo "docker\Dockerfile.builder") -t $Image $Repo
@@ -152,7 +158,7 @@ $dockerArgs += @(
     "-e", "SE64_KS_PASS=$KsPass",
     "-e", "SE64_KEY_PASS=$KeyPass",
     $Image,
-    "/repo/scripts/build-inside-docker.sh"
+    "-c", "tr -d '\r' < /repo/scripts/build-inside-docker.sh > /tmp/build-inside-docker.sh && exec /bin/bash /tmp/build-inside-docker.sh"
 )
 
 & docker @dockerArgs

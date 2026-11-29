@@ -199,16 +199,24 @@ WORK_MNT="$(to_docker_mount_path "$WORK_DIR")"
 OUT_MNT="$(to_docker_mount_path "$OUT_DIR")"
 
 # ------------------------------------------------------------------------------
-# 3. Pull or build clean-room Docker builder image
+# 3. Pull prebuilt clean-room Docker builder image (or build locally)
 # ------------------------------------------------------------------------------
+DEFAULT_PULL_IMAGE="ghcr.io/zwaetschge/skyrim-se64-builder:latest"
 if [ -n "$PULL_IMAGE" ]; then
   echo "==> [Host] Pulling prebuilt clean-room builder image ($PULL_IMAGE)..."
   docker pull "$PULL_IMAGE"
   docker tag "$PULL_IMAGE" "$IMAGE"
   BUILD_IMAGE=0
+elif [ "$BUILD_IMAGE" -eq 1 ] && ! docker image inspect "$IMAGE" >/dev/null 2>&1; then
+  echo "==> [Host] Pulling prebuilt clean-room builder image ($DEFAULT_PULL_IMAGE)..."
+  if docker pull "$DEFAULT_PULL_IMAGE" && docker tag "$DEFAULT_PULL_IMAGE" "$IMAGE"; then
+    BUILD_IMAGE=0
+  else
+    echo "    Pull unavailable; falling back to local Docker image build..."
+  fi
 fi
 
-if [ "$BUILD_IMAGE" -eq 1 ] || ! docker image inspect "$IMAGE" >/dev/null 2>&1; then
+if ! docker image inspect "$IMAGE" >/dev/null 2>&1; then
   echo "==> [Host] Building clean-room Docker builder image ($IMAGE)..."
   echo "    (First build downloads Android NDK/SDK, Rust, FFmpeg, and DXVK sources ~10-20 min; cached afterwards.)"
   docker build --progress=plain -f "$REPO_MNT/docker/Dockerfile.builder" -t "$IMAGE" "$REPO_MNT"
@@ -249,7 +257,7 @@ docker run --rm --network none \
   -e "SE64_KEY_PASS=$KEY_PASS" \
   -e "SE64_HOST_UID=$HOST_UID" \
   -e "SE64_HOST_GID=$HOST_GID" \
-  "$IMAGE" /repo/scripts/build-inside-docker.sh
+  "$IMAGE" -c "tr -d '\r' < /repo/scripts/build-inside-docker.sh > /tmp/build-inside-docker.sh && exec /bin/bash /tmp/build-inside-docker.sh"
 
 echo "==> Build finished! Artifacts in: $OUT_DIR"
 ls -lh "$OUT_DIR"
