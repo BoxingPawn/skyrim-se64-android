@@ -121,11 +121,44 @@ public final class Se64ConfigStore {
         }
     }
 
+    public enum AspectRatio {
+        ASPECT_16_9("16:9", 1920, 1080, "16:9", "16:9"),
+        ASPECT_16_10("16:10", 1600, 1000, "16:10", "16:10"),
+        ASPECT_4_3("4:3", 1440, 1080, "4:3 (Fold)", "4:3 (Fold)");
+
+        public final String id;
+        public final int baseWidth;
+        public final int baseHeight;
+        public final String label;
+        public final String labelEn;
+
+        AspectRatio(String id, int baseWidth, int baseHeight, String label, String labelEn) {
+            this.id = id;
+            this.baseWidth = baseWidth;
+            this.baseHeight = baseHeight;
+            this.label = label;
+            this.labelEn = labelEn;
+        }
+
+        public String label(boolean de) { return de ? label : labelEn; }
+        public String baseWxh() { return baseWidth + "x" + baseHeight; }
+
+        public static AspectRatio fromSize(int w, int h) {
+            if (w <= 0 || h <= 0) return ASPECT_16_9;
+            float r = (float) w / (float) h;
+            if (r < 1.47f) return ASPECT_4_3;
+            if (r < 1.69f) return ASPECT_16_10;
+            return ASPECT_16_9;
+        }
+    }
+
     public enum ResolutionPreset {
         RES_720P(1280, 720, "1280x720 (HD, max. Performance)"),
         RES_810P(1440, 810, "1440x810 (75% + FSR 1.0)"),
         RES_864P(1536, 864, "1536x864 (80% + FSR 1.0)"),
-        RES_1080P(1920, 1080, "1920x1080 (Full HD Nativ - Empfohlen)");
+        RES_1080P(1920, 1080, "1920x1080 (Full HD Nativ - Empfohlen)"),
+        RES_1000P_16_10(1600, 1000, "1600x1000 (16:10 Nativ)"),
+        RES_1080P_4_3(1440, 1080, "1440x1080 (4:3 Z Fold Nativ)");
 
         public final int width;
         public final int height;
@@ -145,6 +178,9 @@ public final class Se64ConfigStore {
             for (ResolutionPreset r : values()) {
                 if (r.width == w && r.height == h) return r;
             }
+            AspectRatio ar = AspectRatio.fromSize(w, h);
+            if (ar == AspectRatio.ASPECT_4_3) return RES_1080P_4_3;
+            if (ar == AspectRatio.ASPECT_16_10) return RES_1000P_16_10;
             if (w <= 1280) return RES_720P;
             if (w <= 1440) return RES_810P;
             if (w < 1920) return RES_864P;
@@ -160,8 +196,9 @@ public final class Se64ConfigStore {
 
     public static final class GraphicsConfig {
         public QualityPreset quality = QualityPreset.HIGH_COOL;
+        public AspectRatio aspectRatio = AspectRatio.ASPECT_16_9;
         public ResolutionPreset resolution = ResolutionPreset.RES_1080P;
-        /** Fine-grained render scale percent: 50..100 in 5% steps (default 100 = 1920x1080 native). */
+        /** Fine-grained render scale percent: 50..100 in 5% steps (default 100 = native for chosen aspect ratio). */
         public int renderScalePct = 100;
         public boolean fsrEnabled = false;
         public String fsrSharp = "0.2";
@@ -179,10 +216,16 @@ public final class Se64ConfigStore {
         public boolean dialogueSubtitles = false;
         public boolean generalSubtitles = false;
 
+        public AspectRatio effectiveAspectRatio() {
+            return aspectRatio != null ? aspectRatio : AspectRatio.ASPECT_16_9;
+        }
+
         public int effectiveScalePct() {
             int p = renderScalePct;
             if (p < 50 || p > 100) {
-                if (resolution == ResolutionPreset.RES_1080P) return 100;
+                if (resolution == ResolutionPreset.RES_1080P
+                        || resolution == ResolutionPreset.RES_1000P_16_10
+                        || resolution == ResolutionPreset.RES_1080P_4_3) return 100;
                 if (resolution == ResolutionPreset.RES_864P) return 80;
                 if (resolution == ResolutionPreset.RES_810P) return 75;
                 return 65;
@@ -191,21 +234,61 @@ public final class Se64ConfigStore {
         }
 
         public int renderWidth() {
-            return scaleWidth(effectiveScalePct());
+            return scaleWidth(effectiveAspectRatio(), effectiveScalePct());
         }
 
         public int renderHeight() {
-            return scaleHeight(effectiveScalePct());
+            return scaleHeight(effectiveAspectRatio(), effectiveScalePct());
         }
 
         public String renderWxh() {
             return renderWidth() + "x" + renderHeight();
         }
+
+        public String outputWxh() {
+            return effectiveAspectRatio().baseWxh();
+        }
     }
 
     /** 16:9 render width for scale percentage (50..100 in 5% steps, even/16-friendly). */
     public static int scaleWidth(int pct) {
+        return scaleWidth(AspectRatio.ASPECT_16_9, pct);
+    }
+
+    /** Aspect-aware render width for scale percentage (50..100 in 5% steps, 8/16-aligned). */
+    public static int scaleWidth(AspectRatio ar, int pct) {
         int clamped = Math.max(50, Math.min(100, ((pct + 2) / 5) * 5));
+        AspectRatio a = ar != null ? ar : AspectRatio.ASPECT_16_9;
+        if (a == AspectRatio.ASPECT_4_3) {
+            switch (clamped) {
+                case 50: return 720;
+                case 55: return 792;
+                case 60: return 864;
+                case 65: return 936;
+                case 70: return 1008;
+                case 75: return 1080;
+                case 80: return 1152;
+                case 85: return 1224;
+                case 90: return 1296;
+                case 95: return 1368;
+                default: return 1440;
+            }
+        }
+        if (a == AspectRatio.ASPECT_16_10) {
+            switch (clamped) {
+                case 50: return 800;
+                case 55: return 880;
+                case 60: return 960;
+                case 65: return 1040;
+                case 70: return 1120;
+                case 75: return 1200;
+                case 80: return 1280;
+                case 85: return 1360;
+                case 90: return 1440;
+                case 95: return 1520;
+                default: return 1600;
+            }
+        }
         switch (clamped) {
             case 50: return 960;
             case 55: return 1056;
@@ -223,7 +306,28 @@ public final class Se64ConfigStore {
 
     /** 16:9 render height for scale percentage (50..100 in 5% steps, even). */
     public static int scaleHeight(int pct) {
+        return scaleHeight(AspectRatio.ASPECT_16_9, pct);
+    }
+
+    /** Aspect-aware render height for scale percentage (50..100 in 5% steps, even). */
+    public static int scaleHeight(AspectRatio ar, int pct) {
         int clamped = Math.max(50, Math.min(100, ((pct + 2) / 5) * 5));
+        AspectRatio a = ar != null ? ar : AspectRatio.ASPECT_16_9;
+        if (a == AspectRatio.ASPECT_16_10) {
+            switch (clamped) {
+                case 50: return 500;
+                case 55: return 550;
+                case 60: return 600;
+                case 65: return 650;
+                case 70: return 700;
+                case 75: return 750;
+                case 80: return 800;
+                case 85: return 850;
+                case 90: return 900;
+                case 95: return 950;
+                default: return 1000;
+            }
+        }
         switch (clamped) {
             case 50: return 540;
             case 55: return 594;
@@ -240,8 +344,13 @@ public final class Se64ConfigStore {
     }
 
     public static int scalePctFromWidth(int w) {
+        return scalePctFromWidth(AspectRatio.ASPECT_16_9, w);
+    }
+
+    public static int scalePctFromWidth(AspectRatio ar, int w) {
         if (w <= 0) return 80;
-        int pct = Math.round((w * 100f) / 1920f);
+        float baseW = ar != null ? (float) ar.baseWidth : 1920f;
+        int pct = Math.round((w * 100f) / baseW);
         pct = ((pct + 2) / 5) * 5;
         return Math.max(50, Math.min(100, pct));
     }
@@ -625,8 +734,9 @@ public final class Se64ConfigStore {
                 prefsH = Integer.parseInt(p[1]);
             } catch (NumberFormatException ignore) {}
         }
+        cfg.aspectRatio = AspectRatio.fromSize(prefsW, prefsH);
         cfg.resolution = ResolutionPreset.fromSize(prefsW, prefsH);
-        cfg.renderScalePct = scalePctFromWidth(prefsW);
+        cfg.renderScalePct = scalePctFromWidth(cfg.aspectRatio, prefsW);
 
         if (env.containsKey("SE64_PRESENT_AHB_FSR")) {
             cfg.fsrEnabled = !"0".equals(env.get("SE64_PRESENT_AHB_FSR"));
@@ -1093,14 +1203,20 @@ public final class Se64ConfigStore {
         }
 
         int scalePct = cfg.effectiveScalePct();
-        if (scalePct >= 100) {
+        AspectRatio ar = cfg.effectiveAspectRatio();
+        if (scalePct >= 100 && ar == AspectRatio.ASPECT_16_9) {
             managed.put("SE64_RENDER_RES", null);
+            managed.put("SE64_PRESENT_AHB_OUT_SIZE", null);
+            managed.put("SE64_PRESENT_AHB_FSR", null);
+            managed.put("SE64_PRESENT_AHB_FSR_SHARP", null);
+        } else if (scalePct >= 100) {
+            managed.put("SE64_RENDER_RES", cfg.renderWxh());
             managed.put("SE64_PRESENT_AHB_OUT_SIZE", null);
             managed.put("SE64_PRESENT_AHB_FSR", null);
             managed.put("SE64_PRESENT_AHB_FSR_SHARP", null);
         } else {
             managed.put("SE64_RENDER_RES", cfg.renderWxh());
-            managed.put("SE64_PRESENT_AHB_OUT_SIZE", "1920x1080");
+            managed.put("SE64_PRESENT_AHB_OUT_SIZE", cfg.outputWxh());
             managed.put("SE64_PRESENT_AHB_FSR", cfg.fsrEnabled ? "1" : "0");
             managed.put("SE64_PRESENT_AHB_FSR_SHARP", cfg.fsrEnabled ? normalizeSharp(cfg.fsrSharp) : null);
         }

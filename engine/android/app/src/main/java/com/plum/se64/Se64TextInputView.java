@@ -64,6 +64,26 @@ final class Se64TextInputView extends View implements View.OnKeyListener {
         setShown(false);
     }
 
+    /**
+     * One-tap in-game console shortcut: sends a balanced Grave/Tilde ({@code ~})
+     * DirectInput key press/release and pops up the Android soft keyboard so
+     * commands can be typed immediately. If the soft keyboard is already open,
+     * sends {@code ~} to close the console and dismisses the keyboard once the
+     * balanced key-up transition finishes.
+     */
+    void toggleConsoleWithKeyboard(Runnable onHidden) {
+        if (!shown) {
+            show();
+            queue.tap(KeyEvent.KEYCODE_GRAVE);
+        } else {
+            queue.tap(KeyEvent.KEYCODE_GRAVE);
+            handler.postDelayed(() -> {
+                hide();
+                if (onHidden != null) onHidden.run();
+            }, Se64KeyQueue.STEP_MS * 2 + 25);
+        }
+    }
+
     private void setShown(boolean value) {
         if (shown == value) return;
         shown = value;

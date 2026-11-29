@@ -70,6 +70,7 @@ final class Se64InGameMenuOverlay extends FrameLayout implements Closeable {
         void onRequestMicPermission();
         Se64VoiceEngine getVoiceEngine();
         void onToggleKeyboard();
+        void onToggleConsole();
         boolean hasSkseUi();
         void onOpenSksePanel();
         void onOpenPhysiqueWheel();
@@ -800,6 +801,16 @@ final class Se64InGameMenuOverlay extends FrameLayout implements Closeable {
             physBtn.setOnClickListener(v -> { setMenuOpen(false); host.onOpenPhysiqueWheel(); });
             col.addView(physBtn, topLp(6));
         }
+
+        Button consoleBtn = Se64SkyrimTheme.makeSecondaryButton(ctx, density,
+                tr("Konsole (~) + Tastatur", "Open Console (~) + Keyboard"));
+        consoleBtn.setMinimumHeight(dp(34));
+        consoleBtn.setMinHeight(dp(34));
+        consoleBtn.setOnClickListener(v -> {
+            setMenuOpen(false);
+            if (host != null) host.onToggleConsole();
+        });
+        col.addView(consoleBtn, topLp(6));
 
         Button kbBtn = Se64SkyrimTheme.makeSecondaryButton(ctx, density,
                 tr("Bildschirmtastatur umschalten", "Toggle On-Screen Keyboard"));

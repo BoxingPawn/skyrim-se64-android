@@ -146,6 +146,7 @@ public class Se64LauncherActivity extends Activity {
     /* Tab 1: Options (Tactile Skyrim Controls) */
     private Se64SkyrimTheme.SegmentedControl qualitySeg;
     private TextView qualityHintText;
+    private Se64SkyrimTheme.SegmentedControl aspectRatioSeg;
     private TextView renderScaleValueText;
     private SeekBar renderScaleSeek;
     private TextView chip75;
@@ -704,6 +705,24 @@ public class Se64LauncherActivity extends Activity {
         left.addView(qualitySeg);
         left.addView(qualityHintText, topMargin(4));
 
+        /* Aspect Ratio Selector (16:9, 16:10, 4:3 for Z Fold / tablets) */
+        left.addView(makeFieldLabel(tr("Seitenverh\u00E4ltnis", "Aspect Ratio")), topMargin(8));
+        Se64ConfigStore.AspectRatio[] aspectVals = Se64ConfigStore.AspectRatio.values();
+        String[] aspectLabels = new String[aspectVals.length];
+        for (int i = 0; i < aspectVals.length; i++) {
+            aspectLabels[i] = aspectVals[i].label(isDe());
+        }
+        aspectRatioSeg = new Se64SkyrimTheme.SegmentedControl(this, density, aspectLabels);
+        aspectRatioSeg.setOnSelectListener(idx -> {
+            int pct = renderScaleSeek != null ? (50 + renderScaleSeek.getProgress() * 5) : 100;
+            updateRenderScaleUi(pct);
+            if (!suppressUiEvents) {
+                refreshDashboardAndBadges();
+                scheduleAutoSave();
+            }
+        });
+        left.addView(aspectRatioSeg);
+
         /* Render Scale Header + 1-Tap Chips + Custom Gold SeekBar */
         LinearLayout scaleHdr = new LinearLayout(this);
         scaleHdr.setOrientation(LinearLayout.HORIZONTAL);
@@ -929,15 +948,29 @@ public class Se64LauncherActivity extends Activity {
         scheduleAutoSave();
     }
 
+    private Se64ConfigStore.AspectRatio selectedAspectRatio() {
+        if (aspectRatioSeg != null) {
+            int idx = aspectRatioSeg.getSelectedIndex();
+            Se64ConfigStore.AspectRatio[] vals = Se64ConfigStore.AspectRatio.values();
+            if (idx >= 0 && idx < vals.length) return vals[idx];
+        }
+        return Se64ConfigStore.AspectRatio.ASPECT_16_9;
+    }
+
     private void updateRenderScaleUi(int pct) {
-        int w = Se64ConfigStore.scaleWidth(pct);
-        int h = Se64ConfigStore.scaleHeight(pct);
+        Se64ConfigStore.AspectRatio ar = selectedAspectRatio();
+        int w = Se64ConfigStore.scaleWidth(ar, pct);
+        int h = Se64ConfigStore.scaleHeight(ar, pct);
+        String baseWxh = ar.baseWidth + "\u00D7" + ar.baseHeight;
         if (renderScaleValueText != null) {
             renderScaleValueText.setText(pct >= 100
-                    ? tr("100 %  \u00B7  1920\u00D71080 Nativ", "100 %  \u00B7  1920\u00D71080 Native")
-                    : pct + " %  \u00B7  " + w + "\u00D7" + h + " \u2192 1080p");
+                    ? "100 %  \u00B7  " + baseWxh + tr(" Nativ (", " Native (") + ar.id + ")"
+                    : pct + " %  \u00B7  " + w + "\u00D7" + h + " \u2192 " + baseWxh);
         }
-        if (chip75 != null) Se64SkyrimTheme.setChipActive(chip75, density, pct == 75);
+        if (chip75 != null) {
+            chip75.setText("75% (" + Se64ConfigStore.scaleHeight(ar, 75) + "p)");
+            Se64SkyrimTheme.setChipActive(chip75, density, pct == 75);
+        }
         if (chip80 != null) Se64SkyrimTheme.setChipActive(chip80, density, pct == 80);
         if (chip100 != null) Se64SkyrimTheme.setChipActive(chip100, density, pct >= 100);
         boolean isNative = pct >= 100;
@@ -1221,6 +1254,9 @@ public class Se64LauncherActivity extends Activity {
         /* Graphics & Options */
         qualitySeg.setSelectedIndex(gfxConfig.quality.ordinal(), false);
         qualityHintText.setText(gfxConfig.quality.summary(isDe()));
+        if (aspectRatioSeg != null) {
+            aspectRatioSeg.setSelectedIndex(gfxConfig.effectiveAspectRatio().ordinal(), false);
+        }
 
         int scalePct = gfxConfig.effectiveScalePct();
         renderScaleSeek.setProgress(Math.max(0, Math.min(10, (scalePct - 50) / 5)));
@@ -1404,10 +1440,12 @@ public class Se64LauncherActivity extends Activity {
         if (qualitySeg != null) {
             cfg.quality = Se64ConfigStore.QualityPreset.values()[qualitySeg.getSelectedIndex()];
         }
+        cfg.aspectRatio = selectedAspectRatio();
         int pct = renderScaleSeek != null ? (50 + renderScaleSeek.getProgress() * 5) : 100;
         cfg.renderScalePct = pct;
         cfg.resolution = Se64ConfigStore.ResolutionPreset.fromSize(
-                Se64ConfigStore.scaleWidth(pct), Se64ConfigStore.scaleHeight(pct));
+                Se64ConfigStore.scaleWidth(cfg.aspectRatio, pct),
+                Se64ConfigStore.scaleHeight(cfg.aspectRatio, pct));
         cfg.fsrEnabled = fsrToggle != null && fsrToggle.isChecked() && pct < 100;
         if (fsrSharpSeg != null) {
             cfg.fsrSharp = SHARP_OPTIONS[fsrSharpSeg.getSelectedIndex()];
@@ -1655,8 +1693,12 @@ public class Se64LauncherActivity extends Activity {
 
         /* Hero subtitle */
         if (heroSubtitle != null) {
+            Se64ConfigStore.AspectRatio ar = cfg.effectiveAspectRatio();
             String resTag = cfg.effectiveScalePct() >= 100
-                    ? tr("1920\u00D71080 Nativ", "1920\u00D71080 Native")
+                    ? cfg.renderWidth() + "\u00D7" + cfg.renderHeight()
+                            + (ar == Se64ConfigStore.AspectRatio.ASPECT_16_9
+                                    ? tr(" Nativ", " Native")
+                                    : " (" + ar.id + ")")
                     : cfg.renderWxh() + (cfg.fsrEnabled ? " FSR" : "");
             String fpsTag = cfg.fpsCap > 0 ? cfg.fpsCap + " FPS" : tr("Max FPS", "Uncapped");
             StringBuilder sub = new StringBuilder();
@@ -1671,10 +1713,12 @@ public class Se64LauncherActivity extends Activity {
 
         /* 4 Stat Tiles */
         if (statGraphics != null) {
+            Se64ConfigStore.AspectRatio ar = cfg.effectiveAspectRatio();
             String[] cgShort = Se64PerfCtlBridge.colorShortLabels(de);
+            String arSuffix = ar == Se64ConfigStore.AspectRatio.ASPECT_16_9 ? "" : " " + ar.id;
             String gMain = cfg.effectiveScalePct() >= 100
-                    ? tr("1080p Nativ", "1080p Native")
-                    : cfg.renderHeight() + "p" + (cfg.fsrEnabled ? " FSR" : "");
+                    ? cfg.renderHeight() + "p" + arSuffix + tr(" Nativ", " Native")
+                    : cfg.renderHeight() + "p" + arSuffix + (cfg.fsrEnabled ? " FSR" : "");
             String gSub = cfg.quality.label(de).split("\\(")[0].trim()
                     + (cfg.colorGrade > 0 ? " \u00B7 " + cgShort[cfg.colorGrade] : "");
             statGraphics.bind(gMain, gSub, COL_TEXT_PRIMARY);

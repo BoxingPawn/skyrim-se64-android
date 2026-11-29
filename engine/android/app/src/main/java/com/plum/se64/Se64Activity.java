@@ -531,6 +531,12 @@ public class Se64Activity extends SDLActivity {
                 if (textInput.isShown64()) { textInput.hide(); if (mSurface != null) mSurface.requestFocus(); }
                 else textInput.show();
             }
+            @Override public void onToggleConsole() {
+                if (textInput == null) return;
+                textInput.toggleConsoleWithKeyboard(() -> {
+                    if (mSurface != null) mSurface.requestFocus();
+                });
+            }
             @Override public boolean hasSkseUi() { return skseOverlay != null; }
             @Override public void onOpenSksePanel() { if (skseOverlay != null) skseOverlay.togglePanel(); }
             @Override public void onOpenPhysiqueWheel() { if (skseOverlay != null) skseOverlay.toggleWheel(); }
