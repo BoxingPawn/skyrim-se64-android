@@ -2564,6 +2564,13 @@ public final class Se64VortexCatalog {
             me.enabled = pref.enabled;
             entries.add(me);
         }
+        /* Defensive guard: never wipe an existing non-empty se64.plugins from an uninitialized empty catalog. */
+        if (entries.isEmpty() && state.modsById.isEmpty()) {
+            File existing = new File(runDir, "se64.plugins");
+            if (existing.isFile() && existing.length() > 40L) {
+                return;
+            }
+        }
         Se64ModManager.saveModList(runDir, entries);
         if (deployedCount > 0 || !entries.isEmpty()) {
             Se64ConfigStore.atomicWrite(new File(runDir, "se64.mods"),

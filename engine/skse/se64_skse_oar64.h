@@ -30,7 +30,7 @@ enum {
     SE64_OAR_VERSION_CODE = 30201,
     SE64_PAI_VERSION_CODE = 10003,
     SE64_AQF_VERSION_CODE = 10002,
-    SE64_OAR_MAX_SUBMODS  = 512u,
+    SE64_OAR_MAX_SUBMODS  = 1024u,
     SE64_OAR_MAX_HKX      = 64u,
     SE64_OAR_MAX_CONDS    = 32u,
     SE64_OAR_MAX_PAIRS    = 64u,
@@ -57,7 +57,11 @@ typedef enum Se64OarCondKind64 {
     SE64_OAR_COND_TARGET_DISTANCE,
     SE64_OAR_COND_IS_TEAMMATE,
     SE64_OAR_COND_IS_IN_INTERIOR,
-    SE64_OAR_COND_IS_COMBAT
+    SE64_OAR_COND_IS_COMBAT,
+    SE64_OAR_COND_IED_BOUND_WEAPON,
+    SE64_OAR_COND_IED_PLACEMENT,
+    SE64_OAR_COND_IED_EQUIPPED_PLACEMENT,
+    SE64_OAR_COND_IED_HAS_EQUIP_SLOT
 } Se64OarCondKind64;
 
 typedef enum Se64OarCmpOp64 {
@@ -294,6 +298,10 @@ static inline Se64OarCondKind64 se64_oar_cond_from_name64(const char *name) {
     if (se64_skse_strcasecmp64(name, "IsInInterior") == 0) return SE64_OAR_COND_IS_IN_INTERIOR;
     if (se64_skse_strcasecmp64(name, "IsCombat") == 0 ||
         se64_skse_strcasecmp64(name, "IsInCombat") == 0) return SE64_OAR_COND_IS_COMBAT;
+    if (se64_skse_strcasecmp64(name, "IED_IsBoundWeaponEquipped") == 0) return SE64_OAR_COND_IED_BOUND_WEAPON;
+    if (se64_skse_strcasecmp64(name, "IED_GearNodePlacementHint") == 0) return SE64_OAR_COND_IED_PLACEMENT;
+    if (se64_skse_strcasecmp64(name, "IED_GearNodeEquippedPlacementHint") == 0) return SE64_OAR_COND_IED_EQUIPPED_PLACEMENT;
+    if (se64_skse_strcasecmp64(name, "IED_HasEquipSlot") == 0) return SE64_OAR_COND_IED_HAS_EQUIP_SLOT;
     return SE64_OAR_COND_TRUE;
 }
 
@@ -417,6 +425,40 @@ static inline int16_t se64_oar_parse_cond_obj64(
                 if (mx) sm->conds[idx].num_val = (float)se64_oar_read_jnum64(mx, re, 0.5);
             }
         }
+    } else if (kind == SE64_OAR_COND_IED_BOUND_WEAPON ||
+               kind == SE64_OAR_COND_IED_PLACEMENT ||
+               kind == SE64_OAR_COND_IED_EQUIPPED_PLACEMENT ||
+               kind == SE64_OAR_COND_IED_HAS_EQUIP_SLOT) {
+        const char *lh = se64_oar_find_key_obj64(obj, cend, "Left hand");
+        sm->conds[idx].str_val[0] = (lh && se64_oar_read_jbool64(lh, cend, 0)) ? 'L' : 'R';
+        const char *gn = se64_oar_find_key_obj64(obj, cend, "Gear node ID");
+        if (gn && *gn == '{') {
+            const char *ge = se64_oar_match_bracket64(gn, cend, '{', '}');
+            if (ge) {
+                const char *vv = se64_oar_find_key_obj64(gn, ge, "value");
+                if (vv) sm->conds[idx].int_val = (int32_t)se64_oar_read_jnum64(vv, ge, 0.0);
+            }
+        }
+        const char *wp = se64_oar_find_key_obj64(obj, cend, "Weapon placement ID");
+        if (wp && *wp == '{') {
+            const char *we = se64_oar_match_bracket64(wp, cend, '{', '}');
+            if (we) {
+                const char *vv = se64_oar_find_key_obj64(wp, we, "value");
+                if (vv) sm->conds[idx].num_val = (float)se64_oar_read_jnum64(vv, we, 0.0);
+            }
+        }
+        const char *op = se64_oar_find_key_obj64(obj, cend, "Comparison");
+        char op_s[16] = {0};
+        if (op && se64_oar_read_jstr64(op, cend, op_s, sizeof(op_s))) {
+            if (strcmp(op_s, "==") == 0) sm->conds[idx].cmp_op = SE64_OAR_OP_EQ;
+            else if (strcmp(op_s, "!=") == 0) sm->conds[idx].cmp_op = SE64_OAR_OP_NE;
+            else if (strcmp(op_s, "<") == 0)  sm->conds[idx].cmp_op = SE64_OAR_OP_LT;
+            else if (strcmp(op_s, "<=") == 0) sm->conds[idx].cmp_op = SE64_OAR_OP_LE;
+            else if (strcmp(op_s, ">=") == 0) sm->conds[idx].cmp_op = SE64_OAR_OP_GE;
+            else sm->conds[idx].cmp_op = SE64_OAR_OP_GT;
+        }
+        const char *es = se64_oar_find_key_obj64(obj, cend, "Equipment slot");
+        if (es) se64_oar_parse_form_obj64(es, cend, &sm->conds[idx].form_id, sm->conds[idx].plugin, sizeof(sm->conds[idx].plugin));
     }
 
     if (kind == SE64_OAR_COND_AND || kind == SE64_OAR_COND_OR) {
@@ -684,10 +726,13 @@ static inline int se64_oar_init64(Se64OarStore64 *st, const char *run_dir) {
 
     static const char *const kRoots[2] = { "Mods", "Data" };
     for (int i = 0; i < 2; ++i) {
-        char p1[1024], p2[1024];
+        char p1[1024], p2[1024], p3[1024];
         snprintf(p1, sizeof(p1), "%s/%s/meshes/actors/character/animations/OpenAnimationReplacer",
                  st->run_dir, kRoots[i]);
         se64_oar_scan_oar_tree64(st, p1, "meshes/actors/character/animations/OpenAnimationReplacer");
+        snprintf(p3, sizeof(p3), "%s/%s/meshes/OpenAnimationReplacer",
+                 st->run_dir, kRoots[i]);
+        se64_oar_scan_oar_tree64(st, p3, "meshes/OpenAnimationReplacer");
         snprintf(p2, sizeof(p2), "%s/%s/meshes/actors/character/animations/DynamicAnimationReplacer/_CustomConditions",
                  st->run_dir, kRoots[i]);
         se64_oar_load_dar_dir64(st, p2, "meshes/actors/character/animations/DynamicAnimationReplacer/_CustomConditions");
@@ -882,6 +927,53 @@ static inline int se64_oar_eval_node64(
             uint32_t h = actor_fid * UINT32_C(2654435761) ^ UINT32_C(0x9e3779b9);
             float frac = (float)(h & 0xffffu) / 65535.0f;
             res = (frac <= cn->num_val) ? 1 : 0;
+            break;
+        }
+        case SE64_OAR_COND_IED_BOUND_WEAPON: {
+            /* Bound weapons are non-playable / summoned; default false unless equipped weapon has bound flag */
+            res = 0;
+            break;
+        }
+        case SE64_OAR_COND_IED_PLACEMENT:
+        case SE64_OAR_COND_IED_EQUIPPED_PLACEMENT: {
+            /* Compare default placement (1=hip for 1H, 2=back for 2H/bow/staff/shield) against Weapon placement ID */
+            float cur_p = 1.0f;
+            if (cn->kind == SE64_OAR_COND_IED_PLACEMENT) {
+                cur_p = (cn->int_val >= 4) ? 2.0f : 1.0f;
+            } else {
+                uint64_t proc = 0u, weap = 0u;
+                uint64_t eq_off = (cn->str_val[0] == 'L') ? SE64_SKSE_OFF_AIPROC_EQUIP_L : SE64_SKSE_OFF_AIPROC_EQUIP_R;
+                if (se64_wh_try_load_u64(c, actor_va + SE64_SKSE_OFF_ACTOR_PROCESS, &proc) && proc &&
+                    se64_wh_try_load_u64(c, proc + eq_off, &weap) && weap) {
+                    uint8_t at = 0u;
+                    (void)se64_wh_try_load_u8(c, weap + SE64_SKSE_OFF_WEAP_ANIMTYPE, &at);
+                    cur_p = (at >= 5u) ? 2.0f : 1.0f;
+                }
+            }
+            float b = cn->num_val;
+            switch (cn->cmp_op) {
+                case SE64_OAR_OP_EQ: res = (fabsf(cur_p - b) < 1e-4f) ? 1 : 0; break;
+                case SE64_OAR_OP_NE: res = (fabsf(cur_p - b) >= 1e-4f) ? 1 : 0; break;
+                case SE64_OAR_OP_LT: res = (cur_p < b) ? 1 : 0; break;
+                case SE64_OAR_OP_LE: res = (cur_p <= b) ? 1 : 0; break;
+                case SE64_OAR_OP_GT: res = (cur_p > b) ? 1 : 0; break;
+                case SE64_OAR_OP_GE: res = (cur_p >= b) ? 1 : 0; break;
+                default: res = 0; break;
+            }
+            break;
+        }
+        case SE64_OAR_COND_IED_HAS_EQUIP_SLOT: {
+            /* 0x13F45 = BothHands; return true if equipped weapon is 2H (animType 5..7, 9) */
+            uint64_t proc = 0u, weap = 0u;
+            uint64_t eq_off = (cn->str_val[0] == 'L') ? SE64_SKSE_OFF_AIPROC_EQUIP_L : SE64_SKSE_OFF_AIPROC_EQUIP_R;
+            res = 0;
+            if (se64_wh_try_load_u64(c, actor_va + SE64_SKSE_OFF_ACTOR_PROCESS, &proc) && proc &&
+                se64_wh_try_load_u64(c, proc + eq_off, &weap) && weap) {
+                uint8_t at = 0u;
+                (void)se64_wh_try_load_u8(c, weap + SE64_SKSE_OFF_WEAP_ANIMTYPE, &at);
+                if (cn->form_id == UINT32_C(0x13F45)) res = (at == 5u || at == 6u || at == 7u || at == 9u) ? 1 : 0;
+                else res = (at != 0u) ? 1 : 0;
+            }
             break;
         }
         default:

@@ -1,0 +1,44 @@
+# Clean-room Docker builder image publisher (ZERO copyrighted game files).
+# Publishes ghcr.io/<owner>/skyrim-se64-builder:latest containing ONLY open-source
+# build toolchains (Android NDK r27c, SDK 34, OpenJDK 17, Rust, FFmpeg 6.1.2, DXVK-Native/SDL2).
+name: Publish Clean-Room Builder Image
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths:
+      - 'docker/Dockerfile.builder'
+      - 'patches/**'
+      - 'coop-server/Cargo.toml'
+      - 'coop-server/Cargo.lock'
+
+permissions:
+  contents: read
+  packages: write
+
+jobs:
+  build-and-push:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Free runner disk space
+        run: |
+          sudo rm -rf /usr/share/dotnet /opt/ghc /usr/local/lib/android /usr/local/share/boost
+          df -h
+
+      - name: Log in to GitHub Container Registry
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Build and push clean-room builder image
+        run: |
+          IMAGE="ghcr.io/${{ github.repository_owner }}/skyrim-se64-builder:latest"
+          IMAGE_LOWER="$(echo "$IMAGE" | tr '[:upper:]' '[:lower:]')"
+          docker build --progress=plain -f docker/Dockerfile.builder -t "$IMAGE_LOWER" .
+          docker push "$IMAGE_LOWER"

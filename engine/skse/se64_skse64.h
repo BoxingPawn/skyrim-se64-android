@@ -45,6 +45,10 @@
 #include "se64_skse_prisma_pw64.h"
 #include "se64_skse_ui_shm64.h"
 #include "se64_skse_acc64.h"
+#include "se64_skse_smoothcam64.h"
+#include "se64_skse_truehud64.h"
+#include "se64_skse_ied_sds64.h"
+#include "se64_skse_gotobed64.h"
 #include <ctype.h>
 #include <math.h>
 #include <stdio.h>
@@ -979,7 +983,46 @@ typedef enum Se64SkseFnId64 {
     SE64_FN_MFGEXT_RESET_MFG_SMOOTH,
     SE64_FN_MFGEXT_SET_PHONEME_SMOOTH,
     SE64_FN_MFGEXT_GET_SPEECH_TARGET,
-    SE64_FN_MFGEXT_IS_IN_DIALOGUE
+    SE64_FN_MFGEXT_IS_IN_DIALOGUE,
+
+    /* Wave 8: SmoothCam 1.8.1 (17) + Go to bed 2.0.7 (11) + IED 1.7.4 (7) = 35 functions */
+    SE64_FN_SC_GET_INT,
+    SE64_FN_SC_SET_INT,
+    SE64_FN_SC_GET_FLOAT,
+    SE64_FN_SC_SET_FLOAT,
+    SE64_FN_SC_GET_BOOL,
+    SE64_FN_SC_SET_BOOL,
+    SE64_FN_SC_GET_STRING,
+    SE64_FN_SC_SET_STRING,
+    SE64_FN_SC_RESET_CONFIG,
+    SE64_FN_SC_RESET_CROSSHAIR,
+    SE64_FN_SC_FIX_CAMERA_STATE,
+    SE64_FN_SC_GET_PRESET_NAME,
+    SE64_FN_SC_LOAD_PRESET,
+    SE64_FN_SC_SAVE_PRESET,
+    SE64_FN_SC_IS_MOD_DETECTED,
+    SE64_FN_SC_NUM_API_CONSUMERS,
+    SE64_FN_SC_GET_API_CONSUMER_NAME,
+
+    SE64_FN_GTB_GET_SLEEP_KEY,
+    SE64_FN_GTB_SET_SLEEP_KEY,
+    SE64_FN_GTB_GET_SLEEP_MOD_KEY,
+    SE64_FN_GTB_SET_SLEEP_MOD_KEY,
+    SE64_FN_GTB_GET_SERVE_KEY,
+    SE64_FN_GTB_SET_SERVE_KEY,
+    SE64_FN_GTB_GET_SERVE_MOD_KEY,
+    SE64_FN_GTB_SET_SERVE_MOD_KEY,
+    SE64_FN_GTB_WRITE,
+    SE64_FN_GTB_GET_JC_STATUS,
+    SE64_FN_GTB_SHOW_SLEEP_WAIT,
+
+    SE64_FN_IED_GET_VERSION,
+    SE64_FN_IED_ADD_ACTOR_BLOCK,
+    SE64_FN_IED_REMOVE_ACTOR_BLOCK,
+    SE64_FN_IED_EVALUATE,
+    SE64_FN_IED_EVALUATE_ALL,
+    SE64_FN_IED_RESET,
+    SE64_FN_IED_RESET_ALL
 } Se64SkseFnId64;
 
 typedef struct Se64SkseFnDesc64 {
@@ -1865,6 +1908,45 @@ static const Se64SkseFnDesc64 SE64_SKSE_FN_DESCS64[] = {
     { SE64_FN_MFGEXT_SET_PHONEME_SMOOTH,       "MfgConsoleFuncExt", "SetPhonemeModifierSmooth", 1u, SE64_PT_BOOL,      5u, { SE64_PT_ACTOR, SE64_PT_INT, SE64_PT_INT, SE64_PT_INT, SE64_PT_FLOAT } },
     { SE64_FN_MFGEXT_GET_SPEECH_TARGET,        "MfgConsoleFuncExt", "GetPlayerSpeechTarget",    1u, SE64_PT_ACTOR,     0u, {0} },
     { SE64_FN_MFGEXT_IS_IN_DIALOGUE,           "MfgConsoleFuncExt", "IsInDialogue",             1u, SE64_PT_BOOL,      1u, { SE64_PT_ACTOR } },
+
+    /* Wave 8: SmoothCam 1.8.1 (17) + Go to bed 2.0.7 (11) + IED 1.7.4 (7) */
+    { SE64_FN_SC_GET_INT,                      "SmoothCamMCM", "SmoothCam_GetIntConfig",          1u, SE64_PT_INT,    1u, { SE64_PT_STRING } },
+    { SE64_FN_SC_SET_INT,                      "SmoothCamMCM", "SmoothCam_SetIntConfig",          1u, SE64_PT_NONE,   2u, { SE64_PT_STRING, SE64_PT_INT } },
+    { SE64_FN_SC_GET_FLOAT,                    "SmoothCamMCM", "SmoothCam_GetFloatConfig",        1u, SE64_PT_FLOAT,  1u, { SE64_PT_STRING } },
+    { SE64_FN_SC_SET_FLOAT,                    "SmoothCamMCM", "SmoothCam_SetFloatConfig",        1u, SE64_PT_NONE,   2u, { SE64_PT_STRING, SE64_PT_FLOAT } },
+    { SE64_FN_SC_GET_BOOL,                     "SmoothCamMCM", "SmoothCam_GetBoolConfig",         1u, SE64_PT_BOOL,   1u, { SE64_PT_STRING } },
+    { SE64_FN_SC_SET_BOOL,                     "SmoothCamMCM", "SmoothCam_SetBoolConfig",         1u, SE64_PT_NONE,   2u, { SE64_PT_STRING, SE64_PT_BOOL } },
+    { SE64_FN_SC_GET_STRING,                   "SmoothCamMCM", "SmoothCam_GetStringConfig",       1u, SE64_PT_STRING, 1u, { SE64_PT_STRING } },
+    { SE64_FN_SC_SET_STRING,                   "SmoothCamMCM", "SmoothCam_SetStringConfig",       1u, SE64_PT_NONE,   2u, { SE64_PT_STRING, SE64_PT_STRING } },
+    { SE64_FN_SC_RESET_CONFIG,                 "SmoothCamMCM", "SmoothCam_ResetConfig",           1u, SE64_PT_NONE,   0u, {0} },
+    { SE64_FN_SC_RESET_CROSSHAIR,              "SmoothCamMCM", "SmoothCam_ResetCrosshair",        1u, SE64_PT_NONE,   0u, {0} },
+    { SE64_FN_SC_FIX_CAMERA_STATE,             "SmoothCamMCM", "SmoothCam_FixCameraState",        1u, SE64_PT_NONE,   0u, {0} },
+    { SE64_FN_SC_GET_PRESET_NAME,              "SmoothCamMCM", "SmoothCam_GetPresetNameAtIndex",  1u, SE64_PT_STRING, 1u, { SE64_PT_INT } },
+    { SE64_FN_SC_LOAD_PRESET,                  "SmoothCamMCM", "SmoothCam_LoadPreset",            1u, SE64_PT_BOOL,   1u, { SE64_PT_INT } },
+    { SE64_FN_SC_SAVE_PRESET,                  "SmoothCamMCM", "SmoothCam_SaveAsPreset",          1u, SE64_PT_STRING, 2u, { SE64_PT_INT, SE64_PT_STRING } },
+    { SE64_FN_SC_IS_MOD_DETECTED,              "SmoothCamMCM", "SmoothCam_IsModDetected",         1u, SE64_PT_STRING, 1u, { SE64_PT_INT } },
+    { SE64_FN_SC_NUM_API_CONSUMERS,            "SmoothCamMCM", "SmoothCam_NumAPIConsumers",       1u, SE64_PT_INT,    0u, {0} },
+    { SE64_FN_SC_GET_API_CONSUMER_NAME,        "SmoothCamMCM", "SmoothCam_GetAPIConsumerName",    1u, SE64_PT_STRING, 1u, { SE64_PT_INT } },
+
+    { SE64_FN_GTB_GET_SLEEP_KEY,               "gtb_settings", "GetSleepKey",                     1u, SE64_PT_INT,    0u, {0} },
+    { SE64_FN_GTB_SET_SLEEP_KEY,               "gtb_settings", "SetSleepKey",                     1u, SE64_PT_NONE,   1u, { SE64_PT_INT } },
+    { SE64_FN_GTB_GET_SLEEP_MOD_KEY,           "gtb_settings", "GetSleepModKey",                  1u, SE64_PT_INT,    0u, {0} },
+    { SE64_FN_GTB_SET_SLEEP_MOD_KEY,           "gtb_settings", "SetSleepModKey",                  1u, SE64_PT_NONE,   1u, { SE64_PT_INT } },
+    { SE64_FN_GTB_GET_SERVE_KEY,               "gtb_settings", "GetServeTimeKey",                 1u, SE64_PT_INT,    0u, {0} },
+    { SE64_FN_GTB_SET_SERVE_KEY,               "gtb_settings", "SetServeTimeKey",                 1u, SE64_PT_NONE,   1u, { SE64_PT_INT } },
+    { SE64_FN_GTB_GET_SERVE_MOD_KEY,           "gtb_settings", "GetServeTimeModKey",              1u, SE64_PT_INT,    0u, {0} },
+    { SE64_FN_GTB_SET_SERVE_MOD_KEY,           "gtb_settings", "SetServeTimeModKey",              1u, SE64_PT_NONE,   1u, { SE64_PT_INT } },
+    { SE64_FN_GTB_WRITE,                       "gtb_settings", "Write",                           1u, SE64_PT_NONE,   0u, {0} },
+    { SE64_FN_GTB_GET_JC_STATUS,               "gtb_diagutil", "GetJCApiStatus",                  1u, SE64_PT_INT,    0u, {0} },
+    { SE64_FN_GTB_SHOW_SLEEP_WAIT,             "gtb_uiutil",   "ShowSleepWaitMenu",               1u, SE64_PT_NONE,   1u, { SE64_PT_BOOL } },
+
+    { SE64_FN_IED_GET_VERSION,                 "IED",          "GetVersion",                      1u, SE64_PT_INT,    0u, {0} },
+    { SE64_FN_IED_ADD_ACTOR_BLOCK,             "IED",          "AddActorBlock",                   1u, SE64_PT_NONE,   2u, { SE64_PT_ACTOR, SE64_PT_STRING } },
+    { SE64_FN_IED_REMOVE_ACTOR_BLOCK,          "IED",          "RemoveActorBlock",                1u, SE64_PT_NONE,   2u, { SE64_PT_ACTOR, SE64_PT_STRING } },
+    { SE64_FN_IED_EVALUATE,                    "IED",          "Evaluate",                        1u, SE64_PT_NONE,   1u, { SE64_PT_ACTOR } },
+    { SE64_FN_IED_EVALUATE_ALL,                "IED",          "EvaluateAll",                     1u, SE64_PT_NONE,   0u, {0} },
+    { SE64_FN_IED_RESET,                       "IED",          "Reset",                           1u, SE64_PT_NONE,   1u, { SE64_PT_ACTOR } },
+    { SE64_FN_IED_RESET_ALL,                   "IED",          "ResetAll",                        1u, SE64_PT_NONE,   0u, {0} },
 };
 
 #define SE64_SKSE_FN_DESC_COUNT (sizeof(SE64_SKSE_FN_DESCS64) / sizeof(SE64_SKSE_FN_DESCS64[0]))
@@ -1918,6 +2000,10 @@ typedef struct Se64SkseRuntime64 {
     Se64PrismaPwStore64    prisma_pw;
     Se64SkseUiStore64      skui;
     Se64AccStore64         acc;
+    Se64SmoothCamStore64   smoothcam;
+    Se64TrueHudStore64     truehud;
+    Se64IedSdsStore64      ied_sds;
+    Se64GotobedStore64     gotobed;
     uint64_t               last_mpf_scan_ns;
     uint64_t               last_skui_ns;
 } Se64SkseRuntime64;
@@ -2222,6 +2308,17 @@ static inline uint32_t se64_skse_get_plugin_version64(const char *plugin_name) {
     if (strstr(low, "mediakeysfix")) return SE64_MEDIAKEYS_VERSION_CODE;
     if (strstr(low, "crashlogger")) return SE64_CRASHLOG_VERSION_CODE;
     if (strstr(low, "addresslibrary") || strstr(low, "address library")) return SE64_ADDRLIB_VERSION_CODE;
+    if (strstr(low, "smoothcam")) return SE64_SMOOTHCAM_VERSION_CODE;
+    if (strstr(low, "truehud")) return SE64_TRUEHUD_VERSION_CODE;
+    if (strstr(low, "simpledualsheath")) return SE64_SDS_VERSION_CODE;
+    if (strstr(low, "immersiveequipmentdisplays") || strcmp(low, "ied") == 0) return SE64_IED_VERSION_CODE;
+    if (strstr(low, "iedconditionextensions")) return SE64_OAR_IED_VERSION_CODE;
+    if (strstr(low, "gotobed")) return SE64_GOTOBED_VERSION_CODE;
+    if (strstr(low, "actorlimitfix")) return SE64_ACTORLIMIT_VERSION_CODE;
+    if (strstr(low, "scrambledbugs")) return SE64_SCRAMBLED_VERSION_CODE;
+    if (strstr(low, "hipguard")) return SE64_HIPGUARD_VERSION_CODE;
+    if (strstr(low, "soundrecorddistributor")) return SE64_SRD_VERSION_CODE;
+    if (strstr(low, "animationmotionrevolution") || strcmp(low, "amr") == 0) return SE64_AMR_VERSION_CODE;
     if (strstr(low, "fuz") || strstr(low, "doh")) return 2u;
     if (strstr(low, "skyui") || strstr(low, "skse")) return 1u;
     return 0u;
@@ -7264,6 +7361,210 @@ static inline int se64_skse_dispatch_wave7_64(
     }
 }
 
+static inline int se64_skse_dispatch_wave8_64(
+    Se64SkseRuntime64 *rt, SeCpu *c, uint64_t vm_va,
+    uint32_t fn_id, uint32_t pcount, const uint64_t *pvars, uint64_t result_var
+) {
+    (void)vm_va;
+    (void)pcount;
+    switch (fn_id) {
+        /* ---- SmoothCam 1.8.1 ---- */
+        case SE64_FN_SC_GET_INT: {
+            char key[64];
+            (void)se64_skse_read_var_string64(c, pvars[0], key, sizeof(key));
+            se64_skse_write_var_int64(c, result_var, se64_sc_get_int64(&rt->smoothcam, key));
+            return 1;
+        }
+        case SE64_FN_SC_SET_INT: {
+            char key[64]; int32_t v = 0;
+            (void)se64_skse_read_var_string64(c, pvars[0], key, sizeof(key));
+            (void)se64_skse_read_var_int64(c, pvars[1], &v);
+            se64_sc_set_int64(&rt->smoothcam, key, v);
+            return 1;
+        }
+        case SE64_FN_SC_GET_FLOAT: {
+            char key[64];
+            (void)se64_skse_read_var_string64(c, pvars[0], key, sizeof(key));
+            se64_skse_write_var_float64(c, result_var, se64_sc_get_float64(&rt->smoothcam, key));
+            return 1;
+        }
+        case SE64_FN_SC_SET_FLOAT: {
+            char key[64]; float v = 0.0f;
+            (void)se64_skse_read_var_string64(c, pvars[0], key, sizeof(key));
+            (void)se64_skse_read_var_float64(c, pvars[1], &v);
+            se64_sc_set_float64(&rt->smoothcam, key, v);
+            return 1;
+        }
+        case SE64_FN_SC_GET_BOOL: {
+            char key[64];
+            (void)se64_skse_read_var_string64(c, pvars[0], key, sizeof(key));
+            se64_skse_write_var_bool64(c, result_var, se64_sc_get_bool64(&rt->smoothcam, key));
+            return 1;
+        }
+        case SE64_FN_SC_SET_BOOL: {
+            char key[64]; uint8_t v = 0u;
+            (void)se64_skse_read_var_string64(c, pvars[0], key, sizeof(key));
+            (void)se64_skse_read_var_bool64(c, pvars[1], &v);
+            se64_sc_set_bool64(&rt->smoothcam, key, (int)v);
+            return 1;
+        }
+        case SE64_FN_SC_GET_STRING: {
+            char key[64], val[96];
+            (void)se64_skse_read_var_string64(c, pvars[0], key, sizeof(key));
+            se64_sc_get_str64(&rt->smoothcam, key, val, sizeof(val));
+            se64_skse_write_var_string64(rt, c, result_var, val);
+            return 1;
+        }
+        case SE64_FN_SC_SET_STRING: {
+            char key[64], val[96];
+            (void)se64_skse_read_var_string64(c, pvars[0], key, sizeof(key));
+            (void)se64_skse_read_var_string64(c, pvars[1], val, sizeof(val));
+            se64_sc_set_str64(&rt->smoothcam, key, val);
+            return 1;
+        }
+        case SE64_FN_SC_RESET_CONFIG:
+            se64_sc_reset_config64(&rt->smoothcam);
+            return 1;
+        case SE64_FN_SC_RESET_CROSSHAIR:
+            return 1;
+        case SE64_FN_SC_FIX_CAMERA_STATE:
+            rt->smoothcam.cam_active = 0u;
+            return 1;
+        case SE64_FN_SC_GET_PRESET_NAME: {
+            int32_t idx = 0;
+            (void)se64_skse_read_var_int64(c, pvars[0], &idx);
+            const char *nm = (idx >= 0 && idx < (int32_t)SE64_SMOOTHCAM_NUM_PRESETS)
+                                 ? rt->smoothcam.preset_names[idx] : "Empty";
+            se64_skse_write_var_string64(rt, c, result_var, nm);
+            return 1;
+        }
+        case SE64_FN_SC_LOAD_PRESET: {
+            int32_t idx = 0;
+            (void)se64_skse_read_var_int64(c, pvars[0], &idx);
+            se64_skse_write_var_bool64(c, result_var, se64_sc_load_preset64(&rt->smoothcam, idx));
+            return 1;
+        }
+        case SE64_FN_SC_SAVE_PRESET: {
+            int32_t idx = 0; char nm[64];
+            (void)se64_skse_read_var_int64(c, pvars[0], &idx);
+            (void)se64_skse_read_var_string64(c, pvars[1], nm, sizeof(nm));
+            int ok = (se64_sc_save_preset64(&rt->smoothcam, idx, nm) == 0);
+            se64_skse_write_var_string64(rt, c, result_var, ok ? "" : "Save failed");
+            return 1;
+        }
+        case SE64_FN_SC_IS_MOD_DETECTED: {
+            int32_t mid = 0;
+            (void)se64_skse_read_var_int64(c, pvars[0], &mid);
+            int det = (mid == 1 && rt->acc.ini_found) || (mid == 2 && rt->truehud.found);
+            se64_skse_write_var_string64(rt, c, result_var, det ? "True" : "False");
+            return 1;
+        }
+        case SE64_FN_SC_NUM_API_CONSUMERS:
+            se64_skse_write_var_int64(c, result_var, rt->acc.ini_found ? 1 : 0);
+            return 1;
+        case SE64_FN_SC_GET_API_CONSUMER_NAME:
+            se64_skse_write_var_string64(rt, c, result_var, rt->acc.ini_found ? "AlternateConversationCamera" : "");
+            return 1;
+
+        /* ---- Go to bed 2.0.7 ---- */
+        case SE64_FN_GTB_GET_SLEEP_KEY:
+            se64_skse_write_var_int64(c, result_var, rt->gotobed.sleep_key);
+            return 1;
+        case SE64_FN_GTB_SET_SLEEP_KEY: {
+            int32_t k = -1; (void)se64_skse_read_var_int64(c, pvars[0], &k);
+            rt->gotobed.sleep_key = k;
+            return 1;
+        }
+        case SE64_FN_GTB_GET_SLEEP_MOD_KEY:
+            se64_skse_write_var_int64(c, result_var, rt->gotobed.sleep_mod_key);
+            return 1;
+        case SE64_FN_GTB_SET_SLEEP_MOD_KEY: {
+            int32_t k = -1; (void)se64_skse_read_var_int64(c, pvars[0], &k);
+            rt->gotobed.sleep_mod_key = k;
+            return 1;
+        }
+        case SE64_FN_GTB_GET_SERVE_KEY:
+            se64_skse_write_var_int64(c, result_var, rt->gotobed.serve_time_key);
+            return 1;
+        case SE64_FN_GTB_SET_SERVE_KEY: {
+            int32_t k = -1; (void)se64_skse_read_var_int64(c, pvars[0], &k);
+            rt->gotobed.serve_time_key = k;
+            return 1;
+        }
+        case SE64_FN_GTB_GET_SERVE_MOD_KEY:
+            se64_skse_write_var_int64(c, result_var, rt->gotobed.serve_time_mod_key);
+            return 1;
+        case SE64_FN_GTB_SET_SERVE_MOD_KEY: {
+            int32_t k = -1; (void)se64_skse_read_var_int64(c, pvars[0], &k);
+            rt->gotobed.serve_time_mod_key = k;
+            return 1;
+        }
+        case SE64_FN_GTB_WRITE:
+            if (rt->gotobed.initialized) {
+                pthread_mutex_lock(&rt->gotobed.mu);
+                (void)se64_gotobed_write_unlocked64(&rt->gotobed);
+                pthread_mutex_unlock(&rt->gotobed.mu);
+            }
+            return 1;
+        case SE64_FN_GTB_GET_JC_STATUS:
+            se64_skse_write_var_int64(c, result_var, 1); /* 1 = JContainers API OK */
+            return 1;
+        case SE64_FN_GTB_SHOW_SLEEP_WAIT: {
+            uint64_t qva = 0u;
+            if (se64_wh_try_load_u64(c, SE64_SKSE_VA_UI_MESSAGE_QUEUE, &qva) && qva) {
+                uint64_t bsfs = se64_skse_guest_arena_alloc64(&rt->scaleform, c, 8u);
+                uint64_t nva  = se64_skse_guest_alloc_str64(&rt->scaleform, c, "Sleep/Wait Menu");
+                if (bsfs && nva) {
+                    Se64CoopWin64Call64 cc;
+                    memset(&cc, 0, sizeof(cc));
+                    cc.va = SE64_SKSE_VA_BSFIXEDSTRING_CTOR;
+                    cc.arg_count = 2u; cc.iargs[0] = bsfs; cc.iargs[1] = nva;
+                    if (se64_coop_guest_call64(c, &cc, NULL) == SE64_WH_OK) {
+                        memset(&cc, 0, sizeof(cc));
+                        cc.va = SE64_SKSE_VA_UIMSGQUEUE_ADDMESSAGE;
+                        cc.arg_count = 4u; cc.iargs[0] = qva; cc.iargs[1] = bsfs; cc.iargs[2] = 1u; cc.iargs[3] = 0u;
+                        (void)se64_coop_guest_call64(c, &cc, NULL);
+                    }
+                    c->error = SE_OK;
+                }
+            }
+            return 1;
+        }
+
+        /* ---- Immersive Equipment Displays 1.7.4 ---- */
+        case SE64_FN_IED_GET_VERSION:
+            se64_skse_write_var_int64(c, result_var, SE64_IED_VERSION_CODE);
+            return 1;
+        case SE64_FN_IED_ADD_ACTOR_BLOCK: {
+            uint64_t ava = se64_skse_read_var_form_va64(c, pvars[0], 0x3eu);
+            uint32_t fid = 0u; char plug[64];
+            if (ava) (void)se64_wh_try_load_u32(c, ava + SE64_WH_OFF_FORM_ID, &fid);
+            (void)se64_skse_read_var_string64(c, pvars[1], plug, sizeof(plug));
+            se64_ied_add_block64(&rt->ied_sds, fid, plug);
+            return 1;
+        }
+        case SE64_FN_IED_REMOVE_ACTOR_BLOCK: {
+            uint64_t ava = se64_skse_read_var_form_va64(c, pvars[0], 0x3eu);
+            uint32_t fid = 0u; char plug[64];
+            if (ava) (void)se64_wh_try_load_u32(c, ava + SE64_WH_OFF_FORM_ID, &fid);
+            (void)se64_skse_read_var_string64(c, pvars[1], plug, sizeof(plug));
+            se64_ied_remove_block64(&rt->ied_sds, fid, plug);
+            return 1;
+        }
+        case SE64_FN_IED_EVALUATE:
+        case SE64_FN_IED_EVALUATE_ALL:
+            rt->ied_sds.eval_requests++;
+            return 1;
+        case SE64_FN_IED_RESET:
+        case SE64_FN_IED_RESET_ALL:
+            rt->ied_sds.reset_requests++;
+            return 1;
+
+        default:
+            return 0;
+    }
+}
+
 /* ==============================================================================================
  * 6. Papyrus MarshallAndDispatch Handler (SE64_SKSE_THUNK_PAPYRUS_DISPATCH)
  * ============================================================================================== */
@@ -8860,8 +9161,9 @@ static inline int se64_skse_handle_papyrus_dispatch64(Se64SkseRuntime64 *rt, SeC
                 !se64_skse_dispatch_extended_vanilla64(rt, c, vm_va, fn_id, self_var, pvars, result_var) &&
                 !se64_skse_dispatch_wave4_64(rt, c, vm_va, fn_id, pcount, pvars, result_var) &&
                 !se64_skse_dispatch_wave5_64(rt, c, vm_va, fn_id, pcount, pvars, result_var) &&
-                !se64_skse_dispatch_wave6_64(rt, c, vm_va, fn_id, pcount, pvars, result_var, rt->last_poll_ns)) {
-                (void)se64_skse_dispatch_wave7_64(rt, c, vm_va, fn_id, self_var, pcount, pvars, result_var);
+                !se64_skse_dispatch_wave6_64(rt, c, vm_va, fn_id, pcount, pvars, result_var, rt->last_poll_ns) &&
+                !se64_skse_dispatch_wave7_64(rt, c, vm_va, fn_id, self_var, pcount, pvars, result_var)) {
+                (void)se64_skse_dispatch_wave8_64(rt, c, vm_va, fn_id, pcount, pvars, result_var);
             }
             break;
     }
@@ -9334,12 +9636,22 @@ static inline void se64_acc_step_frame64(
     if (!st->ini_found) return;
 
     /* One-shot disable of vanilla's choppy dialogue angle clamp + pre-create hidden HUD letterbox clips
-     * while idle in-world so dialogue frame 0 has ZERO Scaleform clip-creation hitch. */
+     * while settled idle in-world (>=2s after Fader/Mist/Loading close so HUD Menu's Scaleform
+     * GASEnvironment has finished initial Advance() and New-Game -> RaceSex transitions never race). */
     if (!st->gs_tuned && (rt->skui.live_ctx_flags & (SE64_CTX_MAIN_MENU | SE64_CTX_IN_WORLD)) != 0u) {
         se64_acc_tune_vanilla_dlg_gs64(st, rt, c);
     }
+    if ((rt->skui.live_ctx_flags & SE64_CTX_IN_WORLD) != 0u &&
+        !se64_skse_ui_find_movie64(c, "Fader Menu") &&
+        !se64_skse_ui_find_movie64(c, "Mist Menu") &&
+        !se64_skse_ui_find_movie64(c, "Loading Menu")) {
+        if (st->hud_in_world_since_ns == 0u) st->hud_in_world_since_ns = now_ns;
+    } else {
+        st->hud_in_world_since_ns = 0u;
+    }
     if (st->cfg.letterbox && !st->in_dialogue && !st->restoring &&
-        (rt->skui.live_ctx_flags & SE64_CTX_IN_WORLD) != 0u) {
+        st->hud_in_world_since_ns != 0u && now_ns >= st->hud_in_world_since_ns &&
+        (now_ns - st->hud_in_world_since_ns) >= UINT64_C(2000000000)) {
         uint64_t hud_m = se64_skse_ui_find_movie64(c, "HUD Menu");
         if (hud_m && (!st->hud_lb_created || st->hud_lb_movie_va != hud_m)) {
             if (se64_acc_draw_bar_clip64(rt, c, "SE64_ACC_LB_TOP", 19901, 0.0, 100.0) &&
@@ -9662,6 +9974,10 @@ static inline int se64_skse_init_lazy64(Se64SkseRuntime64 *rt, SeCpu *c) {
         (void)se64_skui_init64(&rt->skui, eff_dir,
                                (rt->prisma_pw.prisma_found || rt->prisma_pw.pw_found) ? 1 : 0, 1);
         (void)se64_acc_init64(&rt->acc, eff_dir);
+        (void)se64_smoothcam_init64(&rt->smoothcam, eff_dir);
+        (void)se64_truehud_init64(&rt->truehud, eff_dir);
+        (void)se64_ied_sds_init64(&rt->ied_sds, eff_dir);
+        (void)se64_gotobed_init64(&rt->gotobed, eff_dir);
     }
 
     if (!rt->pins_verified) {
@@ -9964,6 +10280,8 @@ static inline void se64_skse_on_present64(Se64SkseRuntime64 *rt, SeCpu *c, uint6
         se64_skse_poll_menus_and_subtitles64(rt, c);
     }
     se64_acc_step_frame64(&rt->acc, rt, c, now_ns);
+    se64_smoothcam_step_frame64(&rt->smoothcam, c, now_ns, rt->skui.live_ctx_flags,
+                                (rt->acc.in_dialogue || rt->acc.restoring) ? 1 : 0);
     se64_skse_poll_ui_shm64(rt, c, now_ns);
 }
 
@@ -10002,6 +10320,10 @@ static inline void se64_skse_destroy64(Se64SkseRuntime64 *rt) {
     se64_prisma_pw_destroy64(&rt->prisma_pw);
     se64_skui_destroy64(&rt->skui);
     se64_acc_destroy64(&rt->acc);
+    se64_smoothcam_destroy64(&rt->smoothcam);
+    se64_truehud_destroy64(&rt->truehud);
+    se64_ied_sds_destroy64(&rt->ied_sds);
+    se64_gotobed_destroy64(&rt->gotobed);
     memset(rt, 0, sizeof(*rt));
 }
 

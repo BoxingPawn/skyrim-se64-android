@@ -33,7 +33,12 @@ enum {
     SE64_ENGINEFIXES_VERSION_CODE = 70021,
     SE64_PRIORITY_VERSION_CODE    = 30400,
     SE64_MEDIAKEYS_VERSION_CODE   = 10002,
-    SE64_CRASHLOG_VERSION_CODE    = 12700
+    SE64_CRASHLOG_VERSION_CODE    = 12700,
+    SE64_ACTORLIMIT_VERSION_CODE  = 900,
+    SE64_SCRAMBLED_VERSION_CODE   = 2100,
+    SE64_HIPGUARD_VERSION_CODE    = 712,
+    SE64_SRD_VERSION_CODE         = 10504,
+    SE64_AMR_VERSION_CODE         = 10503
 };
 
 typedef struct Se64SysModsStore64 {
@@ -72,6 +77,32 @@ typedef struct Se64SysModsStore64 {
     uint8_t         mk_disable_win_key;
     uint8_t         mk_disable_dead_keys;
     uint8_t         mk_bg_access;
+
+    /* ActorLimitFix.json */
+    uint8_t         alf_found;
+    uint8_t         alf_replace_static;
+    int32_t         alf_morph_limit;
+    int32_t         alf_mover_limit;
+
+    /* ScrambledBugs.json */
+    uint8_t         sb_found;
+    uint8_t         sb_activate_furniture;
+    uint8_t         sb_impact_crash;
+    uint8_t         sb_quick_shot;
+    float           sb_quick_shot_speed;
+    uint32_t        sb_fixes_enabled;
+
+    /* HipGuard.ini */
+    uint8_t         hg_found;
+    uint8_t         hg_enabled;
+    int32_t         hg_mod_key;
+    int32_t         hg_toggle_key;
+
+    /* AnimationMotionRevolution.ini & SoundRecordDistributor */
+    uint8_t         amr_found;
+    int32_t         amr_log_level;
+    uint8_t         srd_found;
+    uint32_t        srd_rule_files;
 
     /* CrashLogger diagnostics */
     uint32_t        crash_logs_written;
@@ -300,6 +331,104 @@ static inline int se64_sysmods_write_crash_report64(
     return 0;
 }
 
+static inline void se64_sysmods_parse_alf_json_unlocked64(Se64SysModsStore64 *st, const char *path) {
+    char *raw = se64_skse_read_entire_file64(path, 64u * 1024u, NULL);
+    if (!raw) return;
+    st->alf_found = 1u;
+    const char *p = strstr(raw, "\"morphLimit\"");
+    if (p) { p = strchr(p, ':'); if (p) st->alf_morph_limit = (int32_t)strtol(p + 1, NULL, 10); }
+    p = strstr(raw, "\"moverLimit\"");
+    if (p) { p = strchr(p, ':'); if (p) st->alf_mover_limit = (int32_t)strtol(p + 1, NULL, 10); }
+    p = strstr(raw, "\"replaceStaticArray\"");
+    if (p) { p = strchr(p, ':'); if (p) { while (*p && *p != 't' && *p != 'f') ++p; st->alf_replace_static = (*p == 't') ? 1u : 0u; } }
+    free(raw);
+}
+
+static inline void se64_sysmods_parse_sb_json_unlocked64(Se64SysModsStore64 *st, const char *path) {
+    char *raw = se64_skse_read_entire_file64(path, 128u * 1024u, NULL);
+    if (!raw) return;
+    st->sb_found = 1u;
+    static const char *const kFixes[] = {
+        "activateFurniture", "actorValuePercentage", "enchantmentCost", "harvestedFlags",
+        "hitEffectRaceCondition", "impactEffectCrash", "isCurrentSpell", "killCamera",
+        "leftHandPowerAttacks", "magicEffectFlags", "modifyArmorWeightPerkEntryPoint",
+        "powerCooldowns", "projectileFadeDuration", "quickShot", "terrainDecals",
+        "trainingMenu", "weaponCharge"
+    };
+    uint32_t cnt = 0u;
+    for (size_t i = 0u; i < sizeof(kFixes) / sizeof(kFixes[0]); ++i) {
+        char pat[64];
+        snprintf(pat, sizeof(pat), "\"%s\"", kFixes[i]);
+        const char *p = strstr(raw, pat);
+        if (p) {
+            p = strchr(p + strlen(pat), ':');
+            if (p) {
+                ++p;
+                while (*p == ' ' || *p == '\t') ++p;
+                if (strncmp(p, "true", 4) == 0) {
+                    ++cnt;
+                    if (strcmp(kFixes[i], "activateFurniture") == 0) st->sb_activate_furniture = 1u;
+                    else if (strcmp(kFixes[i], "impactEffectCrash") == 0) st->sb_impact_crash = 1u;
+                    else if (strcmp(kFixes[i], "quickShot") == 0) st->sb_quick_shot = 1u;
+                }
+            }
+        }
+    }
+    st->sb_fixes_enabled = cnt;
+    const char *qs = strstr(raw, "\"quickShotPlaybackSpeed\"");
+    if (qs) { qs = strchr(qs, ':'); if (qs) st->sb_quick_shot_speed = strtof(qs + 1, NULL); }
+    free(raw);
+}
+
+static inline void se64_sysmods_parse_hg_ini_unlocked64(Se64SysModsStore64 *st, const char *path) {
+    char *raw = se64_skse_read_entire_file64(path, 64u * 1024u, NULL);
+    if (!raw) return;
+    st->hg_found = 1u;
+    st->hg_enabled = 1u;
+    char *p = raw;
+    while (*p) {
+        char *eol = p; while (*eol && *eol != '\n' && *eol != '\r') ++eol;
+        char sv = *eol; *eol = '\0';
+        char *semi = strchr(p, ';'); if (semi) *semi = '\0';
+        char *line = se64_sysmods_strip_bom_and_trim64(p);
+        if (line[0] && line[0] != '[') {
+            char *eq = strchr(line, '=');
+            if (eq) {
+                *eq = '\0';
+                char *k = se64_skee_trim64(line);
+                char *v = se64_skee_trim64(eq + 1);
+                if (se64_skse_strcasecmp64(k, "Modifier") == 0) st->hg_mod_key = (int32_t)strtol(v, NULL, 10);
+                else if (se64_skse_strcasecmp64(k, "Toggle") == 0) st->hg_toggle_key = (int32_t)strtol(v, NULL, 10);
+            }
+        }
+        p = sv ? (eol + 1) : eol;
+    }
+    free(raw);
+}
+
+static inline void se64_sysmods_parse_amr_ini_unlocked64(Se64SysModsStore64 *st, const char *path) {
+    char *raw = se64_skse_read_entire_file64(path, 32u * 1024u, NULL);
+    if (!raw) return;
+    st->amr_found = 1u;
+    const char *p = strstr(raw, "uLogLevel");
+    if (p) { p = strchr(p, '='); if (p) st->amr_log_level = (int32_t)strtol(p + 1, NULL, 10); }
+    free(raw);
+}
+
+static inline void se64_sysmods_scan_srd_unlocked64(Se64SysModsStore64 *st, const char *dir_path) {
+    DIR *d = opendir(dir_path);
+    if (!d) return;
+    struct dirent *ent;
+    while ((ent = readdir(d)) != NULL) {
+        size_t ln = strlen(ent->d_name);
+        if (ln > 9u && se64_skse_strcasecmp64(ent->d_name + ln - 9u, "_srd.json") == 0) {
+            st->srd_found = 1u;
+            st->srd_rule_files++;
+        }
+    }
+    closedir(d);
+}
+
 static inline int se64_sysmods_init64(Se64SysModsStore64 *st, const char *run_dir) {
     if (!st) return -1;
     memset(st, 0, sizeof(*st));
@@ -319,6 +448,9 @@ static inline int se64_sysmods_init64(Se64SysModsStore64 *st, const char *run_di
     st->prio_level = 4;
     st->prio_dyn_idle = 1;
     st->mk_disable_win_key = 1u;
+    st->alf_morph_limit = 128;
+    st->alf_mover_limit = 256;
+    st->sb_quick_shot_speed = 2.0f;
 
     const char *rd = (run_dir && run_dir[0]) ? run_dir : ".";
     snprintf(st->run_dir, sizeof(st->run_dir), "%s", rd);
@@ -334,6 +466,29 @@ static inline int se64_sysmods_init64(Se64SysModsStore64 *st, const char *run_di
         se64_sysmods_parse_prio_toml_unlocked64(st, p);
         snprintf(p, sizeof(p), "%s/%s/SKSE/Plugins/MediaKeysFix.ini", st->run_dir, kRoots[i]);
         se64_sysmods_parse_mk_ini_unlocked64(st, p);
+        snprintf(p, sizeof(p), "%s/%s/SKSE/Plugins/ActorLimitFix.json", st->run_dir, kRoots[i]);
+        se64_sysmods_parse_alf_json_unlocked64(st, p);
+        snprintf(p, sizeof(p), "%s/%s/SKSE/Plugins/ScrambledBugs.json", st->run_dir, kRoots[i]);
+        se64_sysmods_parse_sb_json_unlocked64(st, p);
+        snprintf(p, sizeof(p), "%s/%s/SKSE/Plugins/HipGuard.ini", st->run_dir, kRoots[i]);
+        se64_sysmods_parse_hg_ini_unlocked64(st, p);
+        snprintf(p, sizeof(p), "%s/%s/SKSE/Plugins/AnimationMotionRevolution.ini", st->run_dir, kRoots[i]);
+        se64_sysmods_parse_amr_ini_unlocked64(st, p);
+        snprintf(p, sizeof(p), "%s/%s/SoundDistributor", st->run_dir, kRoots[i]);
+        se64_sysmods_scan_srd_unlocked64(st, p);
+        snprintf(p, sizeof(p), "%s/%s/SKSE/Plugins/SoundRecordDistributor", st->run_dir, kRoots[i]);
+        struct stat sb_srd;
+        if (stat(p, &sb_srd) == 0 && S_ISDIR(sb_srd.st_mode)) st->srd_found = 1u;
+    }
+
+    if (st->alf_found || st->sb_found || st->hg_found || st->amr_found || st->srd_found) {
+        fprintf(stderr,
+                "[SE64-SKSE] SysMods+: ActorLimitFix=%u(morph=%d,mover=%d) ScrambledBugs=%u(fixes=%u) "
+                "HipGuard=%u AMR=%u SRD=%u(rules=%u)\n",
+                (unsigned)st->alf_found, (int)st->alf_morph_limit, (int)st->alf_mover_limit,
+                (unsigned)st->sb_found, (unsigned)st->sb_fixes_enabled,
+                (unsigned)st->hg_found, (unsigned)st->amr_found,
+                (unsigned)st->srd_found, (unsigned)st->srd_rule_files);
     }
 
     if (st->ef_found && st->ef_max_stdio) {

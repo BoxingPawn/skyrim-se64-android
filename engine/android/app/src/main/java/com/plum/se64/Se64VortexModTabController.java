@@ -96,6 +96,8 @@ public final class Se64VortexModTabController {
     private Se64VortexCatalog.ModCategory categoryFilter = Se64VortexCatalog.ModCategory.ALL;
     private boolean suppressUiEvents;
     private volatile boolean busy;
+    private volatile boolean initialLoadDone;
+    private Runnable pendingLaunchAfterLoad;
     private final Set<String> activeBatchPlannedPlugins = new LinkedHashSet<>();
 
     /* Views */
@@ -317,6 +319,7 @@ public final class Se64VortexModTabController {
 
     public void reloadFromDisk() {
         state = Se64VortexCatalog.load(runDir);
+        initialLoadDone = true;
         recomputePlansAndRender();
     }
 
@@ -331,10 +334,16 @@ public final class Se64VortexModTabController {
                 state = loadedState;
                 deployPlan = loadedPlan;
                 pluginReport = loadedReport;
+                initialLoadDone = true;
                 bindHeaderAndBanners();
                 renderActiveSubTab();
                 host.onModsStateChanged();
                 if (onComplete != null) onComplete.run();
+                if (pendingLaunchAfterLoad != null) {
+                    Runnable pending = pendingLaunchAfterLoad;
+                    pendingLaunchAfterLoad = null;
+                    ensureReadyAndDeployForLaunch(pending);
+                }
             });
         }, "se64-mods-load").start();
     }
@@ -384,6 +393,7 @@ public final class Se64VortexModTabController {
     }
 
     public void saveCurrentOverlayState() throws IOException {
+        if (!initialLoadDone) return;
         Se64VortexCatalog.writeNativeOverlayFiles(runDir, state, state.manifest.size());
         Se64VortexCatalog.save(runDir, state);
     }
@@ -406,6 +416,12 @@ public final class Se64VortexModTabController {
 
     /** Auto-deploys cleanly before starting the native game if staged changes are pending. */
     public void ensureReadyAndDeployForLaunch(final Runnable onReady) {
+        if (!initialLoadDone) {
+            pendingLaunchAfterLoad = onReady;
+            host.onStatus(tr("Lade Mod-Liste, Spiel startet automatisch...",
+                    "Loading mod list, launching automatically..."), COL_TEXT_GOLD);
+            return;
+        }
         if (busy) {
             host.onStatus(tr("Bitte warten, Mod-Vorgang l\u00E4uft gerade.",
                     "Please wait, mod operation in progress."), COL_WARN);

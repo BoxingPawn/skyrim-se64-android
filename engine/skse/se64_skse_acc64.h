@@ -105,6 +105,7 @@ typedef struct Se64AccStore64 {
     uint32_t        cached_speaker_handle;
     uint64_t        cached_speaker_va;
     uint64_t        hud_lb_movie_va;
+    uint64_t        hud_in_world_since_ns;
     uint8_t         hud_lb_created;
     uint8_t         hud_lb_visible;
     float           last_lb_bar_h;

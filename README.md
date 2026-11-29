@@ -35,18 +35,18 @@ It translates your legally owned Windows `SkyrimSE.exe` directly into native ARM
 - **Native ARM64 Static Recompiler (`engine/`)**: AOT-lifts `SkyrimSE.exe` into ARM64 native code (`libse64bodybaseline.so` + `libse64native.so` + `libse64_driver_exec.so`) with 16 KiB ELF page alignment, direct D3D11 multi-draw batching, and native ARM64/NEON scene-graph culling, shadow-accumulation, and job-scheduler kernels (`nt_mnfix64.h`).
 - **Vulkan Graphics (`DXVK-Native`)**: Direct3D 11 -> Vulkan translation built with `-O2 -march=armv8.2-a+lse`, fused IB+VB0+DrawIndexed and WRITE_DISCARD constant-buffer upload paths, automatic fullscreen `LOAD_OP_DONT_CARE` tile discard, 8x AF cap, exact FP32 shader precision, and Adreno-specific stability fixes (`d3d11.floatControls = False`, BGRA vertex swizzle, AHB presenter) for **native 1920x1080 60 FPS without FSR**.
 - **Audio & Video**: Native SDL2 + OpenSL/AAudio output, vectorized XAudio2.7 block mixer, FFmpeg static subset for Bink video and xWMA audio, optional lifted XAudio2.7 reverb (or approximate reverb fallback).
-- **Android App UI (EN / DE) & Native SKSE64**: Automatically follows your Android system language (English or German) with resolution/aspect scaling, FPS controls, touch layout editor, gamepad support, Vortex-class Mod Manager (with Joy of Perspective / XPMSE / Alternate Conversation Camera load-order rules), BodySlide/FNIS integration, universal 1st-person body ARMA guard, and native ARM64 Alternate Conversation Camera (smooth Frame-0 dialogue camera + 2.27:1 letterbox).
+- **Android App UI (EN / DE) & Native SKSE64**: Automatically follows your Android system language (English or German) with resolution/aspect scaling, FPS controls, touch layout editor, gamepad support, Vortex-class Mod Manager (with Joy of Perspective / XPMSE / Alternate Conversation Camera load-order rules), BodySlide/FNIS integration, universal 1st-person body ARMA guard, and native ARM64 SKSE64 runtimes (**839 Papyrus natives**: SkyUI/MCM Helper, JContainers, PapyrusUtil, PO3 Tweaks/Papyrus Extender, RaceMenu/SKEE, CBPC, FSMP, OAR + OAR-IED Conditions, Alternate Conversation Camera, SmoothCam 1.8.1, TrueHUD 1.1.10, Simple Dual Sheath / IED, Go to bed, Actor Limit Fix, Scrambled Bugs, HipGuard).
 - **Dedicated Co-op Server (`coop-server/`)**: Self-hosted Rust server with `se64coop://` join links, live remote player synchronization, shared world state, peer-to-peer item trading, and BG3-style shared NPC dialogue.
 
 ---
 
 ## Requirements
 
-### Build Host (Linux / macOS / WSL2)
-- **Docker** (Docker Engine 24+ or Docker Desktop)
-- **RAM**: 16 GB minimum, **32 GB+ recommended** for the full AOT compile (`--jobs` can be lowered on 16 GB machines)
+### Build Host (Windows 10/11, Linux, macOS, or WSL2)
+- **Docker** (**Docker Desktop** on Windows/macOS — must be installed **and running**; Docker Engine 24+ on Linux)
+- **RAM**: 16 GB minimum, **32 GB+ recommended** for the full AOT compile (`--jobs 4` / `-Jobs 4` recommended on 16 GB machines)
 - **Disk Space**: ~40 GB free (builder image + intermediate AOT build cache)
-- **Game Copy**: Legally owned **GOG Skyrim Special Edition `1.6.1179.0`** installed or extracted on your computer (directory containing `SkyrimSE.exe` and `Data/`)
+- **Game Copy**: Legally owned **GOG Skyrim Special Edition `1.6.1179.0`** installed or extracted on your computer (folder containing `SkyrimSE.exe`, `Skyrim_Default.ini`, and `Data/` — Steam `1.6.1170` will not match)
   - Optional: `XAudio2_7.dll` (`SHA-256: f8636ccc37bbfc84107992b60e4226eb7237417112267ed64b08f72983ac4314`) from DirectX redistributables placed next to `SkyrimSE.exe` for original lifted XAPO reverb. If omitted, the build succeeds cleanly using the approximate reverb profile.
 
 ### Android Device
@@ -59,19 +59,37 @@ It translates your legally owned Windows `SkyrimSE.exe` directly into native ARM
 
 ## Step 1: Build the APK from Your GOG Copy
 
-Clone this repository and run the single-command Docker build script:
+### Option A: Windows (PowerShell — Recommended)
+1. Install and start **[Docker Desktop for Windows](https://www.docker.com/products/docker-desktop/)** (wait until it shows **Running**).
+2. Open **PowerShell**, clone the repo, and run `build-apk.ps1` (**always quote paths containing spaces**):
 
+```powershell
+git clone https://github.com/zwaetschge/skyrim-se64-android.git
+cd skyrim-se64-android
+
+.\scripts\build-apk.ps1 -GogDir "C:\GOG Games\Skyrim Special Edition"
+```
+*(On 16 GB RAM PCs add `-Jobs 4`. You can also use **Git Bash** with `./scripts/build-apk.sh --gog-dir "C:/GOG Games/Skyrim Special Edition"` — Windows path conversion is handled automatically.)*
+
+### Option B: Linux / macOS / WSL2
 ```bash
 git clone https://github.com/zwaetschge/skyrim-se64-android.git
 cd skyrim-se64-android
 
-./scripts/build-apk.sh --gog-dir /path/to/SkyrimSE-GOG
+./scripts/build-apk.sh --gog-dir "/path/to/SkyrimSE-GOG"
 ```
 
-What this does:
-1. Builds the clean-room `skyrim-se64-builder:latest` Docker image (Android NDK r27c, SDK 34, OpenJDK 17, Rust, Python/Capstone/Unicorn, FFmpeg 6.1.2, patched DXVK-Native + SDL2).
-2. Verifies your `/path/to/SkyrimSE-GOG/SkyrimSE.exe` matches the pinned GOG `1.6.1179.0` SHA-256.
-3. Compiles all native dependencies, clean-room `SE64Coop.esp`, Rust Android Co-op sidecar, static AOT recompiled game libraries, driver, and Java UI.
+### Option C: No PC? Build Privately via GitHub Actions (BYOG)
+If you don't own a PC, you can compile your own APK privately on GitHub's cloud runners without ever sharing game files:
+1. **Fork** this repository on GitHub (recommended: keep your fork private or delete the artifact right after downloading).
+2. Zip **only these 4 files** from your legally owned GOG `1.6.1179.0` copy (`SkyrimSE.exe`, `Skyrim_Default.ini`, `d3dx9_42.dll`, `X3DAudio1_7.dll` — plus optional `XAudio2_7.dll`) and host that `.zip`/`.7z` on a private direct-download URL you control.
+3. In your fork, open **Settings -> Secrets and variables -> Actions -> New repository secret** and create `BYOG_GOG_BUNDLE_URL` with that private URL.
+4. Open the **Actions** tab -> **Build APK (BYOG Private Cloud)** -> **Run workflow** (uses `--jobs 3` + prebuilt clean-room builder image; download your private `skyrim-se64-android-apk` artifact once finished, auto-deleted after 3 days).
+
+What the build does:
+1. Builds (or pulls with `--pull-image`) the clean-room `skyrim-se64-builder:latest` Docker image (Android NDK r27c, SDK 34, OpenJDK 17, Rust, Python/Capstone/Unicorn, FFmpeg 6.1.2, patched DXVK-Native + SDL2).
+2. Verifies your `SkyrimSE.exe` matches the pinned GOG `1.6.1179.0` SHA-256.
+3. Compiles all native dependencies, clean-room `SE64Coop.esp`, Rust Android Co-op sidecar, static AOT recompiled game libraries, driver, and Java UI completely offline (`--network none`).
 4. Packages, 16 KiB-aligns, and signs the APK at:
    ```text
    out/skyrim-se64-android.apk
@@ -81,19 +99,29 @@ What this does:
 ### Useful Build Options
 ```bash
 # Limit CPU threads on 16 GB RAM hosts
-./scripts/build-apk.sh --gog-dir /path/to/SkyrimSE-GOG --jobs 4
+./scripts/build-apk.sh --gog-dir "/path/to/SkyrimSE-GOG" --jobs 4
+
+# Pull prebuilt clean-room builder image instead of building NDK/SDK/FFmpeg locally (~15 min faster)
+./scripts/build-apk.sh --gog-dir "/path/to/SkyrimSE-GOG" \
+  --pull-image ghcr.io/zwaetschge/skyrim-se64-builder:latest
 
 # Use your own Android release keystore (default generates a local debug keystore in work/)
-./scripts/build-apk.sh --gog-dir /path/to/SkyrimSE-GOG \
+./scripts/build-apk.sh --gog-dir "/path/to/SkyrimSE-GOG" \
   --keystore /path/to/release.jks \
   --key-alias mykey --ks-pass pass:secret --key-pass pass:secret
 
 # Run an individual build stage (deps | esp | sidecar | lift | java | apk | all)
-./scripts/build-apk.sh --gog-dir /path/to/SkyrimSE-GOG --stage deps
+./scripts/build-apk.sh --gog-dir "/path/to/SkyrimSE-GOG" --stage deps
 ```
 
 > [!NOTE]
 > The `lift` stage statically lifts and compiles all ~230,000 functions in `SkyrimSE.exe`. Expect **1–3 hours** on a modern multi-core CPU (cached in `work/` on subsequent runs).
+
+### Common Build Troubleshooting
+- **`docker: command not found` / daemon not running**: Install and **start** [Docker Desktop](https://www.docker.com/products/docker-desktop/) before running `build-apk.ps1` / `build-apk.sh`, then reopen your terminal.
+- **`SkyrimSE.exe not found` (Windows / Git Bash)**: Wrap paths with spaces in double quotes (`"C:\GOG Games\Skyrim Special Edition"`), point to the main game folder (not `Data\`), or use PowerShell (`.\scripts\build-apk.ps1`).
+- **Stopped after `Resolving deltas: 100%, done.`**: `git clone` only downloads the source code (takes seconds). Next run `cd skyrim-se64-android` and run `build-apk.ps1` or `build-apk.sh` to start the actual APK build.
+- **Built the packs (`build-packs.py`), but `out/` has no APK**: `build-packs.py` only packages the game `Data/` files for Android; the APK itself is produced by Step 1 (`build-apk.ps1` / `build-apk.sh`) via Docker.
 
 ---
 
@@ -164,8 +192,10 @@ COOP_BIND=0.0.0.0 COOP_PUBLIC_ADDR=<your-lan-or-tailscale-ip>:27500 \
 │   └── docker-compose.coop.yml # Dedicated Co-op server compose stack
 ├── patches/
 │   └── dxvk-android-se64.patch # Minimal DXVK-Native Android patches on top of upstream
+├── .github/workflows/      # Clean-room GHCR builder publisher & BYOG private Cloud APK workflow
 ├── scripts/
-│   ├── build-apk.sh        # Host wrapper to run the Docker APK build
+│   ├── build-apk.sh        # Linux / macOS / WSL2 / Git Bash Docker APK build wrapper
+│   ├── build-apk.ps1       # Native Windows PowerShell Docker APK build wrapper
 │   ├── build-inside-docker.sh  # 8-stage reproducible build pipeline inside Docker
 │   ├── prepare-game-files.sh   # Verify GOG files & stage/push to Android device
 │   └── audit-clean-tree.py # IP & privacy audit (verifies zero game assets or private paths)
