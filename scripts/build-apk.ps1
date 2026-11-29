@@ -37,6 +37,33 @@ param(
 $ErrorActionPreference = "Stop"
 $PinnedExeSha256 = "9b0fc7880c4b12d436bfb59bcae64868f176dbc04010adbd9bc2ecb64bc8ed3f"
 
+# Windows PowerShell 5.1 turns ANY stderr output from native executables into a
+# terminating NativeCommandError when $ErrorActionPreference is "Stop".
+# These helpers run docker.exe safely under Continue and check $LASTEXITCODE.
+function Test-DockerCmd {
+    param([string[]]$DockerArgs)
+    $prev = $ErrorActionPreference
+    $ErrorActionPreference = "Continue"
+    try {
+        $null = & docker @DockerArgs 2>&1
+        return ($LASTEXITCODE -eq 0)
+    } finally {
+        $ErrorActionPreference = $prev
+    }
+}
+
+function Invoke-Docker {
+    param([string[]]$DockerArgs)
+    $prev = $ErrorActionPreference
+    $ErrorActionPreference = "Continue"
+    try {
+        & docker @DockerArgs
+        return $LASTEXITCODE
+    } finally {
+        $ErrorActionPreference = $prev
+    }
+}
+
 $Repo = (Resolve-Path (Join-Path $PSScriptRoot "..")).Path
 if ([string]::IsNullOrWhiteSpace($OutDir))  { $OutDir  = Join-Path $Repo "out" }
 if ([string]::IsNullOrWhiteSpace($WorkDir)) { $WorkDir = Join-Path $Repo "work" }
@@ -59,8 +86,7 @@ start Docker Desktop, reopen PowerShell, and re-run this script.
     exit 2
 }
 
-& docker info *> $null
-if ($LASTEXITCODE -ne 0) {
+if (-not (Test-DockerCmd @("info"))) {
     Write-Error "Docker is installed, but Docker Desktop is not running. Please start Docker Desktop, wait until it shows 'Running', and re-run this script."
     exit 2
 }
@@ -103,16 +129,14 @@ $OutDir  = (Resolve-Path $OutDir).Path
 $WorkDir = (Resolve-Path $WorkDir).Path
 
 # 3. Pull prebuilt clean-room Docker builder image (or build locally if requested/unavailable)
-$imgExists = $false
-& docker image inspect $Image *> $null
-if ($LASTEXITCODE -eq 0) { $imgExists = $true }
+$imgExists = Test-DockerCmd @("image", "inspect", $Image)
 
 if (-not $LocalBuildImage -and -not $imgExists -and -not [string]::IsNullOrWhiteSpace($PullImage)) {
     Write-Host "==> [Host] Pulling prebuilt clean-room builder image ($PullImage)..." -ForegroundColor Cyan
-    & docker pull $PullImage
-    if ($LASTEXITCODE -eq 0) {
-        & docker tag $PullImage $Image
-        if ($LASTEXITCODE -eq 0) {
+    $pullRc = Invoke-Docker @("pull", $PullImage)
+    if ($pullRc -eq 0) {
+        $tagRc = Invoke-Docker @("tag", $PullImage, $Image)
+        if ($tagRc -eq 0) {
             $imgExists = $true
             $NoBuildImage = $true
         }
@@ -121,11 +145,11 @@ if (-not $LocalBuildImage -and -not $imgExists -and -not [string]::IsNullOrWhite
     }
 }
 
-if ($LocalBuildImage -or (-not $NoBuildImage -and -not $imgExists)) {
+if ($LocalBuildImage -or (-not $imgExists)) {
     Write-Host "==> [Host] Building clean-room Docker builder image ($Image)..." -ForegroundColor Cyan
     Write-Host "    (First build downloads Android NDK/SDK, Rust, FFmpeg, and DXVK sources ~10-20 min; cached afterwards.)"
-    & docker build --progress=plain -f (Join-Path $Repo "docker\Dockerfile.builder") -t $Image $Repo
-    if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+    $buildRc = Invoke-Docker @("build", "--progress=plain", "-f", (Join-Path $Repo "docker\Dockerfile.builder"), "-t", $Image, $Repo)
+    if ($buildRc -ne 0) { exit $buildRc }
 }
 
 # 4. Run offline isolated 8-stage SE64 ARM64 build
@@ -161,8 +185,8 @@ $dockerArgs += @(
     "-c", "tr -d '\r' < /repo/scripts/build-inside-docker.sh > /tmp/build-inside-docker.sh && exec /bin/bash /tmp/build-inside-docker.sh"
 )
 
-& docker @dockerArgs
-if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+$runRc = Invoke-Docker $dockerArgs
+if ($runRc -ne 0) { exit $runRc }
 
 Write-Host "==> Build finished! Artifacts in: $OutDir" -ForegroundColor Green
 Get-ChildItem $OutDir | Format-Table Name, Length, LastWriteTime -AutoSize
