@@ -141,11 +141,14 @@ static inline int se_aligned_malloc_import(SeCpu*c,SeCrt*crt,SeHeap*h){
   return se_crt_return(c,0);
  }
  uint64_t block=se_heap_malloc(c,crt,h,size+alignment-1+sizeof(void*));
- if(c->error)return c->error; /* OOM stop (new-mode) stays a stop */
+ if(c->error){fprintf(stderr,"se64_aligned_malloc_err stage=malloc err=%d size=0x%llx align=0x%llx block=0x%llx arena_top=0x%llx arena_size=0x%llx arena_live=%zu rsp=0x%llx\n",c->error,(unsigned long long)size,(unsigned long long)alignment,(unsigned long long)block,(unsigned long long)h->arena_top,(unsigned long long)h->arena_size,h->arena_live,(unsigned long long)c->r[4]);return c->error;} /* OOM stop (new-mode) stays a stop */
  if(!block)return se_crt_return(c,0); /* errno ENOMEM(12) set by se_heap_oom */
  uint64_t aligned=(block+sizeof(void*)+alignment-1)&~(alignment-1);
- se_store(c,aligned-sizeof(void*),block,8);if(c->error)return c->error;
- return se_crt_return(c,aligned);
+ se_store(c,aligned-sizeof(void*),block,8);
+ if(c->error){fprintf(stderr,"se64_aligned_malloc_err stage=store err=%d size=0x%llx align=0x%llx block=0x%llx aligned=0x%llx arena_base=0x%llx arena_top=0x%llx arena_size=0x%llx arena_live=%zu rsp=0x%llx\n",c->error,(unsigned long long)size,(unsigned long long)alignment,(unsigned long long)block,(unsigned long long)aligned,(unsigned long long)h->arena_base,(unsigned long long)h->arena_top,(unsigned long long)h->arena_size,h->arena_live,(unsigned long long)c->r[4]);return c->error;}
+ int rrc=se_crt_return(c,aligned);
+ if(rrc){fprintf(stderr,"se64_aligned_malloc_err stage=ret err=%d size=0x%llx block=0x%llx aligned=0x%llx rsp=0x%llx\n",rrc,(unsigned long long)size,(unsigned long long)block,(unsigned long long)aligned,(unsigned long long)c->r[4]);}
+ return rrc;
 }
 /* _aligned_free(aligned): frees exactly the block pointer stored below it. */
 static inline int se_aligned_free_import(SeCpu*c,SeHeap*h){

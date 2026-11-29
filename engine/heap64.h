@@ -33,12 +33,16 @@ static inline int se_regions_unlock_append64(pthread_rwlock_t*g,int cause){
     if(__builtin_expect(__atomic_load_n(&se_hw_hook64,__ATOMIC_ACQUIRE)==0,1))return pthread_rwlock_unlock(g);
 #endif
     (void)cause;return se_regions_unlock_cause64(g,SE_EPOCH_CAUSE_MAP);}
-enum {SE_HEAP_REGIONS=1024,SE_ARENA_CLASSES64=27,SE_HEAP_KEEP_RING64=512};
+enum {SE_HEAP_REGIONS=1024,SE_ARENA_CLASSES64=29,SE_HEAP_KEEP_RING64=512};
 typedef struct SeHeap {
     SeRegion regions[SE_HEAP_REGIONS];uint8_t owned[SE_HEAP_REGIONS];size_t base_count,count;
     uint64_t base,size,cursor;
     /* Optional post-prefix arena (see se_heap_enable_arena64). */
     uint8_t*arena_data;uint64_t arena_base,arena_size,arena_top,arena_free[SE_ARENA_CLASSES64];
+    /* Host-private out-of-band LIFO freelists per size class: immune to guest UAF writes
+     * into freed arena blocks (arena_free[k] mirrors the top address for diagnostics). */
+    uint64_t*arena_free_buf[SE_ARENA_CLASSES64];
+    size_t arena_free_len[SE_ARENA_CLASSES64],arena_free_cap[SE_ARENA_CLASSES64];
     struct SeArenaSlot64*arena_slots;size_t arena_slot_cap,arena_slot_used,arena_live;
     /* round21:se64-glm-heapfid1 opt-in freed-block ACCESS profile (SE64_FREE_KEEP):
      * guest addresses of freed OWNED region blocks whose span stays published, in
@@ -139,6 +143,7 @@ static inline void se_heap_destroy(SeHeap *h){
     se_identity_seed_destroy64(h->base);
 #endif
     if(h->arena_data)se_owner_unmap64(h->arena_data,(size_t)h->arena_size);free(h->arena_slots);
+    for(unsigned k=0;k<SE_ARENA_CLASSES64;++k)free(h->arena_free_buf[k]);
     pthread_rwlock_destroy(&h->regions_gate);memset(h,0,sizeof(*h));
 }
 /* Shared region registry for this CPU. VM views borrow storage; only native
@@ -235,14 +240,29 @@ static inline void se_arena_zero64(uint8_t*data,size_t size){
 }
 static inline uint64_t se_arena_malloc64(SeCpu*c,SeCrt*crt,SeHeap*h,uint64_t request){
  uint64_t n=request?request:1;if(n>h->arena_size)return se_capacity_stop64(c,"crt_arena_bytes",h->arena_top,h->arena_size,n);
- unsigned k=se_arena_class64(n);uint64_t size=UINT64_C(16)<<k,address=0;
- int reuse=k<SE_ARENA_CLASSES64&&h->arena_free[k];
- if(reuse)address=h->arena_free[k];
- else{if(h->arena_top>h->arena_size||size>h->arena_size-h->arena_top)return se_capacity_stop64(c,"crt_arena_bytes",h->arena_top,h->arena_size,size);address=h->arena_base+h->arena_top;}
+ unsigned k=se_arena_class64(n);
+ if(k>=SE_ARENA_CLASSES64)return se_capacity_stop64(c,"crt_arena_bytes",h->arena_top,h->arena_size,n);
+ uint64_t size=UINT64_C(16)<<k,address=0;
+ unsigned alloc_k=k;
+ int reuse=h->arena_free_len[k]>0;
+ if(reuse){
+  address=h->arena_free_buf[k][h->arena_free_len[k]-1];
+ }else if(h->arena_top<=h->arena_size&&size<=h->arena_size-h->arena_top){
+  address=h->arena_base+h->arena_top;
+ }else{
+  /* Arena bump exhausted: gracefully borrow a free block from the smallest larger class. */
+  for(unsigned j=k+1;j<SE_ARENA_CLASSES64;++j){
+   if(h->arena_free_len[j]>0){alloc_k=j;size=UINT64_C(16)<<j;address=h->arena_free_buf[j][h->arena_free_len[j]-1];reuse=1;break;}
+  }
+  if(!reuse)return se_capacity_stop64(c,"crt_arena_bytes",h->arena_top,h->arena_size,size);
+ }
  if((h->arena_slot_used+1)*2>h->arena_slot_cap&&se_arena_grow_table64(h))return se_heap_oom(c,crt);
  SeArenaSlot64*s=se_arena_find64(h,address,1);if(!s)return se_heap_oom(c,crt);
- if(reuse){uint64_t offset=address-h->arena_base;memcpy(&h->arena_free[k],h->arena_data+offset,8);}else h->arena_top+=size;
- if(!s->address)++h->arena_slot_used;*s=(SeArenaSlot64){address,k,1,request};
+ if(reuse){
+  --h->arena_free_len[alloc_k];
+  h->arena_free[alloc_k]=h->arena_free_len[alloc_k]?h->arena_free_buf[alloc_k][h->arena_free_len[alloc_k]-1]:0;
+ }else h->arena_top+=size;
+ if(!s->address)++h->arena_slot_used;*s=(SeArenaSlot64){address,alloc_k,1,request};
  if(reuse)se_crash_event64(SE_CRASH_OP_AREUSE64,address,size);
  se_arena_zero64(h->arena_data+(address-h->arena_base),(size_t)size);++h->arena_live;return address;
 }
@@ -250,7 +270,18 @@ static inline int se_arena_free64(SeCpu*c,SeHeap*h,uint64_t address){
  SeArenaSlot64*s=se_arena_find64(h,address,0);if(!s)return c->error=SE_MEMORY;
  unsigned k=s->size_class;s->live=0; /* keep address as tombstone so later probes continue */
  se_crash_event64(SE_CRASH_OP_AFREE64,address,UINT64_C(16)<<k);
- uint64_t offset=address-h->arena_base;memcpy(h->arena_data+offset,&h->arena_free[k],8);h->arena_free[k]=address;--h->arena_live;return SE_OK;
+ if(k<SE_ARENA_CLASSES64){
+  if(h->arena_free_len[k]>=h->arena_free_cap[k]){
+   size_t ncap=h->arena_free_cap[k]?h->arena_free_cap[k]*2:64;
+   uint64_t*nbuf=(uint64_t*)realloc(h->arena_free_buf[k],ncap*sizeof(uint64_t));
+   if(nbuf){h->arena_free_buf[k]=nbuf;h->arena_free_cap[k]=ncap;}
+  }
+  if(h->arena_free_len[k]<h->arena_free_cap[k]){
+   h->arena_free_buf[k][h->arena_free_len[k]++]=address;
+   h->arena_free[k]=address;
+  }
+ }
+ --h->arena_live;return SE_OK;
 }
 /* Enable once, after the strict prefix. The arena must not overlap a region. */
 static inline int se_heap_enable_arena64(SeCpu*c,SeHeap*h,uint64_t base,uint64_t size){

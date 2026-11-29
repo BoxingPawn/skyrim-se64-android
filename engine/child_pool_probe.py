@@ -288,9 +288,9 @@ if(child_dispatch_armed&&guest_threads.native.count&&main_guest_turn.held){
         child_after_strict_prefix=1; /* post-prefix profiles (advancing QPC) start here */
         /* Opt-in post-prefix arena: one 1GiB lazily-zeroed region for CRT
          * allocations; the strict prefix and existing blocks are unchanged. */
-        if(getenv("SE64_HEAP_ARENA")){SeCpu arena_cpu={.regions=heap.regions,.region_count=heap.count};int arena_rc=se_heap_enable_arena64(&arena_cpu,&heap,UINT64_C(0x800100000),UINT64_C(0x40000000));
+        if(getenv("SE64_HEAP_ARENA")){SeCpu arena_cpu={.regions=heap.regions,.region_count=heap.count};int arena_rc=se_heap_enable_arena64(&arena_cpu,&heap,UINT64_C(0x800100000),UINT64_C(0xC0000000));
          if(arena_rc){fprintf(stderr,"main_heap_arena_failed rc=%d main_error=%d regions=%zu\n",arena_rc,c.error,heap.count);_exit(9);}c.region_count=heap.count;
-         fprintf(stderr,"main_heap_arena_profile base=0x800100000 size=0x40000000 after_strict_prefix=1 pow2_classes=1 zeroed=1 regions=%zu\n",heap.count);}
+         fprintf(stderr,"main_heap_arena_profile base=0x800100000 size=0xC0000000 after_strict_prefix=1 pow2_classes=1 zeroed=1 regions=%zu\n",heap.count);}
         if(se_execution_leave(&main_guest_turn))return 6;
         {SeCpu probe={0};struct timespec begin,now;
          if(clock_gettime(CLOCK_MONOTONIC,&begin))return 6;
