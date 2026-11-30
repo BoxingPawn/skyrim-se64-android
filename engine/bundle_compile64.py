@@ -391,6 +391,11 @@ def build(args):
                 print('compiled %d/%d in %.1fs' % (n, len(groups), report['seconds']), flush=True)
                 last_checkpoint = time.monotonic()
     if failed:
+        import sys
+        for err in report['errors'][:5]:
+            print(f"COMPILE_ERROR [{err.get('source', '?')}]: {err.get('error', '')}", file=sys.stderr, flush=True)
+            if err.get('stderr'):
+                print(err['stderr'][-2000:], file=sys.stderr, flush=True)
         raise RuntimeError('uniform build incomplete; see ' + str(report_path))
     by_source = {o['source']: o for o in report['objects']}
     objects = [by_source[path.name]['path'] for path, _, _ in groups]

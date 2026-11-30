@@ -320,19 +320,54 @@ PY
   echo "=== [7b/8] Lifting Full AOT Body Bundle (libse64bodybaseline.so + libse64bodybundle.so) ==="
   BUNDLE_SRC="$WORK/bundle-src"
   BUNDLE_ARM="$WORK/bundle-arm64"
+  # Cap parallel Clang workers by container RAM (~1.5 GiB/worker) so high-core Windows/WSL2
+  # hosts don't OOM-kill Clang when compiling the largest lifted translation units concurrently.
+  COMPILE_JOBS="${SE64_COMPILE_JOBS:-$JOBS}"
+  if [ -z "${SE64_COMPILE_JOBS:-}" ] && [ -r /proc/meminfo ]; then
+    MEM_KB="$(awk '/^MemTotal:/ {print $2}' /proc/meminfo 2>/dev/null || echo 0)"
+    if [ "${MEM_KB:-0}" -gt 0 ]; then
+      RAM_JOBS=$(( MEM_KB / 1572864 ))
+      [ "$RAM_JOBS" -lt 2 ] && RAM_JOBS=2
+      if [ "$RAM_JOBS" -lt "$COMPILE_JOBS" ]; then
+        echo "NOTE: Container RAM is $(( MEM_KB / 1048576 )) GiB; capping parallel Clang workers from $COMPILE_JOBS to $RAM_JOBS (set SE64_COMPILE_JOBS to override)."
+        COMPILE_JOBS="$RAM_JOBS"
+      fi
+    fi
+  fi
   if [ ! -s "$WORK/jnilibs/arm64-v8a/libse64bodybundle.so" ]; then
     mkdir -p "$BUNDLE_SRC" "$BUNDLE_ARM" "$WORK/bundle-cache"
-    "$PY" "$ENG/body_bundle64.py" \
-      --pdata-all \
-      --image "$GOG/SkyrimSE.exe" \
-      --output "$BUNDLE_SRC" \
-      --extension-dir "$ENG" \
-      --runtime-dir "$ENG" \
-      --relift --static-tail-closure \
-      --cache-body-tls --opaque-body-tls --memoize-body-tls \
-      --region-epoch --register-spans \
-      --register-span-targets "$ENG/arm64-pgo-input44.json" \
-      --jobs "$JOBS"
+    SKIP_LIFT=0
+    if [ -s "$BUNDLE_SRC/manifest.json" ] && [ -s "$BUNDLE_SRC/src/bundle_table.c" ]; then
+      if "$PY" - "$BUNDLE_SRC/manifest.json" "$ENG/runtime.h" "$PINNED_EXE_SHA256" <<'PY'
+import hashlib, json, sys
+from pathlib import Path
+m = json.loads(Path(sys.argv[1]).read_text())
+rh = hashlib.sha256(Path(sys.argv[2]).read_bytes()).hexdigest()
+ok = (
+    m.get("main_image_sha256") == sys.argv[3]
+    and m.get("runtime_sha256") == rh
+    and int(m.get("count", 0)) > 100000
+)
+sys.exit(0 if ok else 1)
+PY
+      then
+        SKIP_LIFT=1
+        echo "OK: Reusing existing lifted bundle sources in $BUNDLE_SRC (manifest verified)"
+      fi
+    fi
+    if [ "$SKIP_LIFT" -eq 0 ]; then
+      "$PY" "$ENG/body_bundle64.py" \
+        --pdata-all \
+        --image "$GOG/SkyrimSE.exe" \
+        --output "$BUNDLE_SRC" \
+        --extension-dir "$ENG" \
+        --runtime-dir "$ENG" \
+        --relift --static-tail-closure \
+        --cache-body-tls --opaque-body-tls --memoize-body-tls \
+        --region-epoch --register-spans \
+        --register-span-targets "$ENG/arm64-pgo-input44.json" \
+        --jobs "$JOBS"
+    fi
 
     "$PY" "$ENG/bundle_compile64.py" \
       --bundle "$BUNDLE_SRC" \
@@ -348,8 +383,9 @@ PY
       --cflag=-fno-inline-functions \
       --softfloat "$WORK/softfloat-arm64.a" \
       --ldflag=-Wl,-z,max-page-size=16384 \
-      --deadline 14400 \
-      --jobs "$JOBS"
+      --timeout 1800 \
+      --deadline 86400 \
+      --jobs "$COMPILE_JOBS"
 
     "$PY" "$ENG/dso_tls_audit64.py" --dso "$BUNDLE_ARM/libse64bodybundle.so" --readelf "$READELF"
     if [ -s "$BUNDLE_ARM/libse64bodyoverlay.so" ]; then
@@ -381,8 +417,8 @@ PY
     NT_CDIR="$NTSRC/src"
     NT_F="--target=aarch64-linux-android33 -O2 -fPIC -fvisibility=hidden -ffp-contract=off -fno-strict-aliasing -march=armv8.2-a+lse+rcpc -I$NT_CDIR -I$ENG -DSE64_TAIL_TRAMPOLINE=1"
     NT_F2="--target=aarch64-linux-android33 -O2 -fPIC -fvisibility=hidden -ffp-contract=off -march=armv8.2-a+lse+rcpc -I$NT_CDIR -I$ENG -DSE64_TAIL_TRAMPOLINE=1"
-    ls "$NT_CDIR"/nt_unit_*.c | xargs -P "$JOBS" -I{} sh -c \
-      'b=$(basename "{}" .c); '"$CC $NT_F"' -Wno-unused-label -Wno-unused-variable -Wno-unused-but-set-variable -Wno-unused-function -c "{}" -o "'"$NTARM"'/$b.o"'
+    ls "$NT_CDIR"/nt_unit_*.c | xargs -P "$COMPILE_JOBS" -I{} sh -c \
+      'b=$(basename "{}" .c); o="'"$NTARM"'/$b.o"; [ -s "$o" ] && [ "$o" -nt "{}" ] && exit 0; '"$CC $NT_F"' -Wno-unused-label -Wno-unused-variable -Wno-unused-but-set-variable -Wno-unused-function -c "{}" -o "$o"'
     "$CC" $NT_F2 -c "$ENG/native_tier_rt64.c" -o "$NTARM/rt.o"
     "$CC" $NT_F2 -fvisibility=default -c "$NT_CDIR/nt_table.c" -o "$NTARM/table.o"
     "$CC" $NT_F2 -I"$ENG/third_party/softfloat/source/include" -c "$ENG/fp_softfloat.c" -o "$NTARM/fp.o"
