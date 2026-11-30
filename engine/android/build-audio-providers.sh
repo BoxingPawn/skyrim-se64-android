@@ -49,7 +49,8 @@ tls=${SE64_REVERB_TLS_MODEL:-}
 python3 "$repo/dso_tls_audit64.py" --dso "$out/lib/libse64_original_reverb.so" \
     --readelf "$ndk/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-readelf" \
     ${SE64_DSO_TLS_JSON:+--json "$SE64_DSO_TLS_JSON"}
-# se_fp_scalar is deliberately resolved from the real driver, exported at link.
+# se_fp_scalar (strong) and se_execution_pause_dispatch64 (weak, NULL-checked in spinwait64_ext.h)
+# are resolved from the real driver when dlopen()ed.
 "$nm" -D --undefined-only "$out/lib/libse64_original_reverb.so" | \
-    awk '/ (se_|xapo_)/ && $NF != "se_fp_scalar" {print;bad=1} END {exit bad}'
+    awk '/ (se_|xapo_)/ && $NF != "se_fp_scalar" && !($1 == "w" && $NF == "se_execution_pause_dispatch64") {print;bad=1} END {exit bad}'
 sha256sum "$out/native-audio.o" "$out/xaudio27.o" "$out/xwma-native.o" "$out/lib/libse64_original_reverb.so"
