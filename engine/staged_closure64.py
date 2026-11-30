@@ -13,7 +13,7 @@ import re
 GENERATED = frozenset(('translated.c', 'translated-declarations.h',
     'worker-locale.c', 'worker-locale-declarations.h', 'child-locale-driver.c',
     'baseline-driver.c', 'observed_thread_name_scope.h',
-    'postprefix-swap-roots.h'))
+    'postprefix-swap-roots.h', 'nt_diag_names64.h'))
 ALIASES = {'xinput_shm64.h': 'input/xinput_shm64.h'}
 # Only the accepted SoftFloat include directory is supplied separately by builds.
 EXTERNAL = frozenset(('softfloat.h', 'softfloat_types.h', 'internals.h',

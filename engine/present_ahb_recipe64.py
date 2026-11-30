@@ -106,6 +106,11 @@ ANCHOR_ROUTE_DISPATCH_SCOPED = (
     " pthread_mutex_unlock(&bridge_lock);\n"
     " uint64_t dt=0;if(tf_scale){clock_gettime(CLOCK_MONOTONIC,&t1);"
 )
+ANCHOR_ROUTE_DISPATCH_SAMPLED = (
+    " rc=dxgi?se_dxgi_guest_dispatch(c,child_dxgi,target):se_d3d11_guest_dispatch(c,child_d3d11,target);\n"
+    " pthread_mutex_unlock(&bridge_lock);\n"
+    " uint64_t dt=0;if(tf_scale){clock_gettime(CLOCK_MONOTONIC,&t1);"
+)
 ROUTE_HOOK_CALL = (
     " if(cls==2){se64_present_ahb_hook((void*)child_d3d11,sync,&bridge_lock);}\n"
 )
@@ -158,10 +163,15 @@ def main():
     n_nt = text.count(ANCHOR_PRESENT_NT)
     n_route_plain = text.count(ANCHOR_ROUTE_DISPATCH)
     n_route_scoped = text.count(ANCHOR_ROUTE_DISPATCH_SCOPED)
-    if n_route_plain and n_route_scoped:
-        fail("both route dispatch shapes present (unknown driver shape)")
-    route_anchor = ANCHOR_ROUTE_DISPATCH_SCOPED if n_route_scoped else ANCHOR_ROUTE_DISPATCH
-    n_route = n_route_plain + n_route_scoped
+    n_route_sampled = text.count(ANCHOR_ROUTE_DISPATCH_SAMPLED)
+    if sum(1 for n in (n_route_plain, n_route_scoped, n_route_sampled) if n) > 1:
+        fail("multiple route dispatch shapes present (unknown driver shape)")
+    route_anchor = (
+        ANCHOR_ROUTE_DISPATCH_SCOPED if n_route_scoped
+        else ANCHOR_ROUTE_DISPATCH_SAMPLED if n_route_sampled
+        else ANCHOR_ROUTE_DISPATCH
+    )
+    n_route = n_route_plain + n_route_scoped + n_route_sampled
     if n_classic and n_nt:
         fail("both classic and d3dtf Present-site anchors present (unknown driver shape)")
     if not n_classic and not n_nt:

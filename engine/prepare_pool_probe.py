@@ -107,7 +107,7 @@ def prepare(directory, image, targets, main_continuation=False, frontiers=(), lo
     # The refresh module pins the entire immutable cache and preserves every
     # original instruction label, including across split unwind fragments.
     refreshed = []
-    if main_continuation:
+    if main_continuation and __import__('os').environ.get('SE64_FRESH_PREFIX') != '1':
         from cached_body_refresh64 import refresh_observed_cached_bodies64
         refreshed = refresh_observed_cached_bodies64(data, image, existing, ends)
     emitted = '\n'.join(f.emit() for f in added.values()) + '\n' + '\n'.join(r['source'] for r in refreshed)

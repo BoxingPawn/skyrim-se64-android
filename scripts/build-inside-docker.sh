@@ -411,7 +411,7 @@ PY
       --flags-passthrough --test-mem-flags --rep-string-flags \
       --switch-heuristic --switch-lea-base --itail-fast --call-check-split \
       --inline-leaves 12 --abi-v2-pub --abi-v2 --bridge-direct \
-      --engfixes --ctdfixes --mnfixes \
+      --engfixes --ctdfixes \
       --jobs "$JOBS"
 
     NT_CDIR="$NTSRC/src"
@@ -473,7 +473,7 @@ PY
   printf '/* empty continuation unit */\n' > "$WORK/empty.c"
   "$CC" -std=gnu11 -O2 -fPIC -march=armv8.2-a -c "$WORK/empty.c" -o "$DRV_STAGE/inputs/empty-current-arm64.o"
 
-  SE64_FRESH_PREFIX=1 SE64_DISPATCH_DIET=1 SE64_QUIET_PRELUDE=1 SE64_DIRECT_CALLS=1 SE64_DISPATCH_FRONT=1 \
+  SE64_FRESH_PREFIX=1 SE64_DISPATCH_DIET=1 SE64_QUIET_PRELUDE=1 SE64_DIRECT_CALLS=1 \
   "$PY" - "$GOG/SkyrimSE.exe" "$DRV_STAGE" "$ENG" <<'PY'
 import sys, subprocess
 from pathlib import Path
@@ -570,7 +570,9 @@ PY
 
   cp "$DRV_OUT/libse64_driver_exec.so" "$WORK/jnilibs/arm64-v8a/"
   cp "$DRV_OUT/libmain.so"             "$WORK/jnilibs/arm64-v8a/"
-  [ -s "$DRV_OUT/lib/libse64_original_reverb.so" ] && cp "$DRV_OUT/lib/libse64_original_reverb.so" "$WORK/jnilibs/arm64-v8a/"
+  if [ -s "$DRV_OUT/lib/libse64_original_reverb.so" ]; then
+    cp "$DRV_OUT/lib/libse64_original_reverb.so" "$WORK/jnilibs/arm64-v8a/"
+  fi
 fi
 
 # ------------------------------------------------------------------------------

@@ -376,9 +376,15 @@ static int child_capture_context(SeCpu*c){
 '''
     source = replace_once(source, 'static int dispatch(SeCpu *c,uint64_t target){', capture_context+'static int dispatch(SeCpu *c,uint64_t target){')
     source = replace_once(source, 'switch(target){', 'switch(target){\ncase UINT64_C(0x7001000770):return child_capture_context(c);')
-    if 'case UINT64_C(0x7001010030):return se_win_import(c,&win,SE_WIN_GET_LOGICAL_PROCESSOR_INFORMATION);' not in source:
+    if 'case UINT64_C(0x7001010030):return se_win_import(c,&win,15);' in source:
+        source = replace_once(source, 'case UINT64_C(0x7001010030):return se_win_import(c,&win,15);', 'case UINT64_C(0x7001010030):return se_win_import(c,&win,SE_WIN_GET_LOGICAL_PROCESSOR_INFORMATION);')
+    elif 'case UINT64_C(0x7001010030):return se_win_import(c,&win,SE_WIN_GET_LOGICAL_PROCESSOR_INFORMATION);' not in source:
         source = replace_once(source, 'switch(target){', 'switch(target){\ncase UINT64_C(0x7001010030):return se_win_import(c,&win,SE_WIN_GET_LOGICAL_PROCESSOR_INFORMATION);')
-    source = replace_once(source, 'switch(target){', 'switch(target){\ncase UINT64_C(0x7001000370):return child_resume_thread(c);\ncase UINT64_C(0x7001000360):return child_exit_thread(c);')
+    if 'case UINT64_C(0x7001000370):return fixture_resume_thread(c);' in source:
+        source = replace_once(source, 'case UINT64_C(0x7001000370):return fixture_resume_thread(c);', 'case UINT64_C(0x7001000370):return child_resume_thread(c);')
+        source = replace_once(source, 'switch(target){', 'switch(target){\ncase UINT64_C(0x7001000360):return child_exit_thread(c);')
+    else:
+        source = replace_once(source, 'switch(target){', 'switch(target){\ncase UINT64_C(0x7001000370):return child_resume_thread(c);\ncase UINT64_C(0x7001000360):return child_exit_thread(c);')
     source = replace_once(source, 'switch(target){', 'switch(target){\ncase UINT64_C(0x7001000680):if(child_dispatch_armed)return child_mutex_call(c,SE_MUTEX_CREATE64);c->rip=target;return c->error=SE_TARGET;\ncase UINT64_C(0x7001000560):if(child_dispatch_armed)return child_mutex_call(c,SE_MUTEX_RELEASE64);c->rip=target;return c->error=SE_TARGET;')
     source = replace_once(source, 'case UINT64_C(0x7001000850):', 'case UINT64_C(0x7001000850):if(child_dispatch_armed&&se_mutex_range64(se_winarg(c,0)))return child_mutex_call(c,SE_MUTEX_CLOSE64);')
     source = replace_once(source, 'switch(target){', 'switch(target){\ncase UINT64_C(0x7001000240):return child_win_delete_cs(c);')
@@ -1012,7 +1018,10 @@ static int child_localeconv(SeCpu*c,SeCrt*crt,SeHeap*h){
 }
 '''
     source=replace_once(source,'static int fixture_file_call(SeCpu*c,unsigned operation){',priority+'static int fixture_file_call(SeCpu*c,unsigned operation){')
-    source=replace_once(source,'switch(target){','switch(target){\ncase UINT64_C(0x7001000350):return child_set_thread_priority(c);')
+    if 'case UINT64_C(0x7001000350):return fixture_thread_priority(c);' in source:
+        source=replace_once(source,'case UINT64_C(0x7001000350):return fixture_thread_priority(c);','case UINT64_C(0x7001000350):return child_set_thread_priority(c);')
+    else:
+        source=replace_once(source,'switch(target){','switch(target){\ncase UINT64_C(0x7001000350):return child_set_thread_priority(c);')
     currentthread=r'''static int child_current_thread_handle(SeCpu*c){
  /* GetCurrentThread is a pure Windows pseudo-handle provider. It is needed
   * during the original cold prefix as well as on an armed continuation. */
@@ -1020,7 +1029,10 @@ static int child_localeconv(SeCpu*c,SeCrt*crt,SeHeap*h){
 }
 '''
     source=replace_once(source,'static int fixture_file_call(SeCpu*c,unsigned operation){',currentthread+'static int fixture_file_call(SeCpu*c,unsigned operation){')
-    source=replace_once(source,'switch(target){','switch(target){\ncase UINT64_C(0x7001000320):return child_current_thread_handle(c);')
+    if 'case UINT64_C(0x7001000320):return se_startup_import(c,&p,5);' in source:
+        source=replace_once(source,'case UINT64_C(0x7001000320):return se_startup_import(c,&p,5);','case UINT64_C(0x7001000320):return child_current_thread_handle(c);')
+    else:
+        source=replace_once(source,'switch(target){','switch(target){\ncase UINT64_C(0x7001000320):return child_current_thread_handle(c);')
     hidguid=r'''static int child_hid_guid(SeCpu*c){
  SeExecutionTurn*turn=c->execution_context;
  if(!child_dispatch_armed||!turn||!turn->held){c->rip=UINT64_C(0x70010024b0);return c->error=SE_TARGET;}
@@ -1722,7 +1734,8 @@ static int child_d3d11_call(SeCpu*c,uint64_t target){
  if(child_dispatch_armed){row[2]=c->r[0];row[3]=c->last_error;se_trace_append64(&child_file_trace,"original-file-trace.bin",original_file_call_count,result,row,11);}
  if(result)return result;row[2]=c->r[0];row[3]=c->last_error;++original_file_call_count;return 0;''')
     source = replace_once(source, 'if(!guest_threads_ready){', 'child_dispatch_armed=getenv("SE64_CHILD_DISPATCH")!=NULL;if(child_dispatch_armed){memcpy(child_fixture_seed,fixture,sizeof(fixture));win.thread_id=child_win_thread;if(!child_mutexes_ready){if(se_mutex_setup64(&child_mutexes))abort();child_mutexes.thread_id=child_fixture_thread;child_mutexes_ready=1;}child_process_crt=&crt;child_process_vm=&vm;}\n        if(!guest_threads_ready){if(se_vm_setup(c,&child_stack32_vm,&heap,UINT64_C(0xe00000000),UINT64_C(0x4000000),UINT64_C(0x4000000)))abort();')
-    source = replace_once(source, '.first_id=65536};', '.first_id=65536,.start=child_dispatch_armed?child_fixture_start:NULL,.context=child_dispatch_armed?child_fixture_seed:NULL,.is_job_thread=child_dispatch_armed?child_is_job_thread:NULL,.stack32_vm=&child_stack32_vm};')
+    _first_id_anchor = '.first_id=65536,.stack32_vm=&guest_stack32_vm};' if '.first_id=65536,.stack32_vm=&guest_stack32_vm};' in source else '.first_id=65536};'
+    source = replace_once(source, _first_id_anchor, '.first_id=65536,.start=child_dispatch_armed?child_fixture_start:NULL,.context=child_dispatch_armed?child_fixture_seed:NULL,.is_job_thread=child_dispatch_armed?child_is_job_thread:NULL,.stack32_vm=&child_stack32_vm};')
     # GetThreadId identity provider (threads.h): se_guest_threads_setup memsets the
     # registry, so the provider is installed right after it; unarmed runs keep the
     # child_get_thread_id gate stop and never call the provider.
