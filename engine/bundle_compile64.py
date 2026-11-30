@@ -336,8 +336,22 @@ def build(args):
                 meta = json.loads(receipt.read_text())
                 reused = meta.get('key') == key and meta.get('object_sha256') == digest(cached.read_bytes())
             if not reused:
-                subprocess.run(cc + group_flags + ['-x', 'cpp-output', '-c', str(pp), '-o', str(obj)],
-                               check=True, capture_output=True, timeout=remaining())
+                compile_cmd = cc + group_flags + ['-x', 'cpp-output', '-c', str(pp), '-o', str(obj)]
+                for attempt in range(2):
+                    try:
+                        subprocess.run(compile_cmd, check=True, capture_output=True, timeout=remaining())
+                        break
+                    except subprocess.CalledProcessError as err:
+                        err_text = (err.stderr or b'').decode(errors='replace') if isinstance(err.stderr, bytes) else (err.stderr or '')
+                        is_signal_crash = (
+                            err.returncode < 0
+                            or err.returncode >= 128
+                            or 'clang frontend command failed with exit code 13' in err_text
+                        )
+                        if attempt == 0 and is_signal_crash and not cancelled.is_set():
+                            time.sleep(2.0)
+                            continue
+                        raise
                 object_sha = digest(obj.read_bytes())
                 # Per-key atomic promotion; two concurrent identical compilations
                 # may race, but a receipt never authenticates different bytes.
