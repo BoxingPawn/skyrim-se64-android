@@ -6,6 +6,12 @@
 #   /work :rw   build cache & intermediate generated C/O/SO artifacts
 #   /out  :rw   final signed APK + SHA256SUMS
 set -euo pipefail
+set -E
+on_err() {
+  local rc=$?
+  echo "ERROR: build-inside-docker.sh failed at line ${BASH_LINENO[0]} (exit $rc): ${BASH_COMMAND}" >&2
+}
+trap on_err ERR
 
 REPO=/repo
 ENG=/repo/engine
@@ -327,7 +333,7 @@ PY
     MEM_KB="$(awk '/^MemTotal:/ {print $2}' /proc/meminfo 2>/dev/null || echo 0)"
     if [ "${MEM_KB:-0}" -gt 0 ]; then
       RAM_JOBS=$(( MEM_KB / 1572864 ))
-      [ "$RAM_JOBS" -lt 2 ] && RAM_JOBS=2
+      if [ "$RAM_JOBS" -lt 2 ]; then RAM_JOBS=2; fi
       if [ "$RAM_JOBS" -lt "$COMPILE_JOBS" ]; then
         echo "NOTE: Container RAM is $(( MEM_KB / 1048576 )) GiB; capping parallel Clang workers from $COMPILE_JOBS to $RAM_JOBS (set SE64_COMPILE_JOBS to override)."
         COMPILE_JOBS="$RAM_JOBS"

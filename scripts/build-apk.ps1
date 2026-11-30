@@ -52,13 +52,18 @@ function Test-DockerCmd {
     }
 }
 
+$script:LastDockerExitCode = 0
+
 function Invoke-Docker {
     param([string[]]$DockerArgs)
     $prev = $ErrorActionPreference
     $ErrorActionPreference = "Continue"
     try {
+        # Do NOT return a value from this function: in PowerShell, assigning the
+        # return value of a function captures ALL stdout from `& docker` instead
+        # of streaming it to the console!
         & docker @DockerArgs
-        return $LASTEXITCODE
+        $script:LastDockerExitCode = $LASTEXITCODE
     } finally {
         $ErrorActionPreference = $prev
     }
@@ -133,10 +138,10 @@ $imgExists = Test-DockerCmd @("image", "inspect", $Image)
 
 if (-not $LocalBuildImage -and -not $imgExists -and -not [string]::IsNullOrWhiteSpace($PullImage)) {
     Write-Host "==> [Host] Pulling prebuilt clean-room builder image ($PullImage)..." -ForegroundColor Cyan
-    $pullRc = Invoke-Docker @("pull", $PullImage)
-    if ($pullRc -eq 0) {
-        $tagRc = Invoke-Docker @("tag", $PullImage, $Image)
-        if ($tagRc -eq 0) {
+    Invoke-Docker @("pull", $PullImage)
+    if ($script:LastDockerExitCode -eq 0) {
+        Invoke-Docker @("tag", $PullImage, $Image)
+        if ($script:LastDockerExitCode -eq 0) {
             $imgExists = $true
             $NoBuildImage = $true
         }
@@ -148,8 +153,11 @@ if (-not $LocalBuildImage -and -not $imgExists -and -not [string]::IsNullOrWhite
 if ($LocalBuildImage -or (-not $imgExists)) {
     Write-Host "==> [Host] Building clean-room Docker builder image ($Image)..." -ForegroundColor Cyan
     Write-Host "    (First build downloads Android NDK/SDK, Rust, FFmpeg, and DXVK sources ~10-20 min; cached afterwards.)"
-    $buildRc = Invoke-Docker @("build", "--progress=plain", "-f", (Join-Path $Repo "docker\Dockerfile.builder"), "-t", $Image, $Repo)
-    if ($buildRc -ne 0) { exit $buildRc }
+    Invoke-Docker @("build", "--progress=plain", "-f", (Join-Path $Repo "docker\Dockerfile.builder"), "-t", $Image, $Repo)
+    if ($script:LastDockerExitCode -ne 0) {
+        Write-Host "==> [Host] Docker image build failed (exit code $script:LastDockerExitCode)" -ForegroundColor Red
+        exit $script:LastDockerExitCode
+    }
 }
 
 # 4. Run offline isolated 8-stage SE64 ARM64 build
@@ -185,8 +193,11 @@ $dockerArgs += @(
     "-c", "tr -d '\r' < /repo/scripts/build-inside-docker.sh > /tmp/build-inside-docker.sh && exec /bin/bash /tmp/build-inside-docker.sh"
 )
 
-$runRc = Invoke-Docker $dockerArgs
-if ($runRc -ne 0) { exit $runRc }
+Invoke-Docker $dockerArgs
+if ($script:LastDockerExitCode -ne 0) {
+    Write-Host "==> [Host] Build failed with exit code $script:LastDockerExitCode" -ForegroundColor Red
+    exit $script:LastDockerExitCode
+}
 
 Write-Host "==> Build finished! Artifacts in: $OutDir" -ForegroundColor Green
 Get-ChildItem $OutDir | Format-Table Name, Length, LastWriteTime -AutoSize
