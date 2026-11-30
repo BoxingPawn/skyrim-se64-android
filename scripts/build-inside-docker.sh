@@ -198,32 +198,75 @@ fi
 # Stage 7: Static Recompilation of SkyrimSE.exe (Prefix + Bundle + Native Tier + Driver + libmain)
 # ------------------------------------------------------------------------------
 if want_stage "lift" || want_stage "driver" || [ "$STAGE" = "all" ]; then
-  # Extract required DirectX redistributable DLLs from GOG __redist/DirectX/*.cab (or loose DLLs in /gog)
+  # Extract required 64-bit DirectX redistributable DLLs from GOG __redist/DirectX/*.cab
+  # (or loose 64-bit DLLs in /gog), validating the exact pinned SHA-256 so a stale cached
+  # file, a mod proxy (e.g. SSE Engine Fixes d3dx9_42.dll), or a 32-bit SysWOW64 DLL can
+  # never silently slip into Stage 7b.
+  PINNED_D3DX9_SHA256="1d6f5aa25ac2f1e55d3fd89cd5b33edd4de3709bf0353c75ab8645cebc087fa5"
+  PINNED_X3DAUDIO_SHA256="9460709339701ad471a5cabe6365355f4d586dc4fcb86507c1331839dc555446"
   REDIST_DIR="$WORK/redist"
   mkdir -p "$REDIST_DIR"
+  sha_matches() {
+    [ -s "$1" ] && [ "$(sha256sum "$1" | awk '{print $1}')" = "$2" ]
+  }
   extract_dx_dll() {
-    local dll="$1" cab="$2"
-    if [ -s "$REDIST_DIR/$dll" ]; then return 0; fi
-    if [ -s "$GOG/$dll" ]; then
-      cp "$GOG/$dll" "$REDIST_DIR/$dll"
+    local dll="$1" cab="$2" want_sha="$3"
+    if sha_matches "$REDIST_DIR/$dll" "$want_sha"; then
       return 0
     fi
-    for cand in "$GOG/__redist/DirectX/$cab" "$GOG/DirectX/$cab" "$GOG/$cab"; do
-      if [ -s "$cand" ]; then
-        cabextract -q -d "$REDIST_DIR" -F "$dll" "$cand"
-        # Normalize case if cabextract extracted lowercase
-        if [ ! -s "$REDIST_DIR/$dll" ]; then
-          found="$(find "$REDIST_DIR" -maxdepth 1 -iname "$dll" | head -1)"
-          [ -n "$found" ] && mv "$found" "$REDIST_DIR/$dll"
-        fi
+    rm -f "$REDIST_DIR/$dll"
+    # 1. Prefer the official GOG DirectX redistributable cabinet (case-insensitive search)
+    local cand=""
+    for p in "$GOG/__redist/DirectX/$cab" "$GOG/DirectX/$cab" "$GOG/$cab"; do
+      if [ -s "$p" ]; then cand="$p"; break; fi
+    done
+    if [ -z "$cand" ]; then
+      cand="$(find "$GOG" -maxdepth 3 -type f -iname "$cab" 2>/dev/null | head -1 || true)"
+    fi
+    if [ -n "$cand" ]; then
+      local tmpdir
+      tmpdir="$(mktemp -d /tmp/se64_cab.XXXXXX)"
+      cabextract -q -d "$tmpdir" -F "$dll" "$cand" || true
+      local extracted
+      extracted="$(find "$tmpdir" -maxdepth 1 -type f -iname "$dll" | head -1 || true)"
+      if [ -n "$extracted" ] && sha_matches "$extracted" "$want_sha"; then
+        mv "$extracted" "$REDIST_DIR/$dll"
+        rm -rf "$tmpdir"
+        echo "OK: Extracted $dll from $cand ($want_sha)"
         return 0
       fi
-    done
+      rm -rf "$tmpdir"
+    fi
+    # 2. Fall back to a loose 64-bit DLL directly in /gog (case-insensitive)
+    local loose=""
+    if [ -s "$GOG/$dll" ]; then
+      loose="$GOG/$dll"
+    else
+      loose="$(find "$GOG" -maxdepth 1 -type f -iname "$dll" 2>/dev/null | head -1 || true)"
+    fi
+    if [ -n "$loose" ]; then
+      local got_sha
+      got_sha="$(sha256sum "$loose" | awk '{print $1}')"
+      if [ "$got_sha" = "$want_sha" ]; then
+        cp "$loose" "$REDIST_DIR/$dll"
+        echo "OK: Verified loose $dll from $loose ($want_sha)"
+        return 0
+      fi
+      echo "ERROR: Found $loose, but SHA-256 mismatch!" >&2
+      echo "  Expected 64-bit DirectX June 2010 $dll SHA-256: $want_sha" >&2
+      echo "  Got: $got_sha" >&2
+      echo "  (Common causes: a 32-bit DLL copied from C:\\Windows\\SysWOW64 instead of C:\\Windows\\System32, or a mod proxy like SSE Engine Fixes.)" >&2
+      echo "  Fix: keep the original GOG __redist\\DirectX\\$cab in your GOG folder, OR copy the 64-bit C:\\Windows\\System32\\$dll into your GOG folder." >&2
+      return 1
+    fi
+    echo "ERROR: Required 64-bit $dll (or $cab) not found in /gog." >&2
+    echo "  Expected SHA-256: $want_sha" >&2
+    echo "  Fix: ensure GOG's __redist\\DirectX\\$cab is present, OR copy 64-bit C:\\Windows\\System32\\$dll (NOT SysWOW64!) into your GOG folder." >&2
     return 1
   }
-  extract_dx_dll "d3dx9_42.dll" "Aug2009_d3dx9_42_x64.cab" || { echo "ERROR: d3dx9_42.dll / Aug2009_d3dx9_42_x64.cab not found in /gog" >&2; exit 2; }
-  extract_dx_dll "X3DAudio1_7.dll" "Feb2010_X3DAudio_x64.cab" || { echo "ERROR: X3DAudio1_7.dll / Feb2010_X3DAudio_x64.cab not found in /gog" >&2; exit 2; }
-  extract_dx_dll "XAudio2_7.dll" "Jun2010_XAudio_x64.cab" || true
+  extract_dx_dll "d3dx9_42.dll" "Aug2009_d3dx9_42_x64.cab" "$PINNED_D3DX9_SHA256" || exit 2
+  extract_dx_dll "X3DAudio1_7.dll" "Feb2010_X3DAudio_x64.cab" "$PINNED_X3DAUDIO_SHA256" || exit 2
+  extract_dx_dll "XAudio2_7.dll" "Jun2010_XAudio_x64.cab" "$PINNED_XAUDIO_SHA256" || true
   export SE64_D3DX9_DLL="$REDIST_DIR/d3dx9_42.dll"
   export SE64_X3DAUDIO_DLL="$REDIST_DIR/X3DAudio1_7.dll"
 

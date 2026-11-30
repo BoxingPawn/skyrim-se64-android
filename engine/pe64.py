@@ -18,7 +18,10 @@ class Image:
         self.sha256 = hashlib.sha256(self.path.read_bytes()).hexdigest()
         self.pe = pefile.PE(str(self.path))
         if self.pe.FILE_HEADER.Machine != 0x8664 or self.pe.OPTIONAL_HEADER.Magic != 0x20B:
-            raise ValueError("expected AMD64 PE32+, not the donor's x86-32 executable")
+            raise ValueError(
+                f"expected AMD64 PE32+ for {self.path}, got Machine={self.pe.FILE_HEADER.Machine:#x} "
+                f"Magic={self.pe.OPTIONAL_HEADER.Magic:#x} (x86-32 binary?)"
+            )
         self.base = self.pe.OPTIONAL_HEADER.ImageBase
         self.entry = self.base + self.pe.OPTIONAL_HEADER.AddressOfEntryPoint
         self.data = self.pe.get_memory_mapped_image()
