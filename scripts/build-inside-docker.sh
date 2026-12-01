@@ -666,10 +666,14 @@ if want_stage "java" || want_stage "apk" || [ "$STAGE" = "all" ]; then
       --auto-add-overlay
 
     "$PY" - "$APK_WORK/base.apk" "$APK_WORK/dex/classes.dex" "$WORK/jnilibs" "$APK_WORK/unsigned.apk" "$WORK/libse64_coop_sidecar.so" "$WORK/SE64Coop.esp" <<'PY'
-import os, struct, sys, zipfile
+import os, shutil, struct, sys, zipfile
 base, dex, jnilibs, outp, sidecar, esp = sys.argv[1:7]
+# Android apksigner / libziparchive support standard unsigned 32-bit ZIP up to 4 GiB - 2 B
+# (0xFFFFFFFE), whereas Python's zipfile defaults ZIP64_LIMIT to 2 GiB - 1 B and appends a
+# 20-byte ZIP64 extra field + ZIP64 EOCD that breaks 16 KiB .so alignment and apksigner!
+zipfile.ZIP64_LIMIT = 0xFFFFFFFE
 zin = zipfile.ZipFile(base)
-zout = zipfile.ZipFile(outp, "w", zipfile.ZIP_STORED)
+zout = zipfile.ZipFile(outp, "w", zipfile.ZIP_STORED, allowZip64=False)
 
 def aligned_extra(offset, filename, align):
     pos = offset + 30 + len(filename.encode("utf-8"))
@@ -691,32 +695,43 @@ for it in zin.infolist():
 
 zi = zipfile.ZipInfo("classes.dex")
 zi.compress_type = zipfile.ZIP_DEFLATED
-zout.writestr(zi, open(dex, "rb").read(), zipfile.ZIP_DEFLATED)
+with open(dex, "rb") as f:
+    zout.writestr(zi, f.read(), zipfile.ZIP_DEFLATED)
 
 if os.path.isfile(esp):
     zi_esp = zipfile.ZipInfo("assets/SE64Coop.esp")
     zi_esp.compress_type = zipfile.ZIP_DEFLATED
-    zout.writestr(zi_esp, open(esp, "rb").read(), zipfile.ZIP_DEFLATED)
+    with open(esp, "rb") as f:
+        zout.writestr(zi_esp, f.read(), zipfile.ZIP_DEFLATED)
 
 libdir = os.path.join(jnilibs, "arm64-v8a")
 libs = {n: os.path.join(libdir, n) for n in os.listdir(libdir) if n.endswith(".so")}
 if os.path.isfile(sidecar):
     libs["libse64_coop_sidecar.so"] = sidecar
 
+# Write smallest .so files first (largest bundle last) and stream in 4 MiB chunks
+# to avoid a 1.7+ GiB Python RAM spike inside Docker Desktop / WSL2.
 exec_libs = {"libse64_driver_exec.so", "libse64_coop_sidecar.so"}
-for name in sorted(libs):
+ordered = sorted(libs.items(), key=lambda kv: (os.path.getsize(kv[1]), kv[0]))
+for name, path in ordered:
+    fsize = os.path.getsize(path)
     zi = zipfile.ZipInfo("lib/arm64-v8a/" + name)
     zi.compress_type = zipfile.ZIP_STORED
+    zi.file_size = fsize
     zi.external_attr = (0o755 if name in exec_libs else 0o644) << 16
     zi.extra = aligned_extra(zout.fp.tell(), zi.filename, 16384)
-    zout.writestr(zi, open(libs[name], "rb").read())
+    with zout.open(zi, "w", force_zip64=False) as dst, open(path, "rb") as src:
+        shutil.copyfileobj(src, dst, 4 * 1024 * 1024)
 zout.close()
 
-with zipfile.ZipFile(outp) as z:
+with open(outp, "rb") as raw, zipfile.ZipFile(outp) as z:
     for it in z.infolist():
         if it.filename.endswith(".so"):
             assert it.compress_type == zipfile.ZIP_STORED
-            off = it.header_offset + 30 + len(it.filename) + len(it.extra)
+            raw.seek(it.header_offset)
+            sig, _, _, _, _, _, _, _, _, fn_len, ex_len = struct.unpack("<IHHHHHIIIHH", raw.read(30))
+            assert sig == 0x04034B50
+            off = it.header_offset + 30 + fn_len + ex_len
             assert off % 16384 == 0, f"{it.filename} offset {off} not 16K aligned"
     print(f"APK_ZIP_OK: {len(z.infolist())} entries, all .so uncompressed & 16 KiB aligned")
 PY
