@@ -326,6 +326,7 @@ PY
   echo "=== [7b/8] Lifting Full AOT Body Bundle (libse64bodybaseline.so + libse64bodybundle.so) ==="
   BUNDLE_SRC="$WORK/bundle-src"
   BUNDLE_ARM="$WORK/bundle-arm64"
+  HARVEST_DIR="$WORK/harvest"
   # Cap parallel Clang workers by container RAM (~1.5 GiB/worker) so high-core Windows/WSL2
   # hosts don't OOM-kill Clang when compiling the largest lifted translation units concurrently.
   COMPILE_JOBS="${SE64_COMPILE_JOBS:-$JOBS}"
@@ -340,8 +341,32 @@ PY
       fi
     fi
   fi
+  # Upgrade check: older builds only lifted --pdata-all (~92k targets) without vtable/pointer-table/
+  # LEA/jump-table/direct-call leaf harvesting (~150k+ targets). If an older manifest (<140k) exists,
+  # preserve it as --group-manifest so bundle_compile64.py gets 100% cache hits on already-compiled .o files!
+  PRIOR_GROUP_MANIFEST="$WORK/prior-group-manifest.json"
+  if [ -s "$BUNDLE_SRC/manifest.json" ] && [ -s "$WORK/jnilibs/arm64-v8a/libse64bodybundle.so" ]; then
+    OLD_COUNT="$("$PY" -c 'import json,sys; print(int(json.load(open(sys.argv[1])).get("count",0)))' "$BUNDLE_SRC/manifest.json" 2>/dev/null || echo 0)"
+    if [ "${OLD_COUNT:-0}" -lt 140000 ]; then
+      echo "NOTE: Upgrading Stage 7b bundle from $OLD_COUNT pdata-only targets to full vtable/leaf/call-closure bundle (reusing cached .o files via --group-manifest)."
+      cp -f "$BUNDLE_SRC/manifest.json" "$PRIOR_GROUP_MANIFEST"
+      rm -f "$WORK/jnilibs/arm64-v8a/libse64bodybundle.so" "$WORK/jnilibs/arm64-v8a/libse64bodybaseline.so" "$BUNDLE_ARM/libse64bodybundle.so"
+    fi
+  fi
   if [ ! -s "$WORK/jnilibs/arm64-v8a/libse64bodybundle.so" ]; then
-    mkdir -p "$BUNDLE_SRC" "$BUNDLE_ARM" "$WORK/bundle-cache"
+    mkdir -p "$BUNDLE_SRC" "$BUNDLE_ARM" "$WORK/bundle-cache" "$HARVEST_DIR/vt"
+    if [ ! -s "$HARVEST_DIR/jumptables.json" ]; then
+      echo "  [7b.1] Scanning MSVC switch/jump tables in SkyrimSE.exe..."
+      "$PY" "$ENG/jumptable_scan64.py" "$GOG/SkyrimSE.exe" "$HARVEST_DIR/jumptables.json"
+    fi
+    if [ ! -s "$HARVEST_DIR/vt/local-indirect-targets.json" ]; then
+      echo "  [7b.2] Harvesting RTTI vtables, pointer tables, LEA callbacks & chained .pdata roots..."
+      "$PY" "$ENG/vtarget_harvest64.py" \
+        --image "$GOG/SkyrimSE.exe" \
+        --local-indirect-targets "$HARVEST_DIR/jumptables.json" \
+        --output "$HARVEST_DIR/vt" \
+        --jobs "$JOBS"
+    fi
     SKIP_LIFT=0
     if [ -s "$BUNDLE_SRC/manifest.json" ] && [ -s "$BUNDLE_SRC/src/bundle_table.c" ]; then
       if "$PY" - "$BUNDLE_SRC/manifest.json" "$ENG/runtime.h" "$PINNED_EXE_SHA256" <<'PY'
@@ -352,27 +377,50 @@ rh = hashlib.sha256(Path(sys.argv[2]).read_bytes()).hexdigest()
 ok = (
     m.get("main_image_sha256") == sys.argv[3]
     and m.get("runtime_sha256") == rh
-    and int(m.get("count", 0)) > 100000
+    and int(m.get("count", 0)) >= 140000
 )
 sys.exit(0 if ok else 1)
 PY
       then
         SKIP_LIFT=1
-        echo "OK: Reusing existing lifted bundle sources in $BUNDLE_SRC (manifest verified)"
+        echo "OK: Reusing existing lifted full bundle sources in $BUNDLE_SRC (manifest verified)"
       fi
     fi
     if [ "$SKIP_LIFT" -eq 0 ]; then
+      if [ -s "$BUNDLE_SRC/manifest.json" ] && [ ! -s "$PRIOR_GROUP_MANIFEST" ]; then
+        OLD_COUNT="$("$PY" -c 'import json,sys; print(int(json.load(open(sys.argv[1])).get("count",0)))' "$BUNDLE_SRC/manifest.json" 2>/dev/null || echo 0)"
+        if [ "${OLD_COUNT:-0}" -gt 50000 ] && [ "${OLD_COUNT:-0}" -lt 140000 ]; then
+          cp -f "$BUNDLE_SRC/manifest.json" "$PRIOR_GROUP_MANIFEST"
+        fi
+      fi
       "$PY" "$ENG/body_bundle64.py" \
         --pdata-all \
+        --local-indirect-targets "$HARVEST_DIR/vt/local-indirect-targets.json" \
+        --seed-profile "$ENG/arm64-play-hot-input65.json" \
+        --seed-profile "$ENG/arm64-play-hot-tab-20261110.json" \
         --image "$GOG/SkyrimSE.exe" \
         --output "$BUNDLE_SRC" \
         --extension-dir "$ENG" \
         --runtime-dir "$ENG" \
-        --relift --static-tail-closure \
+        --relift --static-tail-closure --static-call-closure \
         --cache-body-tls --opaque-body-tls --memoize-body-tls \
         --region-epoch --register-spans \
         --register-span-targets "$ENG/arm64-pgo-input44.json" \
         --jobs "$JOBS"
+    fi
+
+    GROUP_MANIFEST_ARGS=()
+    if [ -s "$PRIOR_GROUP_MANIFEST" ]; then
+      if "$PY" - "$PRIOR_GROUP_MANIFEST" "$BUNDLE_SRC/manifest.json" <<'PY'
+import json, sys
+old = {e["target"] for e in json.load(open(sys.argv[1])).get("entries", [])}
+cur = {e["target"] for e in json.load(open(sys.argv[2])).get("entries", [])}
+sys.exit(0 if old and old.issubset(cur) else 1)
+PY
+      then
+        GROUP_MANIFEST_ARGS=(--group-manifest "$PRIOR_GROUP_MANIFEST")
+        echo "OK: Pinning prior bundle groups from $PRIOR_GROUP_MANIFEST to preserve cached .o objects"
+      fi
     fi
 
     "$PY" "$ENG/bundle_compile64.py" \
@@ -382,6 +430,7 @@ PY
       --cc "$CC" \
       --android-build-profile sd8gen1 \
       --opt 1 --bind-local-functions \
+      "${GROUP_MANIFEST_ARGS[@]}" \
       --cflag=-DSE64_REGION_INDEX=1 \
       --cflag=-DSE64_REGION_LOOKUP64=1 \
       --cflag=-DSE64_REGION_EPOCH64=1 \
@@ -405,6 +454,13 @@ PY
   echo "=== [7c/8] Lifting & Compiling ARM64 Native Tier (libse64native.so) ==="
   NTSRC="$WORK/ntsrc"
   NTARM="$WORK/ntarm"
+  if [ -s "$WORK/jnilibs/arm64-v8a/libse64native.so" ] && [ -s "$NTSRC/report.json" ]; then
+    NT_SEEDS="$("$PY" -c 'import json,sys; print(int(json.load(open(sys.argv[1])).get("leaf_targets",{}).get("data_seeds",0)))' "$NTSRC/report.json" 2>/dev/null || echo 0)"
+    if [ "${NT_SEEDS:-0}" -eq 0 ]; then
+      echo "NOTE: Upgrading Stage 7c Native Tier to include --data-code-pointers and --lea-code-pointers..."
+      rm -rf "$NTSRC" "$NTARM" "$WORK/jnilibs/arm64-v8a/libse64native.so"
+    fi
+  fi
   if [ ! -s "$WORK/jnilibs/arm64-v8a/libse64native.so" ]; then
     mkdir -p "$NTSRC" "$NTARM"
     "$PY" "$ENG/native_tier64.py" \
@@ -414,6 +470,7 @@ PY
       --direct-imports \
       --tso ldapr-stlr-class \
       --vector-fp --vector-int --leaf-targets \
+      --data-code-pointers --lea-code-pointers \
       --flags-passthrough --test-mem-flags --rep-string-flags \
       --switch-heuristic --switch-lea-base --itail-fast --call-check-split \
       --inline-leaves 12 --abi-v2-pub --abi-v2 --bridge-direct \

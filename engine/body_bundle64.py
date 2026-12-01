@@ -371,20 +371,29 @@ def _lift_row(row):
     return {'target':target,'image_sha':row['image_sha'],'bodysha':bodysha,'name':name,
             'labels':struct.pack('<%dQ'%len(labels),*labels) if labels else b'',
             'static_tails':sorted(f.tails) if f is not None else [],
+            'static_calls':sorted(f.calls) if f is not None else [],
             'headers':headers,'failures':failures,'request':row['request'],
             'scalar_memory_sites':scalar_sites,'inline_alu_sites':alu_sites}
 
 
-def uncovered_static_tails64(records):
-    """Only genuine decoded direct-branch edges, never guessed CFG targets."""
+def uncovered_static_tails64(records, include_calls=False):
+    """Only genuine decoded direct-branch/call edges, never guessed CFG targets."""
     covered = set()
     for record in records:
         packed = record['labels']
         covered.update(struct.unpack('<%dQ' % (len(packed)//8), packed))
         covered.add(record['target'])
-    return sorted({(record['image_sha'], target)
-                   for record in records for target in record.get('static_tails', ())
-                   if target not in covered})
+    edges = set()
+    for record in records:
+        img_sha = record['image_sha']
+        for target in record.get('static_tails', ()):
+            if target not in covered:
+                edges.add((img_sha, target))
+        if include_calls:
+            for target in record.get('static_calls', ()):
+                if target not in covered:
+                    edges.add((img_sha, target))
+    return sorted(edges)
 
 
 def include_pinned_roots64(by_target, path, runtime, base_manifest, bodydir):
@@ -513,6 +522,12 @@ def build(args):
                     by_target.setdefault(target, {'target': target, 'runtime_sha': base_runtime,
                         'body_sha': None, 'image_sha': MAIN_SHA, 'manifest': base_manifest,
                         'request': f'profile-{target:016x}', 'bodydir': base_bodydir, 'pdata': True})
+    for seed_path in getattr(args, 'seed_profile', None) or ():
+        for raw in json.loads(Path(seed_path).read_text()).get('targets', []):
+            target = int(raw, 16) if isinstance(raw, str) else int(raw)
+            by_target.setdefault(target, {'target': target, 'runtime_sha': base_runtime,
+                'body_sha': None, 'image_sha': MAIN_SHA, 'manifest': base_manifest,
+                'request': f'seed-{target:016x}', 'bodydir': base_bodydir, 'pdata': True})
     if args.local_indirect_targets:
         cfg=json.loads(Path(args.local_indirect_targets).read_text())
         validate_harvest_config(cfg,args.prior_bundle_manifest)
@@ -654,12 +669,14 @@ def build(args):
         records=[_lift_row(job) for job in jobs]
     tail_closure = []
     tail_outside_image = set()
-    if getattr(args, 'static_tail_closure', False):
-        # A split function may tail to a leaf block absent from .pdata. Close
+    want_call_closure = bool(getattr(args, 'static_call_closure', False))
+    if getattr(args, 'static_tail_closure', False) or want_call_closure:
+        # A split function may tail/call to a leaf block absent from .pdata. Close
         # those exact decoded edges before writing the label index. Existing
         # bodies stay unchanged; every new root is lifted from its pinned PE.
         while True:
-            missing = [edge for edge in uncovered_static_tails64(records) if edge not in tail_outside_image]
+            missing = [edge for edge in uncovered_static_tails64(records, include_calls=want_call_closure)
+                       if edge not in tail_outside_image]
             additions = []
             for digest, target in missing:
                 if not images[digest].executable(target):
@@ -672,9 +689,16 @@ def build(args):
                                   'body_sha':None, 'request':f'static-tail-{target:016x}'})
             if not additions: break
             if len(records) + len(additions) > LIMIT:
-                raise ValueError('static tail closure exceeds bundle ABI limit')
-            for job in additions:
-                records.append(_lift_row(job))
+                raise ValueError('static tail/call closure exceeds bundle ABI limit')
+            if args.jobs > 1 and len(additions) > 16:
+                ctx = multiprocessing.get_context('fork')
+                chunk = max(1, min(32, len(additions) // (args.jobs * 8) or 1))
+                with ctx.Pool(args.jobs) as pool:
+                    new_records = list(pool.imap(_lift_row, additions, chunksize=chunk))
+            else:
+                new_records = [_lift_row(job) for job in additions]
+            for job, rec in zip(additions, new_records):
+                records.append(rec)
                 rows.append(job)
                 tail_closure.append({'target':hex(job['target']), 'image_sha256':job['image_sha']})
         records.sort(key=lambda r:r['target'])
@@ -1027,6 +1051,8 @@ def main():
     p.add_argument('--runtime-dir',help='explicit current runtime.h/body_abi64.h snapshot for the new bundle; historical input pins remain authenticated, output ABI/layout needs separate verification')
     p.add_argument('--build',action='store_true')
     p.add_argument('--static-tail-closure',action='store_true',help='lift missing decoded direct tail targets until the label index is closed')
+    p.add_argument('--static-call-closure',action='store_true',help='also close missing decoded direct call targets (non-.pdata leaves and redist internal callees)')
+    p.add_argument('--seed-profile',action='append',default=[],help='additional JSON target profile(s) whose roots should be included in the bundle')
     p.add_argument('--relift',action='store_true',help='accept current-lifter bodies whose digest differs from the manifest')
     p.add_argument('--scalar-memory',action='store_true',help='inline checked scalar loads/stores; canonical body hashes, ABI and exact instruction boundaries stay unchanged')
     p.add_argument('--block-observer-guard',action='store_true',help='generate optional observer-free block guards (default: absent); runtime SE64_BLOCK_OBSERVER_GUARD=1 enables them; matching INLINE_SAFEPOINT driver required')
