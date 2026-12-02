@@ -1,0 +1,11 @@
+{
+  "format": 1,
+  "note": "Two-level MSVC switch-table case targets inside leaf function 0x140d01e40 (Win32 GetLastError -> BSResource::ErrorCode mapper) needed when standard SE installations query optional Anniversary Edition Creation Club ESMs that return ERROR_FILE_NOT_FOUND (2).",
+  "targets": [
+    "0x140d01e65",
+    "0x140d01e68",
+    "0x140d01e6e",
+    "0x140d01e74",
+    "0x140d01e7a"
+  ]
+}

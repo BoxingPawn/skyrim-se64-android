@@ -433,8 +433,8 @@ PY
   PRIOR_GROUP_MANIFEST="$WORK/prior-group-manifest.json"
   if [ -s "$BUNDLE_SRC/manifest.json" ] && [ -s "$WORK/jnilibs/arm64-v8a/libse64bodybundle.so" ]; then
     OLD_COUNT="$("$PY" -c 'import json,sys; print(int(json.load(open(sys.argv[1])).get("count",0)))' "$BUNDLE_SRC/manifest.json" 2>/dev/null || echo 0)"
-    if [ "${OLD_COUNT:-0}" -lt 140000 ]; then
-      echo "NOTE: Upgrading Stage 7b bundle from $OLD_COUNT pdata-only targets to full vtable/leaf/call-closure bundle (reusing cached .o files via --group-manifest)."
+    if [ "${OLD_COUNT:-0}" -lt 140000 ] || ! grep -qi '0x140d01e68' "$BUNDLE_SRC/manifest.json"; then
+      echo "NOTE: Upgrading Stage 7b bundle (count=$OLD_COUNT) to include missing switch targets (reusing cached .o files via --group-manifest)."
       cp -f "$BUNDLE_SRC/manifest.json" "$PRIOR_GROUP_MANIFEST"
       rm -f "$WORK/jnilibs/arm64-v8a/libse64bodybundle.so" "$WORK/jnilibs/arm64-v8a/libse64bodybaseline.so" "$BUNDLE_ARM/libse64bodybundle.so"
     fi
@@ -460,10 +460,12 @@ import hashlib, json, sys
 from pathlib import Path
 m = json.loads(Path(sys.argv[1]).read_text())
 rh = hashlib.sha256(Path(sys.argv[2]).read_bytes()).hexdigest()
+targets = {str(e.get("target", "")).lower() for e in m.get("entries", [])}
 ok = (
     m.get("main_image_sha256") == sys.argv[3]
     and m.get("runtime_sha256") == rh
     and int(m.get("count", 0)) >= 140000
+    and "0x140d01e68" in targets
 )
 sys.exit(0 if ok else 1)
 PY
@@ -475,7 +477,7 @@ PY
     if [ "$SKIP_LIFT" -eq 0 ]; then
       if [ -s "$BUNDLE_SRC/manifest.json" ] && [ ! -s "$PRIOR_GROUP_MANIFEST" ]; then
         OLD_COUNT="$("$PY" -c 'import json,sys; print(int(json.load(open(sys.argv[1])).get("count",0)))' "$BUNDLE_SRC/manifest.json" 2>/dev/null || echo 0)"
-        if [ "${OLD_COUNT:-0}" -gt 50000 ] && [ "${OLD_COUNT:-0}" -lt 140000 ]; then
+        if [ "${OLD_COUNT:-0}" -gt 50000 ]; then
           cp -f "$BUNDLE_SRC/manifest.json" "$PRIOR_GROUP_MANIFEST"
         fi
       fi
@@ -484,6 +486,7 @@ PY
         --local-indirect-targets "$HARVEST_DIR/vt/local-indirect-targets.json" \
         --seed-profile "$ENG/arm64-play-hot-input65.json" \
         --seed-profile "$ENG/arm64-play-hot-tab-20261110.json" \
+        --seed-profile "$ENG/arm64-switch-fallback-seeds.json" \
         --image "$GOG/SkyrimSE.exe" \
         --output "$BUNDLE_SRC" \
         --extension-dir "$ENG" \
