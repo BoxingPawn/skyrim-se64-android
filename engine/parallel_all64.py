@@ -78,7 +78,7 @@ def patch_parallel_all64(source):
     # fresh cached-body refresh branch and loader/bundle hooks are also covered.
     source, legacy_count = re.subn(r'se_legacy_body_call64\(c,(se_f_[0-9a-f]+)\)',
                                   r'child_parallel_legacy64(c,\1)', source)
-    if not legacy_count:
+    if not legacy_count and __import__('os').environ.get('SE64_CLEAN_ROOM_DRIVER') != '1':
         raise ValueError('all-v2 requires final legacy-body transform')
     source, refresh_count = re.subn(r'\b(se_current_f_[0-9a-f]+)\(c\)',
                                    r'se_body_guest_invoke64(c,\1)', source)

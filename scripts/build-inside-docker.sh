@@ -21,8 +21,14 @@ WORK=/work
 OUT=/out
 JOBS="${SE64_JOBS:-$(nproc)}"
 STAGE="${SE64_STAGE:-all}"
+MODE="${SE64_MODE:-expert}"
 VERSION_NAME="${SE64_VERSION_NAME:-0.1.0-se64}"
 VERSION_CODE="${SE64_VERSION_CODE:-11}"
+
+if [ "$MODE" != "expert" ] && [ "$MODE" != "lazy" ]; then
+  echo "ERROR: Invalid SE64_MODE='$MODE' (expected 'expert' or 'lazy')" >&2
+  exit 2
+fi
 
 NDK="${ANDROID_NDK_HOME:-/opt/android-ndk}"
 SDK="${ANDROID_HOME:-/opt/android-sdk}"
@@ -67,16 +73,20 @@ run_lf_sh() {
 }
 
 # ------------------------------------------------------------------------------
-# Stage 1: Verify GOG SkyrimSE.exe pin
+# Stage 1: Verify GOG SkyrimSE.exe pin (Expert AOT mode only; Lazy mode is 100% clean-room)
 # ------------------------------------------------------------------------------
-echo "=== [1/8] Verifying /gog/SkyrimSE.exe (GOG 1.6.1179.0) ==="
-test -s "$GOG/SkyrimSE.exe"
-GOT_SHA="$(sha256sum "$GOG/SkyrimSE.exe" | awk '{print $1}')"
-if [ "$GOT_SHA" != "$PINNED_EXE_SHA256" ]; then
-  echo "ERROR: Expected GOG 1.6.1179.0 SHA-256 $PINNED_EXE_SHA256, got $GOT_SHA" >&2
-  exit 2
+if [ "$MODE" = "lazy" ]; then
+  echo "=== [1/8] Clean-room Lazy JIT Mode (zero /gog input required) ==="
+else
+  echo "=== [1/8] Verifying /gog/SkyrimSE.exe (GOG 1.6.1179.0) ==="
+  test -s "$GOG/SkyrimSE.exe"
+  GOT_SHA="$(sha256sum "$GOG/SkyrimSE.exe" | awk '{print $1}')"
+  if [ "$GOT_SHA" != "$PINNED_EXE_SHA256" ]; then
+    echo "ERROR: Expected GOG 1.6.1179.0 SHA-256 $PINNED_EXE_SHA256, got $GOT_SHA" >&2
+    exit 2
+  fi
+  echo "OK: SkyrimSE.exe verified ($GOT_SHA)"
 fi
-echo "OK: SkyrimSE.exe verified ($GOT_SHA)"
 
 # ------------------------------------------------------------------------------
 # Stage 2: Berkeley SoftFloat-3e (PIC, ARM64)
@@ -201,9 +211,85 @@ if want_stage "sidecar" || [ "$STAGE" = "all" ]; then
 fi
 
 # ------------------------------------------------------------------------------
-# Stage 7: Static Recompilation of SkyrimSE.exe (Prefix + Bundle + Native Tier + Driver + libmain)
+# Stage 7: Static Recompilation (Expert) OR Clean-Room Cranelift JIT + Driver (Lazy)
 # ------------------------------------------------------------------------------
-if want_stage "lift" || want_stage "driver" || [ "$STAGE" = "all" ]; then
+if [ "$MODE" = "lazy" ] && { want_stage "lift" || want_stage "driver" || [ "$STAGE" = "all" ]; }; then
+  echo "=== [7a/8] Building Clean-Room ARM64 Cranelift JIT + 41 Clang -O2 Hot Kernels (libse64jit.so) ==="
+  JIT_TARGET="${SE64_JIT_TARGET_DIR:-$WORK/jit-target-arm64}"
+  JIT_CARGO_HOME="${SE64_JIT_CARGO_HOME:-$CARGO_HOME}"
+  mkdir -p "$JIT_TARGET"
+  CARGO_HOME="$JIT_CARGO_HOME" \
+  CARGO_TARGET_DIR="$JIT_TARGET" \
+  CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER="$CC" \
+  ANDROID_NDK_BIN="$HOST_BIN" \
+  RUSTFLAGS="-C link-arg=-Wl,-z,max-page-size=16384" \
+    cargo build --release --locked --offline --target aarch64-linux-android \
+      --manifest-path "$ENG/jit/Cargo.toml"
+  "$STRIP" --strip-unneeded \
+    -o "$WORK/jnilibs/arm64-v8a/libse64jit.so" \
+    "$JIT_TARGET/aarch64-linux-android/release/libse64jit.so"
+  "$PY" "$ENG/dso_tls_audit64.py" --dso "$WORK/jnilibs/arm64-v8a/libse64jit.so" --readelf "$READELF"
+  ls -lh "$WORK/jnilibs/arm64-v8a/libse64jit.so"
+
+  # Ensure no stale Expert AOT libraries remain in jnilibs when building Lazy APK.
+  rm -f "$WORK/jnilibs/arm64-v8a/libse64bodybundle.so" \
+        "$WORK/jnilibs/arm64-v8a/libse64bodybaseline.so" \
+        "$WORK/jnilibs/arm64-v8a/libse64native.so" \
+        "$WORK/jnilibs/arm64-v8a/libse64_original_reverb.so"
+
+  echo "=== [7b/8] Generating Clean-Room Driver Stage (zero SkyrimSE.exe input) ==="
+  DRV_STAGE="$WORK/driver-stage-lazy"
+  rm -rf "$DRV_STAGE"
+  mkdir -p "$DRV_STAGE/inputs" "$DRV_STAGE/lib"
+  "$PY" "$ENG/cleanroom_driver64.py" \
+    --meta "$ENG/cleanroom_gog1179_meta.json" \
+    --out "$DRV_STAGE"
+  cp -L "$WORK/jnilibs/arm64-v8a/"*.so "$DRV_STAGE/lib/"
+  cp "$WORK/softfloat-arm64.a" "$DRV_STAGE/inputs/softfloat.a"
+  "$CC" -std=gnu11 -O1 -ffp-contract=off -pthread -fPIC -march=armv8.2-a \
+    -I"$ENG" -I"$DRV_STAGE" -c "$DRV_STAGE/translated.c" -o "$DRV_STAGE/inputs/translated-current-arm64.o"
+  printf '/* empty continuation unit */\n' > "$WORK/empty.c"
+  "$CC" -std=gnu11 -O2 -fPIC -march=armv8.2-a -c "$WORK/empty.c" -o "$DRV_STAGE/inputs/empty-current-arm64.o"
+
+  echo "=== [7c/8] Compiling Clean-Room libse64_driver_exec.so + libmain.so ==="
+  DRV_OUT="$WORK/current-driver-lazy"
+  rm -rf "$DRV_OUT" && mkdir -p "$DRV_OUT"
+  TRANSLATED_SHA="$(sha256sum "$DRV_STAGE/translated.c" | awk '{print $1}')"
+  POOL_OBJ_SHA="$(sha256sum "$DRV_STAGE/inputs/translated-current-arm64.o" | awk '{print $1}')"
+  CONT_OBJ_SHA="$(sha256sum "$DRV_STAGE/inputs/empty-current-arm64.o" | awk '{print $1}')"
+  SE64_ANDROID_NDK="$NDK" \
+  SE64_ANDROID_BUILD_PROFILE=sd8gen1 \
+  SE64_ANDROID_LINKAGE=exec \
+  SE64_REGION_INDEX=1 \
+  SE64_MANAGED_IDENTITY_BUILD=1 \
+  SE64_PRESENT_AHB_BUILD=1 \
+  SE64_DRIVER_SOURCE="$DRV_STAGE" \
+  SE64_ARMFULL="$DRV_STAGE" \
+  SE64_POOL_OBJECT="$DRV_STAGE/inputs/translated-current-arm64.o" \
+  SE64_TRANSLATED_OBJECT="$DRV_STAGE/inputs/empty-current-arm64.o" \
+  SE64_TRANSLATED_SHA256="$TRANSLATED_SHA" \
+  SE64_POOL_OBJECT_SHA256="$POOL_OBJ_SHA" \
+  SE64_TRANSLATED_OBJECT_SHA256="$CONT_OBJ_SHA" \
+  SE64_SOFTFLOAT_ARCHIVE="$WORK/softfloat-arm64.a" \
+  SE64_FP_SOURCE="$ENG/fp_softfloat.c" \
+  SE64_FP_CFLAGS="-DSE_FP_NATIVE_FAST" \
+  SE64_DRIVER_EXTRA_CFLAGS="-DSE64_POSTPREFIX_SWAP_DEFAULT=1 -DSE64_EPOCH_APPEND64=1 -I$DRV_STAGE" \
+  SE64_SDL_INCLUDE="/opt/upstream/dxvk-android/android/app/jni/SDL2/include" \
+  SE64_FFMPEG_ARM64="$WORK/ffmpeg-arm64/install" \
+  SE64_DRIVER_OUT="$DRV_OUT" \
+    run_lf_sh "$ENG/android/build-driver-libmain.sh"
+
+  "$PY" "$ENG/driver_exports64.py" check --driver "$DRV_OUT/libse64_driver_exec.so" --nm "$NM"
+  if "$READELF" --dyn-syms "$DRV_OUT/libse64_driver_exec.so" | grep -Eq "[[:space:]]se_f_[[:alnum:]_]+$"; then
+    echo "ERROR: se_f_* symbol leaked into clean-room Lazy driver!" >&2; exit 2
+  fi
+  DR_BAD="$("$OBJDUMP" -d "$DRV_OUT/libse64_driver_exec.so" | grep -cE "\b(stlur|ldapur)[bhw]?\b" || true)"
+  echo "LRCPC2_AUDIT: driver=$DR_BAD"
+  test "$DR_BAD" -eq 0
+
+  cp "$DRV_OUT/libse64_driver_exec.so" "$WORK/jnilibs/arm64-v8a/"
+  cp "$DRV_OUT/libmain.so"             "$WORK/jnilibs/arm64-v8a/"
+elif [ "$MODE" = "expert" ] && { want_stage "lift" || want_stage "driver" || [ "$STAGE" = "all" ]; }; then
   # Extract required 64-bit DirectX redistributable DLLs from GOG __redist/DirectX/*.cab
   # (or loose 64-bit DLLs in /gog), validating the exact pinned SHA-256 so a stale cached
   # file, a mod proxy (e.g. SSE Engine Fixes d3dx9_42.dll), or a 32-bit SysWOW64 DLL can
@@ -747,7 +833,11 @@ PY
         -alias androiddebugkey -dname "CN=SE64 Local Build,O=SE64,C=US" \
         -keyalg RSA -keysize 2048 -validity 10000 >/dev/null 2>&1
     fi
-    FINAL_APK="$OUT/skyrim-se64-android.apk"
+    if [ "$MODE" = "lazy" ]; then
+      FINAL_APK="$OUT/skyrim-se64-android-lazy.apk"
+    else
+      FINAL_APK="$OUT/skyrim-se64-android.apk"
+    fi
     "$BT/apksigner" sign --ks "$KS" --ks-key-alias "$KEY_ALIAS" \
       --ks-pass "$KS_PASS" --key-pass "$KEY_PASS" \
       --out "$FINAL_APK" "$APK_WORK/unsigned.apk"

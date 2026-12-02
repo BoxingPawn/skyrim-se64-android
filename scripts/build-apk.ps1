@@ -10,12 +10,14 @@
     .\scripts\build-apk.ps1 -GogDir "C:\GOG Games\Skyrim Special Edition"
 
 .EXAMPLE
-    .\scripts\build-apk.ps1 -GogDir "D:\Games\SkyrimSE-GOG" -Jobs 4 -PullImage "ghcr.io/zwaetschge/skyrim-se64-builder:latest"
+    .\scripts\build-apk.ps1 -Lazy
 #>
 [CmdletBinding()]
 param(
-    [Parameter(Mandatory = $true, HelpMessage = "Folder containing your legally owned GOG SkyrimSE.exe (1.6.1179.0)")]
-    [string]$GogDir,
+    [switch]$Lazy,
+
+    [Parameter(Mandatory = $false, HelpMessage = "Folder containing your legally owned GOG SkyrimSE.exe (1.6.1179.0)")]
+    [string]$GogDir = "",
 
     [string]$OutDir = "",
     [string]$WorkDir = "",
@@ -96,38 +98,47 @@ if (-not (Test-DockerCmd @("info"))) {
     exit 2
 }
 
-# 2. Validate GOG SkyrimSE.exe (1.6.1179.0)
-$GogDir = $GogDir.Trim().Trim('"')
-if ((Test-Path $GogDir -PathType Leaf) -and ((Split-Path $GogDir -Leaf).ToLowerInvariant() -eq "skyrimse.exe")) {
-    $GogDir = Split-Path $GogDir -Parent
-}
-if (-not (Test-Path $GogDir -PathType Container)) {
-    Write-Error "GOG directory not found: $GogDir"
-    exit 2
-}
-$GogDir = (Resolve-Path $GogDir).Path
-$ExePath = Join-Path $GogDir "SkyrimSE.exe"
-if (-not (Test-Path $ExePath -PathType Leaf)) {
-    Write-Error "SkyrimSE.exe not found in: $GogDir (point -GogDir to the main game folder containing SkyrimSE.exe, not the Data\ subfolder)."
-    exit 2
-}
-if (-not (Test-Path (Join-Path $GogDir "Skyrim_Default.ini") -PathType Leaf)) {
-    Write-Error "Skyrim_Default.ini not found next to SkyrimSE.exe in: $GogDir"
-    exit 2
-}
+# 2. Validate GOG SkyrimSE.exe (1.6.1179.0) (Expert mode only)
+$Mode = if ($Lazy) { "lazy" } else { "expert" }
+if (-not $Lazy) {
+    if ([string]::IsNullOrWhiteSpace($GogDir)) {
+        Write-Error "Please specify -GogDir ""C:\GOG Games\Skyrim Special Edition"" (or pass -Lazy for a clean-room JIT APK)."
+        exit 2
+    }
+    $GogDir = $GogDir.Trim().Trim('"')
+    if ((Test-Path $GogDir -PathType Leaf) -and ((Split-Path $GogDir -Leaf).ToLowerInvariant() -eq "skyrimse.exe")) {
+        $GogDir = Split-Path $GogDir -Parent
+    }
+    if (-not (Test-Path $GogDir -PathType Container)) {
+        Write-Error "GOG directory not found: $GogDir"
+        exit 2
+    }
+    $GogDir = (Resolve-Path $GogDir).Path
+    $ExePath = Join-Path $GogDir "SkyrimSE.exe"
+    if (-not (Test-Path $ExePath -PathType Leaf)) {
+        Write-Error "SkyrimSE.exe not found in: $GogDir (point -GogDir to the main game folder containing SkyrimSE.exe, not the Data\ subfolder)."
+        exit 2
+    }
+    if (-not (Test-Path (Join-Path $GogDir "Skyrim_Default.ini") -PathType Leaf)) {
+        Write-Error "Skyrim_Default.ini not found next to SkyrimSE.exe in: $GogDir"
+        exit 2
+    }
 
-Write-Host "==> [Host] Verifying GOG SkyrimSE.exe (1.6.1179.0) SHA-256..." -ForegroundColor Cyan
-$GotSha = (Get-FileHash -Algorithm SHA256 -Path $ExePath).Hash.ToLowerInvariant()
-if ($GotSha -ne $PinnedExeSha256) {
-    Write-Error @"
+    Write-Host "==> [Host] Verifying GOG SkyrimSE.exe (1.6.1179.0) SHA-256..." -ForegroundColor Cyan
+    $GotSha = (Get-FileHash -Algorithm SHA256 -Path $ExePath).Hash.ToLowerInvariant()
+    if ($GotSha -ne $PinnedExeSha256) {
+        Write-Error @"
 SkyrimSE.exe SHA-256 mismatch!
   Expected (GOG 1.6.1179.0): $PinnedExeSha256
   Found:                     $GotSha
 Only the unmodified GOG 1.6.1179.0 binary is supported (Steam 1.6.1170 will not match).
 "@
-    exit 2
+        exit 2
+    }
+    Write-Host "    OK: $GotSha" -ForegroundColor Green
+} else {
+    Write-Host "==> [Host] Clean-room Lazy JIT APK mode (zero GOG input mounted)." -ForegroundColor Cyan
 }
-Write-Host "    OK: $GotSha" -ForegroundColor Green
 
 New-Item -ItemType Directory -Force -Path $OutDir, $WorkDir | Out-Null
 $OutDir  = (Resolve-Path $OutDir).Path
@@ -161,16 +172,22 @@ if ($LocalBuildImage -or (-not $imgExists)) {
 }
 
 # 4. Run offline isolated 8-stage SE64 ARM64 build
-Write-Host "==> [Host] Running offline isolated SE64 ARM64 build (stage=$Stage, jobs=$Jobs)..." -ForegroundColor Cyan
-Write-Host "    (Full AOT compile of ~230,000 functions takes ~1-3 hours on first run; cached in work\.)"
+Write-Host "==> [Host] Running offline isolated SE64 ARM64 build (mode=$Mode, stage=$Stage, jobs=$Jobs)..." -ForegroundColor Cyan
+if ($Lazy) {
+    Write-Host "    (Clean-room Lazy JIT APK build: ~5-15 min on first run; cached in work\.)"
+} else {
+    Write-Host "    (Full AOT compile of ~230,000 functions takes ~1-3 hours on first run; cached in work\.)"
+}
 
 $dockerArgs = @(
     "run", "--rm", "--network", "none",
     "-v", "${Repo}:/repo:ro",
-    "-v", "${GogDir}:/gog:ro",
     "-v", "${WorkDir}:/work",
     "-v", "${OutDir}:/out"
 )
+if (-not $Lazy) {
+    $dockerArgs += @("-v", "${GogDir}:/gog:ro")
+}
 
 if (-not [string]::IsNullOrWhiteSpace($Keystore)) {
     if (-not (Test-Path $Keystore -PathType Leaf)) {
@@ -182,6 +199,7 @@ if (-not [string]::IsNullOrWhiteSpace($Keystore)) {
 }
 
 $dockerArgs += @(
+    "-e", "SE64_MODE=$Mode",
     "-e", "SE64_JOBS=$Jobs",
     "-e", "SE64_STAGE=$Stage",
     "-e", "SE64_VERSION_NAME=$Version",

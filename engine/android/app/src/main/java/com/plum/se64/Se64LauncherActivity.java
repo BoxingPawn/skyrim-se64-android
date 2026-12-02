@@ -1192,6 +1192,26 @@ public class Se64LauncherActivity extends Activity {
         actRow.addView(rescanBtn, rBtnLp);
         left.addView(actRow, topMargin(10));
 
+        LinearLayout utilRow = new LinearLayout(this);
+        utilRow.setOrientation(LinearLayout.HORIZONTAL);
+        Button copyLogBtn = Se64SkyrimTheme.makeSecondaryButton(this, density,
+                tr("Log kopieren (100 Z.)", "Copy Log (100 Lines)"));
+        copyLogBtn.setSingleLine(true);
+        copyLogBtn.setPadding(dp(10), dp(6), dp(10), dp(6));
+        copyLogBtn.setOnClickListener(v -> copyRecentDriverLog());
+        utilRow.addView(copyLogBtn, new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f));
+        if (isLazyJitBuild()) {
+            Button clearJitBtn = Se64SkyrimTheme.makeSecondaryButton(this, density,
+                    tr("JIT-Cache leeren", "Clear JIT Cache"));
+            clearJitBtn.setSingleLine(true);
+            clearJitBtn.setPadding(dp(10), dp(6), dp(10), dp(6));
+            clearJitBtn.setOnClickListener(v -> clearJitCache());
+            LinearLayout.LayoutParams jLp = new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f);
+            jLp.leftMargin = dp(6);
+            utilRow.addView(clearJitBtn, jLp);
+        }
+        left.addView(utilRow, topMargin(6));
+
         builderProgressBar = new ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal);
         builderProgressBar.setMax(100);
         builderProgressBar.setProgress(0);
@@ -1862,12 +1882,95 @@ public class Se64LauncherActivity extends Activity {
         });
     }
 
+    private boolean isLazyJitBuild() {
+        String libDir = getApplicationInfo().nativeLibraryDir;
+        if (libDir == null) return false;
+        return new File(libDir, "libse64jit.so").isFile()
+                && !new File(libDir, "libse64native.so").isFile();
+    }
+
+    private long jitCacheSizeBytes() {
+        File dir = new File(getFilesDir(), "jit-cache");
+        File[] files = dir.listFiles();
+        if (files == null) return 0L;
+        long total = 0L;
+        for (File f : files) {
+            if (f.isFile()) total += f.length();
+        }
+        return total;
+    }
+
+    private void clearJitCache() {
+        File dir = new File(getFilesDir(), "jit-cache");
+        File[] files = dir.listFiles();
+        int deleted = 0;
+        if (files != null) {
+            for (File f : files) {
+                if (f.isFile() && f.delete()) deleted++;
+            }
+        }
+        renderDataAeState();
+        setStatus(tr("JIT-Cache geleert (" + deleted + " Dateien).",
+                "JIT cache cleared (" + deleted + " files)."), COL_OK);
+    }
+
+    private void copyRecentDriverLog() {
+        File logFile = new File(new File(runDir, "logs"), "driver.log");
+        if (!logFile.isFile()) {
+            File alt = new File(runDir, "driver.log");
+            if (alt.isFile()) logFile = alt;
+        }
+        if (!logFile.isFile() || logFile.length() == 0L) {
+            setStatus(tr("Kein driver.log gefunden.", "No driver.log found yet."), COL_WARN);
+            return;
+        }
+        try {
+            long len = logFile.length();
+            int window = (int) Math.min(len, 32 * 1024L);
+            byte[] buf = new byte[window];
+            try (java.io.RandomAccessFile raf = new java.io.RandomAccessFile(logFile, "r")) {
+                raf.seek(len - window);
+                raf.readFully(buf);
+            }
+            String text = new String(buf, java.nio.charset.StandardCharsets.UTF_8);
+            String[] lines = text.split("\\r?\\n");
+            int start = Math.max(0, lines.length - 100);
+            StringBuilder sb = new StringBuilder();
+            for (int i = start; i < lines.length; i++) {
+                if (i > start) sb.append('\n');
+                sb.append(lines[i]);
+            }
+            ClipboardManager cm = (ClipboardManager) getSystemService(Context.CLIPBOARD_SERVICE);
+            if (cm != null) {
+                cm.setPrimaryClip(ClipData.newPlainText("SE64 driver.log tail", sb.toString()));
+            }
+            int count = lines.length - start;
+            double kb = len / 1024.0;
+            setStatus(String.format(Locale.US,
+                    tr("Letzte %d Log-Zeilen kopiert (%.0f KB gesamt).",
+                            "Copied last %d log lines (%.0f KB total)."),
+                    count, kb), COL_OK);
+        } catch (IOException e) {
+            Log.e(TAG, "copyRecentDriverLog failed", e);
+            setStatus(tr("Log-Lesefehler: ", "Log read error: ") + e.getMessage(), COL_ERR);
+        }
+    }
+
     private void renderDataAeState() {
         Se64GameBuilder.RuntimeStatus rt = runtimeStatus != null ? runtimeStatus : new Se64GameBuilder.RuntimeStatus();
         Se64GameBuilder.AeStatus ae = rt.ae != null ? rt.ae : new Se64GameBuilder.AeStatus();
         if (runtimeStatusText != null) {
+            String engineLine;
+            if (isLazyJitBuild()) {
+                double mb = jitCacheSizeBytes() / (1024.0 * 1024.0);
+                engineLine = String.format(Locale.US,
+                        "\u26A1 Engine: Lazy JIT (Cranelift ARM64 + 41 Clang -O2 Kernels) | Cache: %.1f MB\n", mb);
+            } else {
+                engineLine = "\u2699 Engine: Expert AOT (Full Clang -O2 Recompile)\n";
+            }
             runtimeStatusText.setText(
-                    (rt.hasGameImage ? "\u2713" : "\u2717") + " Game-image.bin (58.9 MB GOG 1.6.1179)\n"
+                    engineLine
+                            + (rt.hasGameImage ? "\u2713" : "\u2717") + " Game-image.bin (58.9 MB GOG 1.6.1179)\n"
                             + (rt.hasGameInput ? "\u2713" : "\u2717") + " Game-input.bin (48 B)\n"
                             + (rt.hasRedistD3dx ? "\u2713" : "\u2717") + " redist-d3dx9_42.image\n"
                             + (rt.hasRedistX3d ? "\u2713" : "\u2717") + " redist-x3daudio1_7.image\n"

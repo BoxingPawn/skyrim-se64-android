@@ -6,15 +6,28 @@
 
 [English (README.md)](README.md)
 
-**SE64** ist ein quelloffener **statischer x86-64 -> ARM64 Recompiler, eine native Android-Runtime und ein dedizierter Koop-Server** für *The Elder Scrolls V: Skyrim Special Edition* (GOG `1.6.1179.0`).
+**SE64** ist ein quelloffener **nativer ARM64-Recompiler (Expert AOT + Lazy On-Device JIT), eine Android-Runtime und ein dedizierter Koop-Server** für *The Elder Scrolls V: Skyrim Special Edition* (GOG `1.6.1179.0`).
 
-Das Projekt übersetzt deine legal erworbene Windows-Datei `SkyrimSE.exe` direkt in native ARM64-Android-Bibliotheken – **ohne Wine, ohne Box64 und ohne x86-Emulator-Overhead** – kombiniert mit Vulkan-Rendering über DXVK-Native, einem zweisprachigen Android-Launcher (Deutsch & Englisch), integriertem Mod-Manager / SKSE64-Support sowie einem autoritativen Rust-Koop-Server.
+Das Projekt übersetzt deine legal erworbene Windows-Datei `SkyrimSE.exe` direkt in nativen ARM64-Android-Code – **ohne Wine, ohne Box64 und ohne x86-Emulator-Overhead** – kombiniert mit Vulkan-Rendering über DXVK-Native, einem zweisprachigen Android-Launcher (Deutsch & Englisch), integriertem Mod-Manager / SKSE64-Support sowie einem autoritativen Rust-Koop-Server.
 
 > [!IMPORTANT]
 > **Rechtlicher Hinweis / Bring Your Own Game (BYOG)**
-> Dieses Repository enthält **keinerlei urheberrechtlich geschützte Spieldateien, Bethesda-Assets, DirectX-Redistributables oder vorkompilierte APKs**.
-> Du benötigst deine eigene, legal gekaufte Kopie von **GOG Skyrim Special Edition `1.6.1179.0`** (`SkyrimSE.exe` SHA-256 `9b0fc7880c4b12d436bfb59bcae64868f176dbc04010adbd9bc2ecb64bc8ed3f`), um die APK lokal auf deinem Rechner zu kompilieren.
-> **Lade niemals fertig gebaute APKs oder die Bibliotheken `libse64body*.so` / `libse64native.so` hoch**, da diese direkt aus deiner `SkyrimSE.exe` abgeleitet sind.
+> Dieses Repository enthält **keinerlei urheberrechtlich geschützte Spieldateien, Bethesda-Assets oder DirectX-Redistributables**.
+> Du benötigst deine eigene, legal gekaufte Kopie von **GOG Skyrim Special Edition `1.6.1179.0`** (`SkyrimSE.exe` SHA-256 `9b0fc7880c4b12d436bfb59bcae64868f176dbc04010adbd9bc2ecb64bc8ed3f`).
+> - **Lazy-JIT-APK (`--lazy` / `-Lazy`)**: 100 % Clean-Room (~68 MiB, komplett ohne `SkyrimSE.exe` gebaut). APK auf Android installieren, im Launcher den GOG-Ordner + Mods auswählen und losspielen – Funktionen werden direkt auf dem Gerät per Cranelift-ARM64-JIT in einen persistenten Cache kompiliert, ergänzt um 41 Clang-`-O2`-NEON-Hot-Kernels.
+> - **Expert-AOT-APK (`--gog-dir` / `-GogDir`)**: Vollständiges statisches Clang-`-O2`-Recompile aller ~230.000 Funktionen auf dem PC für maximale Out-of-the-Box-Frametimes. **Lade niemals Expert-AOT-APKs oder `libse64body*.so` / `libse64native.so` hoch**, da diese direkt aus deiner `SkyrimSE.exe` abgeleitet sind.
+
+---
+
+## Zwei Editionen: Lazy JIT vs. Expert AOT
+
+| | **Lazy JIT Edition** (`--lazy`) | **Expert AOT Edition** (`--gog-dir`) |
+| :--- | :--- | :--- |
+| **APK-Größe** | **~68 MiB** (100 % Clean-Room, keine Spielbytes) | ~2,4 GB (enthält statisch gelifteten ARM64-Code) |
+| **PC-Build mit GOG nötig?** | **Nein** (ohne `SkyrimSE.exe` in wenigen Minuten baubar) | Ja (1–3 Std. AOT-Compile mit deinem GOG-Ordner) |
+| **Ausführung** | On-Device **Cranelift-ARM64-JIT** + **persistenter Disk-Cache** + **41 SHA-256-verifizierte Clang-`-O2`-NEON-Hot-Kernels** + paralleler NT-Pfad (`128` direkte Win32-Imports & direkte D3D11-Bridge) | Alle ~230k Funktionen per **Clang `-O2`** vorkompiliert + paralleler NT-Pfad |
+| **Erster Start** | Kompiliert benötigte Funktionen einmalig in den Geräte-Cache (~10–25 s); Folge-Starts laden direkt aus dem Cache (< 1 s warm) | Sofortiger Start (vorkompiliert) |
+| **Mods / SKSE64 / Koop / Vulkan** | Identisch (volles DXVK-Native, 839 SKSE64-Natives, Mod-Manager, Koop) | Identisch |
 
 ---
 
@@ -67,15 +80,23 @@ Das Projekt übersetzt deine legal erworbene Windows-Datei `SkyrimSE.exe` direkt
 git clone https://github.com/zwaetschge/skyrim-se64-android.git
 cd skyrim-se64-android
 
+# Lazy-JIT-APK (~68 MiB, Clean-Room, kein GOG-Ordner beim Build nötig):
+.\scripts\build-apk.ps1 -Lazy
+
+# ODER Expert-AOT-APK (vollständiges statisches Clang -O2 Recompile mit GOG-Ordner):
 .\scripts\build-apk.ps1 -GogDir "C:\GOG Games\Skyrim Special Edition"
 ```
-*(Auf 16-GB-RAM-PCs `-Jobs 4` anhängen. Alternativ funktioniert auch **Git Bash** mit `./scripts/build-apk.sh --gog-dir "C:/GOG Games/Skyrim Special Edition"` – Windows-Pfadkonvertierung passiert automatisch.)*
+*(Auf 16-GB-RAM-PCs `-Jobs 4` anhängen. Alternativ funktioniert auch **Git Bash** mit `./scripts/build-apk.sh --lazy` oder `./scripts/build-apk.sh --gog-dir "C:/GOG Games/Skyrim Special Edition"` – Windows-Pfadkonvertierung passiert automatisch.)*
 
 ### Option B: Linux / macOS / WSL2
 ```bash
 git clone https://github.com/zwaetschge/skyrim-se64-android.git
 cd skyrim-se64-android
 
+# Lazy-JIT-APK (~68 MiB, Clean-Room, ohne SkyrimSE.exe):
+./scripts/build-apk.sh --lazy
+
+# ODER Expert-AOT-APK (vollständiges statisches Clang -O2 Recompile):
 ./scripts/build-apk.sh --gog-dir "/pfad/zu/SkyrimSE-GOG"
 ```
 

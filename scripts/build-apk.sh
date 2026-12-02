@@ -4,9 +4,11 @@
 # Supports Linux, macOS, WSL2, and Windows Git Bash (MSYS2 / MINGW64).
 #
 # Usage:
-#   ./scripts/build-apk.sh --gog-dir "/path/to/SkyrimSE-GOG" [options]
+#   ./scripts/build-apk.sh --gog-dir "/path/to/SkyrimSE-GOG" [options]   (Expert AOT build)
+#   ./scripts/build-apk.sh --lazy [options]                              (Clean-room Lazy JIT APK; no GOG input)
 #
 # Options:
+#   --lazy             Build the 100% clean-room Lazy JIT APK (no --gog-dir required; ~75-85 MiB)
 #   --gog-dir DIR      Directory containing your legally owned GOG SkyrimSE.exe (1.6.1179.0)
 #   --out DIR          Output directory for the built APK (default: ./out)
 #   --work DIR         Persistent build cache directory (default: ./work)
@@ -69,6 +71,7 @@ sha256_file() {
 }
 
 REPO="$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)"
+MODE="expert"
 GOG_DIR=""
 OUT_DIR="$REPO/out"
 WORK_DIR="$REPO/work"
@@ -88,6 +91,7 @@ PINNED_EXE_SHA256="9b0fc7880c4b12d436bfb59bcae64868f176dbc04010adbd9bc2ecb64bc8e
 
 while [ $# -gt 0 ]; do
   case "$1" in
+    --lazy)           MODE="lazy"; shift ;;
     --gog-dir)        GOG_DIR="$2"; shift 2 ;;
     --out)            OUT_DIR="$2"; shift 2 ;;
     --work)           WORK_DIR="$2"; shift 2 ;;
@@ -142,59 +146,64 @@ EOF
 fi
 
 # ------------------------------------------------------------------------------
-# 2. Validate --gog-dir and GOG SkyrimSE.exe (1.6.1179.0)
+# 2. Validate --gog-dir and GOG SkyrimSE.exe (1.6.1179.0) (Expert mode only)
 # ------------------------------------------------------------------------------
-if [ -z "$GOG_DIR" ]; then
-  echo "ERROR: --gog-dir \"/path/to/SkyrimSE-GOG\" is required." >&2
-  echo "Run with --help for usage." >&2
-  exit 2
-fi
+GOG_MNT=""
+if [ "$MODE" = "expert" ]; then
+  if [ -z "$GOG_DIR" ]; then
+    echo "ERROR: --gog-dir \"/path/to/SkyrimSE-GOG\" is required (or pass --lazy for a clean-room JIT APK)." >&2
+    echo "Run with --help for usage." >&2
+    exit 2
+  fi
 
-GOG_DIR="$(to_posix_path "$GOG_DIR")"
-# Convenience: if user passed path to SkyrimSE.exe itself instead of its folder, use its parent dir.
-if [ -f "$GOG_DIR" ] && [ "$(basename -- "$GOG_DIR" | tr '[:upper:]' '[:lower:]')" = "skyrimse.exe" ]; then
-  GOG_DIR="$(dirname -- "$GOG_DIR")"
-fi
+  GOG_DIR="$(to_posix_path "$GOG_DIR")"
+  # Convenience: if user passed path to SkyrimSE.exe itself instead of its folder, use its parent dir.
+  if [ -f "$GOG_DIR" ] && [ "$(basename -- "$GOG_DIR" | tr '[:upper:]' '[:lower:]')" = "skyrimse.exe" ]; then
+    GOG_DIR="$(dirname -- "$GOG_DIR")"
+  fi
 
-if [ ! -d "$GOG_DIR" ]; then
-  echo "ERROR: Directory not found: $GOG_DIR" >&2
-  echo "Hint: Wrap paths containing spaces in double quotes, e.g.:" >&2
-  echo "  ./scripts/build-apk.sh --gog-dir \"/c/GOG Games/Skyrim Special Edition\"" >&2
-  exit 2
-fi
+  if [ ! -d "$GOG_DIR" ]; then
+    echo "ERROR: Directory not found: $GOG_DIR" >&2
+    echo "Hint: Wrap paths containing spaces in double quotes, e.g.:" >&2
+    echo "  ./scripts/build-apk.sh --gog-dir \"/c/GOG Games/Skyrim Special Edition\"" >&2
+    exit 2
+  fi
 
-EXE="$GOG_DIR/SkyrimSE.exe"
-if [ ! -f "$EXE" ]; then
-  echo "ERROR: $EXE not found." >&2
-  echo "Make sure --gog-dir points to the folder containing SkyrimSE.exe and Skyrim_Default.ini (not the Data/ subfolder)." >&2
-  exit 2
-fi
+  EXE="$GOG_DIR/SkyrimSE.exe"
+  if [ ! -f "$EXE" ]; then
+    echo "ERROR: $EXE not found." >&2
+    echo "Make sure --gog-dir points to the folder containing SkyrimSE.exe and Skyrim_Default.ini (not the Data/ subfolder)." >&2
+    exit 2
+  fi
 
-if [ ! -f "$GOG_DIR/Skyrim_Default.ini" ]; then
-  echo "ERROR: $GOG_DIR/Skyrim_Default.ini not found next to SkyrimSE.exe." >&2
-  exit 2
-fi
+  if [ ! -f "$GOG_DIR/Skyrim_Default.ini" ]; then
+    echo "ERROR: $GOG_DIR/Skyrim_Default.ini not found next to SkyrimSE.exe." >&2
+    exit 2
+  fi
 
-echo "==> [Host] Verifying GOG SkyrimSE.exe (1.6.1179.0) SHA-256..."
-GOT_SHA="$(sha256_file "$EXE")"
-if [ "$GOT_SHA" != "$PINNED_EXE_SHA256" ]; then
-  echo "ERROR: SkyrimSE.exe SHA-256 mismatch!" >&2
-  echo "  Expected (GOG 1.6.1179.0): $PINNED_EXE_SHA256" >&2
-  echo "  Found:                     $GOT_SHA" >&2
-  echo "Only the unmodified GOG 1.6.1179.0 binary is supported (Steam 1.6.1170 will not match)." >&2
-  exit 2
+  echo "==> [Host] Verifying GOG SkyrimSE.exe (1.6.1179.0) SHA-256..."
+  GOT_SHA="$(sha256_file "$EXE")"
+  if [ "$GOT_SHA" != "$PINNED_EXE_SHA256" ]; then
+    echo "ERROR: SkyrimSE.exe SHA-256 mismatch!" >&2
+    echo "  Expected (GOG 1.6.1179.0): $PINNED_EXE_SHA256" >&2
+    echo "  Found:                     $GOT_SHA" >&2
+    echo "Only the unmodified GOG 1.6.1179.0 binary is supported (Steam 1.6.1170 will not match)." >&2
+    exit 2
+  fi
+  echo "    OK: $GOT_SHA"
+  GOG_DIR="$(CDPATH= cd -- "$GOG_DIR" && pwd)"
+  GOG_MNT="$(to_docker_mount_path "$GOG_DIR")"
+else
+  echo "==> [Host] Clean-room Lazy JIT APK mode (zero GOG input mounted)."
 fi
-echo "    OK: $GOT_SHA"
 
 OUT_DIR="$(to_posix_path "$OUT_DIR")"
 WORK_DIR="$(to_posix_path "$WORK_DIR")"
 mkdir -p "$OUT_DIR" "$WORK_DIR"
-GOG_DIR="$(CDPATH= cd -- "$GOG_DIR" && pwd)"
 OUT_DIR="$(CDPATH= cd -- "$OUT_DIR" && pwd)"
 WORK_DIR="$(CDPATH= cd -- "$WORK_DIR" && pwd)"
 
 REPO_MNT="$(to_docker_mount_path "$REPO")"
-GOG_MNT="$(to_docker_mount_path "$GOG_DIR")"
 WORK_MNT="$(to_docker_mount_path "$WORK_DIR")"
 OUT_MNT="$(to_docker_mount_path "$OUT_DIR")"
 
@@ -225,9 +234,16 @@ fi
 # ------------------------------------------------------------------------------
 # 4. Run offline isolated 8-stage SE64 ARM64 build
 # ------------------------------------------------------------------------------
-echo "==> [Host] Running offline isolated SE64 ARM64 build (stage=$STAGE, jobs=$JOBS)..."
-echo "    (Full AOT compile of ~230,000 functions takes ~1-3 hours on first run; cached in work/.)"
+echo "==> [Host] Running offline isolated SE64 ARM64 build (mode=$MODE, stage=$STAGE, jobs=$JOBS)..."
+if [ "$MODE" = "lazy" ]; then
+  echo "    (Clean-room Lazy JIT APK build: ~5-15 min on first run; cached in work/.)"
+else
+  echo "    (Full AOT compile of ~230,000 functions takes ~1-3 hours on first run; cached in work/.)"
+fi
 EXTRA_MOUNTS=()
+if [ -n "$GOG_MNT" ]; then
+  EXTRA_MOUNTS+=(-v "$GOG_MNT:/gog:ro")
+fi
 if [ -n "$KEYSTORE" ]; then
   KEYSTORE="$(to_posix_path "$KEYSTORE")"
   KS_ABS="$(CDPATH= cd -- "$(dirname -- "$KEYSTORE")" && pwd)/$(basename -- "$KEYSTORE")"
@@ -244,10 +260,10 @@ fi
 
 docker run --rm --network none \
   -v "$REPO_MNT:/repo:ro" \
-  -v "$GOG_MNT:/gog:ro" \
   -v "$WORK_MNT:/work" \
   -v "$OUT_MNT:/out" \
   "${EXTRA_MOUNTS[@]}" \
+  -e "SE64_MODE=$MODE" \
   -e "SE64_JOBS=$JOBS" \
   -e "SE64_STAGE=$STAGE" \
   -e "SE64_VERSION_NAME=$VERSION_NAME" \

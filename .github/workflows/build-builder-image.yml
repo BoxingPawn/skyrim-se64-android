@@ -12,6 +12,8 @@ on:
       - 'patches/**'
       - 'coop-server/Cargo.toml'
       - 'coop-server/Cargo.lock'
+      - 'engine/jit/Cargo.toml'
+      - 'engine/jit/Cargo.lock'
 
 permissions:
   contents: read

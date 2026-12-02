@@ -1,0 +1,55 @@
+# Clean-room Lazy JIT ARM64 Android APK builder (ZERO copyrighted game files, ZERO secrets).
+#
+# Builds the ~68 MiB Lazy JIT APK (`skyrim-se64-android-lazy.apk`) containing ONLY open-source
+# engine code (Cranelift ARM64 JIT + 41 clean-room Clang -O2 hot kernels + DXVK-Native + SDL2 +
+# SKSE64 runtime + Android Launcher UI). Users still supply their own legally owned GOG Skyrim SE
+# 1.6.1179.0 folder on their Android device at runtime.
+name: Build Lazy JIT APK (Clean-Room)
+
+on:
+  workflow_dispatch:
+    inputs:
+      builder_image:
+        description: 'Prebuilt clean-room builder image (leave default or "local" to build from Dockerfile)'
+        required: false
+        default: 'ghcr.io/zwaetschge/skyrim-se64-builder:latest'
+
+permissions:
+  contents: read
+
+jobs:
+  build-lazy-apk:
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Run clean-tree audit (zero copyrighted game bytes)
+        run: python3 -B scripts/audit-clean-tree.py
+
+      - name: Free runner disk space
+        run: |
+          sudo rm -rf /usr/share/dotnet /opt/ghc /usr/local/lib/android /usr/local/share/boost
+          df -h
+
+      - name: Build clean-room Lazy JIT APK
+        run: |
+          IMG="${{ github.event.inputs.builder_image || 'ghcr.io/zwaetschge/skyrim-se64-builder:latest' }}"
+          if [ "$IMG" = "local" ]; then
+            ./scripts/build-apk.sh --lazy --jobs "$(nproc)"
+          else
+            ./scripts/build-apk.sh --lazy --pull-image "$IMG" --jobs "$(nproc)"
+          fi
+          ls -lh out/skyrim-se64-android-lazy.apk out/SHA256SUMS.txt
+          cat out/SHA256SUMS.txt
+
+      - name: Upload Lazy JIT APK artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: skyrim-se64-android-lazy-apk
+          path: |
+            out/skyrim-se64-android-lazy.apk
+            out/SHA256SUMS.txt
+            out/apksigner_verify.txt
+          retention-days: 30

@@ -14,6 +14,13 @@ def patch_body_loader64(driver,image_sha,runtime_sha,executable_ranges,alt_image
     if not ranges or any(not (0<=lo<hi<=2**64) for lo,hi in ranges):raise ValueError('original executable ranges')
     allowed='||'.join('(target>=UINT64_C('+hex(lo)+')&&target<UINT64_C('+hex(hi)+'))'for lo,hi in ranges)
     helper=r'''
+static SeJitHandle64 child_jit_handle64;
+static inline int child_try_jit64(SeCpu*c,uint64_t target,int*result){
+ if(__atomic_load_n(&child_jit_handle64.probed,__ATOMIC_ACQUIRE)!=1)return 0;
+ SeJitCallFn64 fn=main_continuation_active?child_jit_handle64.call:child_jit_handle64.call_prefix;
+ if(!fn)return 0;
+ c->rip=target;*result=fn(c,target);return 1;
+}
 /* Optional bounded dispatch evidence. Native TLS only; no guest-state writes. */
 typedef struct {uint64_t target,pc,rsp,steps;unsigned depth;int error;} SeBodyDispatchTrace64;
 static _Thread_local SeBodyDispatchTrace64 child_body_trace64[128];
@@ -83,16 +90,29 @@ body_done:
 #endif
 }
     '''.replace('ALT_SETUP','||'.join('se_body_loader_alt_image64(&child_body_loader,"'+sha+'")' for sha,_ in alt_images) or '0').replace('ALLOWED',allowed).replace('IMAGE',image_sha).replace('RUNTIME',runtime_sha)
-    driver=once(driver,'#include "guest_threads.h"','#include "guest_threads.h"\n#include "body_bundle64.h"\n#if !defined(__ANDROID__)\n#include "body_loader64.h"\n#endif')
+    driver=once(driver,'#include "guest_threads.h"','#include "guest_threads.h"\n#include "body_bundle64.h"\n#include "se64_jit_abi64.h"\n#if !defined(__ANDROID__)\n#include "body_loader64.h"\n#endif')
+    driver=once(driver,'if(!bytes||fread(bytes,1,(size_t)size,image)!=(size_t)size)return 3;fclose(image);',
+                'if(!bytes||fread(bytes,1,(size_t)size,image)!=(size_t)size)return 3;fclose(image);\n'
+                '    if(se64_jit_load64(&child_jit_handle64)==0){'
+                'child_jit_handle64.init(IMAGE_BASE,bytes,(size_t)size,getenv("SE64_JIT_CACHE_DIR"));'
+                'child_jit_handle64.set_prefix_stop(UINT64_C(0x140d02bd7));}')
+    if 'c.error=0;c.step_limit=c.steps+main_budget;' in driver:
+        driver=once(driver,'c.error=0;c.step_limit=c.steps+main_budget;',
+                    'if(child_jit_handle64.set_prefix_stop)child_jit_handle64.set_prefix_stop(0);c.error=0;c.step_limit=c.steps+main_budget;')
+    redist_anchor='fprintf(stderr,"redist_mapped env=%s base=0x%llx size=0x%llx readonly=1\\n",child_redist_specs[k].env,(unsigned long long)base,(unsigned long long)size);'
+    if redist_anchor in driver:
+        driver=once(driver,redist_anchor,
+                    'if(child_jit_handle64.add_image)child_jit_handle64.add_image(base,image,(size_t)size,0,0);\n  '+redist_anchor)
     # Insert helpers immediately before a declaration, after existing registry
     # globals; avoids moving/shadowing providers or changing dispatch pointers.
     driver=once(driver,'static int dispatch(SeCpu*,uint64_t);',helper+'\nstatic int dispatch(SeCpu*,uint64_t);')
     anchor='default:if(child_dispatch_armed)fprintf(stderr,"unresolved_original_dispatch '
     hook='''default:{
+ if(!main_continuation_active){int jit_rc=0;if(child_try_jit64(c,target,&jit_rc))return jit_rc;}
  int bundle_enabled=0;
 #if defined(__ANDROID__)
- /* Android always resolves the packaged bundle and stops on unknown bodies.
-  * The HOST-only strict/fallback policy must not scan environ per dispatch. */
+ /* Android always resolves the packaged bundle and stops on unknown bodies
+  * unless libse64jit.so is active (Lazy APK). */
  bundle_enabled=1;
 #else
  const char*strict_bundle=getenv("SE64_BODY_BUNDLE_STRICT");
@@ -100,6 +120,7 @@ body_done:
 bundle_enabled=getenv("SE64_BODY_BUNDLE")!=NULL||bundle_strict;
 #endif
  if(bundle_enabled){static SeBodyBundleHandle64 bundle;int body_status=0;int found=se_body_bundle_call64(&bundle,c,target,"RUNTIME",&body_status);se64_perf_body64(found);if(found==1)return body_status;if(found<=0){
+  int jit_rc=0;if(child_try_jit64(c,target,&jit_rc))return jit_rc;
 #if defined(__ANDROID__)
 return se_body_bundle_unknown_detail64(&bundle,c,target);
 #else
@@ -107,6 +128,7 @@ if(bundle_strict)return se_body_bundle_unknown_detail64(&bundle,c,target);
 static unsigned misses;if(__atomic_fetch_add(&misses,1,__ATOMIC_RELAXED)<64)fprintf(stderr,"body_bundle_miss64 target=0x%llx jit_fallback=1\\n",(unsigned long long)target); /* HOST: new targets JIT */
 #endif
 }}
+ {int jit_rc=0;if(child_try_jit64(c,target,&jit_rc))return jit_rc;}
 #if !defined(__ANDROID__)
  {int body_status;if(child_try_original_body64(c,target,&body_status))return body_status;}
 #endif

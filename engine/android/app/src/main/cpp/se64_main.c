@@ -721,10 +721,24 @@ static int se64_driver_reset_run_state(void)
         }
         closedir(dir);
     }
-    snprintf(path, sizeof path, "%s/Game/Skyrim.ccc", se64_files_dir);
-    if (unlink(path) != 0 && errno != ENOENT) {
-        LOGE("cannot remove stale CCC %s: %s", path, strerror(errno));
-        return -1;
+    {
+        /* Expert AOT driver embeds original_ccc[] and recreates Game/Skyrim.ccc with O_EXCL;
+         * Lazy clean-room APK keeps the user's on-device Game/Skyrim.ccc untouched. */
+        int keep_ccc = 0;
+        if (se64_native_lib_dir[0]) {
+            char jit_so[640], bundle_so[640];
+            snprintf(jit_so, sizeof jit_so, "%s/libse64jit.so", se64_native_lib_dir);
+            snprintf(bundle_so, sizeof bundle_so, "%s/libse64bodybundle.so", se64_native_lib_dir);
+            if (access(jit_so, R_OK) == 0 && access(bundle_so, R_OK) != 0)
+                keep_ccc = 1;
+        }
+        if (!keep_ccc) {
+            snprintf(path, sizeof path, "%s/Game/Skyrim.ccc", se64_files_dir);
+            if (unlink(path) != 0 && errno != ENOENT) {
+                LOGE("cannot remove stale CCC %s: %s", path, strerror(errno));
+                return -1;
+            }
+        }
     }
     snprintf(path, sizeof path, "%s/native.bin", se64_files_dir);
     if (unlink(path) != 0 && errno != ENOENT) {
@@ -1174,6 +1188,18 @@ static int se64_driver_run(void)
             }
         }
         snprintf(executable, sizeof executable, "%s/libse64_driver_exec.so", se64_native_lib_dir);
+        if (se64_private_dir[0] && (!getenv("SE64_JIT_CACHE_DIR") || !*getenv("SE64_JIT_CACHE_DIR"))) {
+            char jit_cache[640];
+            snprintf(jit_cache, sizeof jit_cache, "%s/jit-cache", se64_private_dir);
+            (void)mkdir(jit_cache, 0700);
+            se64_driver_setenv_profile("SE64_JIT_CACHE_DIR", jit_cache);
+        }
+        if (se64_native_lib_dir[0] && (!getenv("SE64_REVERB_PROFILE") || !*getenv("SE64_REVERB_PROFILE"))) {
+            char rev_so[640];
+            snprintf(rev_so, sizeof rev_so, "%s/libse64_original_reverb.so", se64_native_lib_dir);
+            if (access(rev_so, R_OK) != 0)
+                se64_driver_setenv_profile("SE64_REVERB_PROFILE", "approximate");
+        }
         snprintf(input_shm, sizeof input_shm, "%s/input-state.bin", se64_files_dir);
         se64_driver_setenv_profile("SE64_INPUT_SHM", input_shm);
         snprintf(frame_shm, sizeof frame_shm, "%s/frame-shm.bin", se64_files_dir);

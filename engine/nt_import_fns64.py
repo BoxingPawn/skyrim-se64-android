@@ -909,6 +909,7 @@ static void se64_import_handoff64(void) {
     if (se64_nt_imports_disabled64()) { fprintf(stderr, "nt64 imports=off reason=switch\\n"); return; }
     const char *name = getenv("SE64_NT_LIB");
     void *lib = dlopen(name && *name ? name : "libse64native.so", RTLD_NOW | RTLD_LOCAL);
+    if (!lib && (!name || !*name)) lib = dlopen("libse64jit.so", RTLD_NOW | RTLD_LOCAL);
     if (!lib) { fprintf(stderr, "nt64 imports=off reason=dlopen\\n"); return; }
     int (*set_imports64)(const SeImportEntry64 *, unsigned) =
         (int (*)(const SeImportEntry64 *, unsigned))dlsym(lib, "se64_nt_set_imports64");

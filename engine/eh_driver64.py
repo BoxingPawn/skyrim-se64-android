@@ -119,29 +119,38 @@ def patch_eh_dispatch64(driver, image):
     modules += [(r['image_base'], r['size_of_image'],
                  r['exception_rva'], r['exception_size']) for r in REDIST]
     # Recover each mapped redist's own language-handler identities from its
-    # pinned private PE. Only structural addresses enter generated source.
-    from eh_handler_census64 import PE
+    # pinned private PE (or clean-room structural metadata when SE64_CLEAN_ROOM_DRIVER=1).
+    # Only structural addresses enter generated source.
     redist_handlers = []
-    for r in REDIST:
-        pe = PE(r['private_path'])
-        if pe.sha != r['sha256']:
-            raise ValueError('EH redist image hash mismatch: ' + r['name'])
-        values = {}
-        for record in pe.records():
-            name = pe.handler_name(record['handler'])
-            if name == 'UNCLASSIFIED':
-                raise ValueError('unclassified EH redist handler: ' + r['name'])
-            addr = pe.base + record['handler']
-            if name in values and values[name] != addr:
-                raise ValueError('multiple EH handler identities: ' + r['name'])
-            values[name] = addr
-        # GS checks load the cookie from the owning image's load configuration.
-        from pe64 import Image
-        load = getattr(Image(r['private_path']).pe, 'DIRECTORY_ENTRY_LOAD_CONFIG', None)
-        cookie = load.struct.SecurityCookie if load else 0
-        redist_handlers.append(tuple(values.get(n, 0) for n in (
-            '__CxxFrameHandler3', '__CxxFrameHandler4', '__GSHandlerCheck_EH',
-            '__GSHandlerCheck', '__C_specific_handler')) + (cookie,))
+    cleanroom_eh = (getattr(image, 'meta', None) or {}).get('redist_eh') if __import__('os').environ.get('SE64_CLEAN_ROOM_DRIVER') == '1' else None
+    if cleanroom_eh is not None:
+        for r in REDIST:
+            vals = cleanroom_eh[r['name']]
+            redist_handlers.append(tuple(int(vals.get(n, 0)) for n in (
+                '__CxxFrameHandler3', '__CxxFrameHandler4', '__GSHandlerCheck_EH',
+                '__GSHandlerCheck', '__C_specific_handler')) + (int(vals.get('security_cookie', 0)),))
+    else:
+        from eh_handler_census64 import PE
+        for r in REDIST:
+            pe = PE(r['private_path'])
+            if pe.sha != r['sha256']:
+                raise ValueError('EH redist image hash mismatch: ' + r['name'])
+            values = {}
+            for record in pe.records():
+                name = pe.handler_name(record['handler'])
+                if name == 'UNCLASSIFIED':
+                    raise ValueError('unclassified EH redist handler: ' + r['name'])
+                addr = pe.base + record['handler']
+                if name in values and values[name] != addr:
+                    raise ValueError('multiple EH handler identities: ' + r['name'])
+                values[name] = addr
+            # GS checks load the cookie from the owning image's load configuration.
+            from pe64 import Image
+            load = getattr(Image(r['private_path']).pe, 'DIRECTORY_ENTRY_LOAD_CONFIG', None)
+            cookie = load.struct.SecurityCookie if load else 0
+            redist_handlers.append(tuple(values.get(n, 0) for n in (
+                '__CxxFrameHandler3', '__CxxFrameHandler4', '__GSHandlerCheck_EH',
+                '__GSHandlerCheck', '__C_specific_handler')) + (cookie,))
     handler_rows = [tuple(h[n] for n in ('frame_handler3','frame_handler4',
         'gs_handler_eh','gs_handler','c_specific')) +
         (image.pe.DIRECTORY_ENTRY_LOAD_CONFIG.struct.SecurityCookie,)] + redist_handlers

@@ -3,6 +3,7 @@
 #include "app/src/main/cpp/se64_process_limits.h"
 #include <string.h>
 #include "body_bundle64.h"
+#include "se64_jit_abi64.h"
 #include "crashdump64.h" /* R21 crashdump1: SE64CRASH fatal-signal forensics in driver.log */
 int se64_driver_main(int argc,char **argv);
 /* Optional NT pre-bundle band reservation hook (defined in nt_driver64.h when linked into
@@ -20,10 +21,13 @@ int main(int argc,char **argv){
     /* Reserve NT provider bands BEFORE dlopen(libse64bodybundle.so) when opted in, so the
      * 1.61 GB libse64bodybaseline.so maps around 0x7e3..0x7f4 and avoids ASLR double-loads. */
     if(se64_nt_prebundle_bands64)se64_nt_prebundle_bands64(argc,argv);
-    /* Preflight before any guest instruction, even if a compiled switch case
-     * stops before the dispatch fallback can touch the bundle. */
+    /* Preflight before any guest instruction: accept either the packaged AOT
+     * body bundle (Expert APK) or the clean-room on-device JIT (Lazy APK). */
     SeBodyBundleHandle64 bundle={0};
-    if(se_body_bundle_load64(&bundle)!=0)return 126;
+    if(se_body_bundle_load64(&bundle)!=0){
+        if(!se64_jit_available64())return 126;
+        fprintf(stderr,"se64_jit_preflight64 ok=1 mode=lazy\n");
+    }
     pthread_attr_t attr;pthread_t thread;
     int rc=se64_driver_stack_attr(&attr);
     if(rc){fprintf(stderr,"se64_main_stack_stop attr_rc=%d\n",rc);return 125;}

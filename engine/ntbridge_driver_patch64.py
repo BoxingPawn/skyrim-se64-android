@@ -166,6 +166,7 @@ static void se64_ntbridge_handoff64(void) {
       if (e && e[0] == '0' && !e[1]) { fprintf(stderr, "nt64 bridge_call=off reason=env\n"); return; } }
     const char *name = getenv("SE64_NT_LIB");
     void *lib = dlopen(name && *name ? name : "libse64native.so", RTLD_NOW | RTLD_LOCAL);
+    if (!lib && (!name || !*name)) lib = dlopen("libse64jit.so", RTLD_NOW | RTLD_LOCAL);
     if (!lib) { fprintf(stderr, "nt64 bridge_call=off reason=dlopen\n"); return; }
     int (*set_bridge_call64)(int (*)(SeCpu *, uint64_t, uint64_t, uint64_t)) =
         (int (*)(int (*)(SeCpu *, uint64_t, uint64_t, uint64_t)))dlsym(lib, "se64_nt_set_bridge_call64");

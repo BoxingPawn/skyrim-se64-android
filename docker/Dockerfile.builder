@@ -73,6 +73,12 @@ COPY coop-server/crates /tmp/coop-fetch/crates
 RUN cargo fetch --locked --manifest-path /tmp/coop-fetch/Cargo.toml \
     && rm -rf /tmp/coop-fetch
 
+# Pre-fetch crates for the clean-room Lazy APK Cranelift JIT (engine/jit)
+COPY engine/jit/Cargo.toml engine/jit/Cargo.lock /tmp/jit-fetch/
+RUN mkdir -p /tmp/jit-fetch/src && printf 'pub fn _stub() {}\n' > /tmp/jit-fetch/src/lib.rs \
+    && cargo fetch --locked --manifest-path /tmp/jit-fetch/Cargo.toml \
+    && rm -rf /tmp/jit-fetch
+
 # Pre-fetch verified FFmpeg 6.1.2 source tarball (compiled for ARM64 inside build-inside-docker.sh)
 ARG FFMPEG_SHA256=3b624649725ecdc565c903ca6643d41f33bd49239922e45c9b1442c63dca4e38
 RUN mkdir -p /opt/upstream/ffmpeg \

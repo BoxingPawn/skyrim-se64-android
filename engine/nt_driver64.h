@@ -1106,6 +1106,12 @@ static void se64_nt_arm_body64(SeHeap *h) {
     const char *use_name = name && *name ? name : "libse64native.so";
     const char *dl_err = NULL;
     void *lib = se64_nt_preload_take64(use_name, &dl_err);
+    if (!lib && (!name || !*name)) {
+        const char *jit_env = getenv("SE64_JIT_LIB");
+        const char *jit_name = (jit_env && *jit_env) ? jit_env : "libse64jit.so";
+        lib = dlopen(jit_name, RTLD_NOW | RTLD_LOCAL);
+        if (lib) fprintf(stderr, "nt64 jit_fallback_loaded path=%s\n", jit_name);
+    }
     if (!lib) { fprintf(stderr, "nt64 off reason=dlopen error=%s\n", dl_err ? dl_err : "unknown"); return; }
     se64_nt_lookup_fn64 = (SeNtFn64 (*)(uint64_t))dlsym(lib, "se64_nt_lookup64");
     const SeNtEntry64 *entries = (const SeNtEntry64 *)dlsym(lib, "se_nt_entries64");
