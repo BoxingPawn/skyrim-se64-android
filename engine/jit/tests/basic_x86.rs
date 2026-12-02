@@ -229,6 +229,73 @@ fn jit_simd_and_atomics() {
 }
 
 #[test]
+fn jit_v128_packed_simd() {
+    let _g = TEST_LOCK.lock().unwrap();
+    // Exercise native 128-bit vector lowering:
+    // addps xmm0, xmm1; mulps xmm0, xmm2; xorps xmm2, xmm2;
+    // paddd xmm3, xmm4; pcmpeqd xmm5, xmm6; pcmpgtd xmm6, xmm4; ret
+    let code: &[u8] = &[
+        0x0f, 0x58, 0xc1,             // addps xmm0, xmm1
+        0x0f, 0x59, 0xc2,             // mulps xmm0, xmm2
+        0x0f, 0x57, 0xd2,             // xorps xmm2, xmm2
+        0x66, 0x0f, 0xfe, 0xdc,       // paddd xmm3, xmm4
+        0x66, 0x0f, 0x76, 0xee,       // pcmpeqd xmm5, xmm6
+        0x66, 0x0f, 0x66, 0xf4,       // pcmpgtd xmm6, xmm4
+        0xc3,                         // ret
+    ];
+    let base = 0x1_4000_0000u64;
+    let stack_base = 0x3_0000_0000u64;
+    let mut img = make_pe_image(code);
+    let mut stack = vec![0u8; 0x4000];
+    let (mut cpu, mut regions) = init_cpu(&mut img, &mut stack, base, stack_base);
+    cpu.regions = regions.as_mut_ptr();
+    cpu.region_count = regions.len();
+
+    let f0: [f32; 4] = [1.0, 2.0, 3.0, 4.0];
+    let f1: [f32; 4] = [0.5, -1.0, 2.0, 6.0];
+    let f2: [f32; 4] = [2.0, 3.0, 4.0, 0.5];
+    let i3: [i32; 4] = [10, -5, 100, 0];
+    let i4: [i32; 4] = [5, 5, -20, 7];
+    let i5: [i32; 4] = [5, 9, -20, 7];
+    let i6: [i32; 4] = [5, 8, -20, 10];
+    for i in 0..4 {
+        cpu.xmm[0][i * 4..i * 4 + 4].copy_from_slice(&f0[i].to_le_bytes());
+        cpu.xmm[1][i * 4..i * 4 + 4].copy_from_slice(&f1[i].to_le_bytes());
+        cpu.xmm[2][i * 4..i * 4 + 4].copy_from_slice(&f2[i].to_le_bytes());
+        cpu.xmm[3][i * 4..i * 4 + 4].copy_from_slice(&i3[i].to_le_bytes());
+        cpu.xmm[4][i * 4..i * 4 + 4].copy_from_slice(&i4[i].to_le_bytes());
+        cpu.xmm[5][i * 4..i * 4 + 4].copy_from_slice(&i5[i].to_le_bytes());
+        cpu.xmm[6][i * 4..i * 4 + 4].copy_from_slice(&i6[i].to_le_bytes());
+    }
+    let rsp_off = (cpu.r[4] - stack_base) as usize;
+    stack[rsp_off..rsp_off + 8].copy_from_slice(&0x70_0000_0000u64.to_le_bytes());
+
+    unsafe {
+        assert_eq!(se64_jit_init64(base, img.as_ptr(), img.len(), core::ptr::null()), 0);
+        se64_jit_set_prefix_stop64(0);
+        assert_eq!(se64_jit_call_prefix64(&mut cpu, base + 0x1000), SE_OK);
+    }
+
+    let mut out_f = [0.0f32; 4];
+    let mut out_z = [0u32; 4];
+    let mut out_add = [0i32; 4];
+    let mut out_eq = [0i32; 4];
+    let mut out_gt = [0i32; 4];
+    for i in 0..4 {
+        out_f[i] = f32::from_le_bytes(cpu.xmm[0][i * 4..i * 4 + 4].try_into().unwrap());
+        out_z[i] = u32::from_le_bytes(cpu.xmm[2][i * 4..i * 4 + 4].try_into().unwrap());
+        out_add[i] = i32::from_le_bytes(cpu.xmm[3][i * 4..i * 4 + 4].try_into().unwrap());
+        out_eq[i] = i32::from_le_bytes(cpu.xmm[5][i * 4..i * 4 + 4].try_into().unwrap());
+        out_gt[i] = i32::from_le_bytes(cpu.xmm[6][i * 4..i * 4 + 4].try_into().unwrap());
+    }
+    assert_eq!(out_f, [3.0, 3.0, 20.0, 5.0]);
+    assert_eq!(out_z, [0, 0, 0, 0]);
+    assert_eq!(out_add, [15, 0, 80, 7]);
+    assert_eq!(out_eq, [-1, 0, -1, 0]);
+    assert_eq!(out_gt, [0, -1, 0, -1]);
+}
+
+#[test]
 fn jit_aarch64_cross_compile_relocs() {
     let _g = TEST_LOCK.lock().unwrap();
     // Exercise ARM64 TSO loads/stores, SIMD, LOCK atomic, CALL, and RET in identity_mem mode.

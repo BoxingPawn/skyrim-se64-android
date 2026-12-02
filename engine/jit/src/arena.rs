@@ -44,7 +44,24 @@ impl CodeTable {
     #[inline(always)]
     pub fn get(&self, target: u64) -> Option<SeNtFn64> {
         let h = Self::hash(target);
-        for probe in 0..8 {
+        // Fast probe-0 hit (>99% of lookups hit on the very first slot).
+        let slot0 = unsafe { self.slots.get_unchecked(h) };
+        let k0 = slot0.target.load(Ordering::Relaxed);
+        if k0 == target {
+            let p = slot0.fn_ptr.load(Ordering::Acquire);
+            if !p.is_null() {
+                return Some(unsafe { core::mem::transmute::<*mut u8, SeNtFn64>(p) });
+            }
+        } else if k0 == 0 {
+            return None;
+        }
+        self.get_slow(target, h)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn get_slow(&self, target: u64, h: usize) -> Option<SeNtFn64> {
+        for probe in 1..8 {
             let slot = &self.slots[(h + probe) & CACHE_MASK];
             let k = slot.target.load(Ordering::Relaxed);
             if k == target {

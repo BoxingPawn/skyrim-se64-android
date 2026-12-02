@@ -14,8 +14,16 @@ Das Projekt übersetzt deine legal erworbene Windows-Datei `SkyrimSE.exe` direkt
 > **Rechtlicher Hinweis / Bring Your Own Game (BYOG)**
 > Dieses Repository enthält **keinerlei urheberrechtlich geschützte Spieldateien, Bethesda-Assets oder DirectX-Redistributables**.
 > Du benötigst deine eigene, legal gekaufte Kopie von **GOG Skyrim Special Edition `1.6.1179.0`** (`SkyrimSE.exe` SHA-256 `9b0fc7880c4b12d436bfb59bcae64868f176dbc04010adbd9bc2ecb64bc8ed3f`).
-> - **Lazy-JIT-APK (`--lazy` / `-Lazy`)**: 100 % Clean-Room (~68 MiB, komplett ohne `SkyrimSE.exe` gebaut). APK auf Android installieren, im Launcher den GOG-Ordner + Mods auswählen und losspielen – Funktionen werden direkt auf dem Gerät per Cranelift-ARM64-JIT in einen persistenten Cache kompiliert, ergänzt um 41 Clang-`-O2`-NEON-Hot-Kernels.
-> - **Expert-AOT-APK (`--gog-dir` / `-GogDir`)**: Vollständiges statisches Clang-`-O2`-Recompile aller ~230.000 Funktionen auf dem PC für maximale Out-of-the-Box-Frametimes. **Lade niemals Expert-AOT-APKs oder `libse64body*.so` / `libse64native.so` hoch**, da diese direkt aus deiner `SkyrimSE.exe` abgeleitet sind.
+> - **Lazy-JIT-APK (`--lazy` / `-Lazy`)**: **Direkt herunterladbar unter [GitHub Releases](https://github.com/zwaetschge/skyrim-se64-android/releases)** – 100 % Clean-Room (~67 MiB, komplett ohne `SkyrimSE.exe`, kein PC und kein Docker nötig). APK auf Android installieren, im Launcher den legal erworbenen GOG-Ordner (`1.6.1179.0`) + Mods auswählen und losspielen – Funktionen werden direkt auf dem Gerät per Cranelift-ARM64-JIT (inkl. nativer 128-Bit-NEON-Vektorisierung) in einen persistenten Cache kompiliert, ergänzt um 41 Clang-`-O2`-NEON-Hot-Kernels.
+> - **Expert-AOT-APK (`--gog-dir` / `-GogDir`)**: Vollständiges statisches Clang-`-O2`-Recompile aller ~230.000 Funktionen auf dem PC für maximale Out-of-the-Box-Frametimes (inkl. `libse64jit.so` als Sicherheitsnetz). **Lade niemals Expert-AOT-APKs oder `libse64body*.so` / `libse64native.so` hoch**, da diese direkt aus deiner `SkyrimSE.exe` abgeleitet sind.
+
+---
+
+## Schnellstart-Download (ohne PC): Direkte Lazy-JIT-APK
+
+1. Lade **`skyrim-se64-android-lazy.apk`** (~67 MiB) direkt unter **[GitHub Releases](https://github.com/zwaetschge/skyrim-se64-android/releases/latest)** herunter und installiere sie auf deinem ARM64-Android-Gerät.
+2. App öffnen, dem **Schnellstart-Banner** → **Spieldaten** folgen, deinen legal erworbenen **GOG-Skyrim-SE-`1.6.1179.0`-Ordner** (und optional einen Steam-AE-Ordner für die 70 Creation-Club-Pakete) wählen und auf **Bauen / Prüfen** tippen.
+3. Auf **SPIELEN** tippen. Der erste Start baut einmalig den persistenten Geräte-JIT-Cache (`se64jit-v4`, Live-Fortschritt im Ladebildschirm); jeder weitere Start lädt in Sekunden direkt aus dem Cache.
 
 ---
 

@@ -43,9 +43,10 @@ pub enum HelperId {
     RepString = 18,
     X87Op = 19,
     Unsupported = 20,
+    CallNtDirect = 21,
 }
 
-pub const HELPER_COUNT: usize = 21;
+pub const HELPER_COUNT: usize = 22;
 
 /// Resolve a `HelperId` to its current process virtual address (ASLR-safe across runs).
 pub fn helper_address(id: u16) -> Option<u64> {
@@ -72,6 +73,7 @@ pub fn helper_address(id: u16) -> Option<u64> {
         18 => se_jit_rep_string as *const () as usize,
         19 => se_jit_x87_op as *const () as usize,
         20 => se_jit_unsupported as *const () as usize,
+        21 => se_jit_call_nt_direct as *const () as usize,
         _ => return None,
     };
     Some(ptr as u64)
@@ -534,7 +536,53 @@ unsafe fn nt_dispatch_one(c: *mut SeCpu, target: u64, _resume: u64, rsp_after_pu
     rc
 }
 
-/// Fast parallel NT CALL helper (`identity_mem == true`).
+#[cold]
+#[inline(never)]
+unsafe fn nt_finish_call(c: *mut SeCpu, mut rc: i32, resume: u64) -> i32 {
+    let cpu = &mut *c;
+    while rc == SE_TAIL_PENDING && cpu.error == SE_OK {
+        let next = cpu.rip;
+        rc = nt_dispatch_one(c, next, resume, cpu.r[4]);
+    }
+    cpu.call_depth -= 1;
+    if rc != SE_OK {
+        return rc;
+    }
+    if cpu.rip != resume {
+        return SE_TAIL_PENDING;
+    }
+    SE_OK
+}
+
+/// Ultra-fast direct NT CALL helper for constant game-code targets (`target < 0x7000_000000`).
+/// Skips import/bridge range checks and returns inline on the >98% direct-return fast path.
+#[no_mangle]
+pub unsafe extern "C" fn se_jit_call_nt_direct(c: *mut SeCpu, target: u64, resume: u64) -> i32 {
+    let cpu = &mut *c;
+    if cpu.error != SE_OK {
+        return cpu.error;
+    }
+    if cpu.call_depth >= cpu.call_limit {
+        cpu.error = SE_STEPS;
+        return SE_STEPS;
+    }
+    let new_rsp = cpu.r[4].wrapping_sub(8);
+    cpu.r[4] = new_rsp;
+    core::ptr::write_unaligned(new_rsp as *mut u64, resume);
+    cpu.call_depth += 1;
+    let rc = if let Some(func) = crate::nt_fast_lookup_global(target) {
+        func(c)
+    } else {
+        nt_dispatch_one(c, target, resume, new_rsp)
+    };
+    if rc == SE_OK && cpu.rip == resume {
+        cpu.call_depth -= 1;
+        return SE_OK;
+    }
+    nt_finish_call(c, rc, resume)
+}
+
+/// Fast parallel NT CALL helper (`identity_mem == true`) for indirect / import / bridge calls.
 #[no_mangle]
 pub unsafe extern "C" fn se_jit_call_nt_guest(c: *mut SeCpu, target: u64, resume: u64) -> i32 {
     let cpu = &mut *c;

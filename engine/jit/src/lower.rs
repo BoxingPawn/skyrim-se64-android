@@ -561,6 +561,12 @@ pub(crate) fn mf_trusted() -> MachMemFlags {
     MachMemFlags::trusted()
 }
 
+/// Unaligned non-trapping flags for 128-bit XMM loads/stores in `SeCpu.xmm` (offset 152 is 8-byte aligned).
+#[inline]
+pub(crate) fn mf_xmm() -> MachMemFlags {
+    MachMemFlags::new().with_notrap()
+}
+
 /// Map an iced-x86 GPR to `(reg_index 0..16, width_bytes 1|2|4|8, is_high_byte)`.
 fn gpr_info(reg: Register) -> Option<(usize, u32, bool)> {
     use Register::*;
@@ -1243,9 +1249,17 @@ impl<'a, 'b> Lowerer<'a, 'b> {
         self.b.ins().return_(&[rc]);
     }
 
-    pub(crate) fn emit_call(&mut self, target: Value, resume_pc: u64) {
+    pub(crate) fn emit_call_ex(&mut self, target: Value, resume_pc: u64, direct_code_call: bool) {
         self.flush_state_for_call_or_ret();
-        let id = if self.identity_mem { HelperId::CallNtGuest } else { HelperId::CallGuest };
+        let id = if self.identity_mem {
+            if direct_code_call {
+                HelperId::CallNtDirect
+            } else {
+                HelperId::CallNtGuest
+            }
+        } else {
+            HelperId::CallGuest
+        };
         let fn_addr = self.helper_ptr(id);
         let res = self.b.ins().iconst(types::I64, resume_pc as i64);
         let call = self.b.ins().call_indirect(self.sig_call_guest, fn_addr, &[self.cpu, target, res]);
@@ -1339,6 +1353,35 @@ impl<'a, 'b> Lowerer<'a, 'b> {
 
     pub(crate) fn xmm_offset(idx: usize) -> i32 {
         152 + (idx as i32) * 16
+    }
+
+    /// Load a 128-bit XMM register or memory operand directly as a Cranelift SIMD vector (`ty`).
+    /// Emits a single ARM64 NEON `LDR Q` / x86-64 `MOVUPS` in identity-memory NT mode.
+    pub(crate) fn load_xmm_v128(&mut self, ins: &Instruction, op: u32, ty: types::Type) -> Value {
+        if ins.op_kind(op) == OpKind::Register {
+            let off = Self::xmm_offset(xmm_index(ins.op_register(op)).unwrap());
+            self.b.ins().load(ty, mf_xmm(), self.cpu, off)
+        } else {
+            let a = self.effective_addr(ins);
+            if self.identity_mem {
+                self.b.ins().load(ty, MachMemFlags::new(), a, 0)
+            } else {
+                let a8 = self.b.ins().iadd_imm(a, 8);
+                let lo = self.mem_load(a, 8);
+                let hi = self.mem_load(a8, 8);
+                let v0 = self.b.ins().scalar_to_vector(types::I64X2, lo);
+                let v = self.b.ins().insertlane(v0, hi, 1);
+                if ty == types::I64X2 {
+                    v
+                } else {
+                    self.b.ins().bitcast(
+                        ty,
+                        MachMemFlags::new().with_endianness(cranelift_codegen::ir::Endianness::Little),
+                        v,
+                    )
+                }
+            }
+        }
     }
 
     /// Lower a single instruction. Returns `true` if this instruction terminated the Cranelift block.
@@ -2042,12 +2085,14 @@ impl<'a, 'b> Lowerer<'a, 'b> {
             }
 
             Mnemonic::Call => {
-                let target = if matches!(ins.op0_kind(), OpKind::NearBranch64 | OpKind::NearBranch32 | OpKind::NearBranch16) {
-                    self.b.ins().iconst(types::I64, ins.near_branch_target() as i64)
+                if matches!(ins.op0_kind(), OpKind::NearBranch64 | OpKind::NearBranch32 | OpKind::NearBranch16) {
+                    let t = ins.near_branch_target();
+                    let tv = self.b.ins().iconst(types::I64, t as i64);
+                    self.emit_call_ex(tv, next_pc, t < 0x7000_000000);
                 } else {
-                    self.read_op(ins, 0, 8)
-                };
-                self.emit_call(target, next_pc);
+                    let tv = self.read_op(ins, 0, 8);
+                    self.emit_call_ex(tv, next_pc, false);
+                }
                 return Ok(false);
             }
 
@@ -2136,28 +2181,24 @@ impl<'a, 'b> Lowerer<'a, 'b> {
                 return Ok(false);
             }
 
-            // Core SSE/SSE2 moves & logic (XMM stored in SeCpu.xmm at offset 152 + idx*16)
+            // Core SSE/SSE2 moves & logic (native 128-bit SIMD / ARM64 NEON Q-register ops)
             Mnemonic::Movaps | Mnemonic::Movups | Mnemonic::Movdqa | Mnemonic::Movdqu
             | Mnemonic::Movapd | Mnemonic::Movupd => {
-                let mf = mf_trusted();
+                let mf = mf_xmm();
                 match (ins.op0_kind(), ins.op1_kind()) {
                     (OpKind::Register, OpKind::Register) => {
                         let d = Self::xmm_offset(xmm_index(ins.op0_register()).unwrap());
                         let s = Self::xmm_offset(xmm_index(ins.op1_register()).unwrap());
-                        let lo = self.b.ins().load(types::I64, mf, self.cpu, s);
-                        let hi = self.b.ins().load(types::I64, mf, self.cpu, s + 8);
-                        self.b.ins().store(mf, lo, self.cpu, d);
-                        self.b.ins().store(mf, hi, self.cpu, d + 8);
+                        let v = self.b.ins().load(types::I64X2, mf, self.cpu, s);
+                        self.b.ins().store(mf, v, self.cpu, d);
                     }
                     (OpKind::Register, OpKind::Memory) => {
                         let d_idx = xmm_index(ins.op0_register()).unwrap();
                         let a = self.effective_addr(ins);
                         if self.identity_mem {
-                            let lo = self.b.ins().load(types::I64, MachMemFlags::new(), a, 0);
-                            let hi = self.b.ins().load(types::I64, MachMemFlags::new(), a, 8);
+                            let v = self.b.ins().load(types::I64X2, MachMemFlags::new(), a, 0);
                             let d = Self::xmm_offset(d_idx);
-                            self.b.ins().store(mf, lo, self.cpu, d);
-                            self.b.ins().store(mf, hi, self.cpu, d + 8);
+                            self.b.ins().store(mf, v, self.cpu, d);
                         } else {
                             let fn_addr = self.helper_ptr(HelperId::LoadXmm);
                             let idx = self.b.ins().iconst(types::I32, d_idx as i64);
@@ -2170,10 +2211,8 @@ impl<'a, 'b> Lowerer<'a, 'b> {
                         let a = self.effective_addr(ins);
                         if self.identity_mem {
                             let s = Self::xmm_offset(s_idx);
-                            let lo = self.b.ins().load(types::I64, mf, self.cpu, s);
-                            let hi = self.b.ins().load(types::I64, mf, self.cpu, s + 8);
-                            self.b.ins().store(MachMemFlags::new(), lo, a, 0);
-                            self.b.ins().store(MachMemFlags::new(), hi, a, 8);
+                            let v = self.b.ins().load(types::I64X2, mf, self.cpu, s);
+                            self.b.ins().store(MachMemFlags::new(), v, a, 0);
                         } else {
                             let fn_addr = self.helper_ptr(HelperId::StoreXmm);
                             let idx = self.b.ins().iconst(types::I32, s_idx as i64);
@@ -2189,33 +2228,27 @@ impl<'a, 'b> Lowerer<'a, 'b> {
             Mnemonic::Xorps | Mnemonic::Xorpd | Mnemonic::Pxor
             | Mnemonic::Orps | Mnemonic::Orpd | Mnemonic::Por
             | Mnemonic::Andps | Mnemonic::Andpd | Mnemonic::Pand => {
-                let mf = mf_trusted();
+                let mf = mf_xmm();
                 let d_idx = xmm_index(ins.op0_register()).unwrap();
                 let d_off = Self::xmm_offset(d_idx);
-                let d_lo = self.b.ins().load(types::I64, mf, self.cpu, d_off);
-                let d_hi = self.b.ins().load(types::I64, mf, self.cpu, d_off + 8);
-                let (s_lo, s_hi) = if ins.op1_kind() == OpKind::Register {
-                    let s_off = Self::xmm_offset(xmm_index(ins.op1_register()).unwrap());
-                    (
-                        self.b.ins().load(types::I64, mf, self.cpu, s_off),
-                        self.b.ins().load(types::I64, mf, self.cpu, s_off + 8),
-                    )
-                } else {
-                    let a = self.effective_addr(ins);
-                    let a8 = self.b.ins().iadd_imm(a, 8);
-                    (self.mem_load(a, 8), self.mem_load(a8, 8))
+                // Zero-load fast path for `xorps xmmN, xmmN` / `pxor xmmN, xmmN` idiom.
+                if matches!(m, Mnemonic::Xorps | Mnemonic::Xorpd | Mnemonic::Pxor)
+                    && ins.op1_kind() == OpKind::Register
+                    && xmm_index(ins.op1_register()) == Some(d_idx)
+                {
+                    let z64 = self.b.ins().iconst(types::I64, 0);
+                    let zv = self.b.ins().splat(types::I64X2, z64);
+                    self.b.ins().store(mf, zv, self.cpu, d_off);
+                    return Ok(false);
+                }
+                let dv = self.b.ins().load(types::I64X2, mf, self.cpu, d_off);
+                let sv = self.load_xmm_v128(ins, 1, types::I64X2);
+                let rv = match m {
+                    Mnemonic::Xorps | Mnemonic::Xorpd | Mnemonic::Pxor => self.b.ins().bxor(dv, sv),
+                    Mnemonic::Orps | Mnemonic::Orpd | Mnemonic::Por => self.b.ins().bor(dv, sv),
+                    _ => self.b.ins().band(dv, sv),
                 };
-                let (r_lo, r_hi) = match m {
-                    Mnemonic::Xorps | Mnemonic::Xorpd | Mnemonic::Pxor => {
-                        (self.b.ins().bxor(d_lo, s_lo), self.b.ins().bxor(d_hi, s_hi))
-                    }
-                    Mnemonic::Orps | Mnemonic::Orpd | Mnemonic::Por => {
-                        (self.b.ins().bor(d_lo, s_lo), self.b.ins().bor(d_hi, s_hi))
-                    }
-                    _ => (self.b.ins().band(d_lo, s_lo), self.b.ins().band(d_hi, s_hi)),
-                };
-                self.b.ins().store(mf, r_lo, self.cpu, d_off);
-                self.b.ins().store(mf, r_hi, self.cpu, d_off + 8);
+                self.b.ins().store(mf, rv, self.cpu, d_off);
                 return Ok(false);
             }
 
@@ -2536,64 +2569,32 @@ impl<'a, 'b> Lowerer<'a, 'b> {
             }
 
             Mnemonic::Andnps | Mnemonic::Andnpd | Mnemonic::Pandn => {
-                let mf = mf_trusted();
+                let mf = mf_xmm();
                 let d_off = Self::xmm_offset(xmm_index(ins.op0_register()).unwrap());
-                let d_lo = self.b.ins().load(types::I64, mf, self.cpu, d_off);
-                let d_hi = self.b.ins().load(types::I64, mf, self.cpu, d_off + 8);
-                let (s_lo, s_hi) = if ins.op1_kind() == OpKind::Register {
-                    let s_off = Self::xmm_offset(xmm_index(ins.op1_register()).unwrap());
-                    (
-                        self.b.ins().load(types::I64, mf, self.cpu, s_off),
-                        self.b.ins().load(types::I64, mf, self.cpu, s_off + 8),
-                    )
-                } else {
-                    let a = self.effective_addr(ins);
-                    let a8 = self.b.ins().iadd_imm(a, 8);
-                    (self.mem_load(a, 8), self.mem_load(a8, 8))
-                };
-                let nd_lo = self.b.ins().bnot(d_lo);
-                let nd_hi = self.b.ins().bnot(d_hi);
-                let r_lo = self.b.ins().band(nd_lo, s_lo);
-                let r_hi = self.b.ins().band(nd_hi, s_hi);
-                self.b.ins().store(mf, r_lo, self.cpu, d_off);
-                self.b.ins().store(mf, r_hi, self.cpu, d_off + 8);
+                let dv = self.b.ins().load(types::I64X2, mf, self.cpu, d_off);
+                let sv = self.load_xmm_v128(ins, 1, types::I64X2);
+                let rv = self.b.ins().band_not(sv, dv);
+                self.b.ins().store(mf, rv, self.cpu, d_off);
                 return Ok(false);
             }
 
             Mnemonic::Addps | Mnemonic::Subps | Mnemonic::Mulps | Mnemonic::Divps | Mnemonic::Sqrtps => {
-                let mf = mf_trusted();
+                let mf = mf_xmm();
                 let d_off = Self::xmm_offset(xmm_index(ins.op0_register()).unwrap());
-                let src_base = if ins.op1_kind() == OpKind::Memory {
-                    Some(self.effective_addr(ins))
+                let bv = self.load_xmm_v128(ins, 1, types::F32X4);
+                let rv = if m == Mnemonic::Sqrtps {
+                    self.b.ins().sqrt(bv)
                 } else {
-                    Option::None
-                };
-                let s_off = if ins.op1_kind() == OpKind::Register {
-                    Self::xmm_offset(xmm_index(ins.op1_register()).unwrap())
-                } else {
-                    0
-                };
-                for lane in 0..4 {
-                    let loff = lane * 4;
-                    let a = self.b.ins().load(types::F32, mf, self.cpu, d_off + loff);
-                    let b_val = if let Some(addr) = src_base {
-                        let la = if loff == 0 { addr } else { self.b.ins().iadd_imm(addr, loff as i64) };
-                        let raw = self.mem_load(la, 4);
-                        let r32 = self.b.ins().ireduce(types::I32, raw);
-                        self.b.ins().bitcast(types::F32, MachMemFlags::new(), r32)
-                    } else {
-                        self.b.ins().load(types::F32, mf, self.cpu, s_off + loff)
-                    };
-                    let res = match m {
-                        Mnemonic::Addps => self.b.ins().fadd(a, b_val),
-                        Mnemonic::Subps => self.b.ins().fsub(a, b_val),
-                        Mnemonic::Mulps => self.b.ins().fmul(a, b_val),
-                        Mnemonic::Divps => self.b.ins().fdiv(a, b_val),
-                        Mnemonic::Sqrtps => self.b.ins().sqrt(b_val),
+                    let av = self.b.ins().load(types::F32X4, mf, self.cpu, d_off);
+                    match m {
+                        Mnemonic::Addps => self.b.ins().fadd(av, bv),
+                        Mnemonic::Subps => self.b.ins().fsub(av, bv),
+                        Mnemonic::Mulps => self.b.ins().fmul(av, bv),
+                        Mnemonic::Divps => self.b.ins().fdiv(av, bv),
                         _ => unreachable!(),
-                    };
-                    self.b.ins().store(mf, res, self.cpu, d_off + loff);
-                }
+                    }
+                };
+                self.b.ins().store(mf, rv, self.cpu, d_off);
                 return Ok(false);
             }
 
@@ -2846,38 +2847,26 @@ impl<'a, 'b> Lowerer<'a, 'b> {
             Mnemonic::Pcmpeqb | Mnemonic::Pcmpeqw | Mnemonic::Pcmpeqd
             | Mnemonic::Paddb | Mnemonic::Paddw | Mnemonic::Paddd | Mnemonic::Paddq
             | Mnemonic::Psubb | Mnemonic::Psubw | Mnemonic::Psubd | Mnemonic::Psubq => {
-                let mf = mf_trusted();
+                let mf = mf_xmm();
                 let d_off = Self::xmm_offset(xmm_index(ins.op0_register()).unwrap());
-                let (lane_ty, lane_sz, lanes) = match m {
-                    Mnemonic::Pcmpeqb | Mnemonic::Paddb | Mnemonic::Psubb => (types::I8, 1i32, 16i32),
-                    Mnemonic::Pcmpeqw | Mnemonic::Paddw | Mnemonic::Psubw => (types::I16, 2, 8),
-                    Mnemonic::Pcmpeqd | Mnemonic::Paddd | Mnemonic::Psubd => (types::I32, 4, 4),
-                    _ => (types::I64, 8, 2),
+                let vty = match m {
+                    Mnemonic::Pcmpeqb | Mnemonic::Paddb | Mnemonic::Psubb => types::I8X16,
+                    Mnemonic::Pcmpeqw | Mnemonic::Paddw | Mnemonic::Psubw => types::I16X8,
+                    Mnemonic::Pcmpeqd | Mnemonic::Paddd | Mnemonic::Psubd => types::I32X4,
+                    _ => types::I64X2,
                 };
-                let src_base = if ins.op1_kind() == OpKind::Memory { Some(self.effective_addr(ins)) } else { Option::None };
-                let s_off = if ins.op1_kind() == OpKind::Register { Self::xmm_offset(xmm_index(ins.op1_register()).unwrap()) } else { 0 };
-                for lane in 0..lanes {
-                    let loff = lane * lane_sz;
-                    let a = self.b.ins().load(lane_ty, mf, self.cpu, d_off + loff);
-                    let b_val = if let Some(addr) = src_base {
-                        let la = if loff == 0 { addr } else { self.b.ins().iadd_imm(addr, loff as i64) };
-                        let raw = self.mem_load(la, lane_sz as u32);
-                        if lane_ty == types::I64 { raw } else { self.b.ins().ireduce(lane_ty, raw) }
-                    } else {
-                        self.b.ins().load(lane_ty, mf, self.cpu, s_off + loff)
-                    };
-                    let res = match m {
-                        Mnemonic::Pcmpeqb | Mnemonic::Pcmpeqw | Mnemonic::Pcmpeqd => {
-                            let eq = self.b.ins().icmp(IntCC::Equal, a, b_val);
-                            let all1 = self.b.ins().iconst(lane_ty, -1);
-                            let zero = self.b.ins().iconst(lane_ty, 0);
-                            self.b.ins().select(eq, all1, zero)
-                        }
-                        Mnemonic::Paddb | Mnemonic::Paddw | Mnemonic::Paddd | Mnemonic::Paddq => self.b.ins().iadd(a, b_val),
-                        _ => self.b.ins().isub(a, b_val),
-                    };
-                    self.b.ins().store(mf, res, self.cpu, d_off + loff);
-                }
+                let av = self.b.ins().load(vty, mf, self.cpu, d_off);
+                let bv = self.load_xmm_v128(ins, 1, vty);
+                let rv = match m {
+                    Mnemonic::Pcmpeqb | Mnemonic::Pcmpeqw | Mnemonic::Pcmpeqd => {
+                        self.b.ins().icmp(IntCC::Equal, av, bv)
+                    }
+                    Mnemonic::Paddb | Mnemonic::Paddw | Mnemonic::Paddd | Mnemonic::Paddq => {
+                        self.b.ins().iadd(av, bv)
+                    }
+                    _ => self.b.ins().isub(av, bv),
+                };
+                self.b.ins().store(mf, rv, self.cpu, d_off);
                 return Ok(false);
             }
 
@@ -2898,31 +2887,17 @@ impl<'a, 'b> Lowerer<'a, 'b> {
             }
 
             Mnemonic::Pcmpgtb | Mnemonic::Pcmpgtw | Mnemonic::Pcmpgtd => {
-                let mf = mf_trusted();
+                let mf = mf_xmm();
                 let d_off = Self::xmm_offset(xmm_index(ins.op0_register()).unwrap());
-                let (lane_ty, lane_sz, lanes) = match m {
-                    Mnemonic::Pcmpgtb => (types::I8, 1i32, 16i32),
-                    Mnemonic::Pcmpgtw => (types::I16, 2, 8),
-                    _ => (types::I32, 4, 4),
+                let vty = match m {
+                    Mnemonic::Pcmpgtb => types::I8X16,
+                    Mnemonic::Pcmpgtw => types::I16X8,
+                    _ => types::I32X4,
                 };
-                let src_base = if ins.op1_kind() == OpKind::Memory { Some(self.effective_addr(ins)) } else { Option::None };
-                let s_off = if ins.op1_kind() == OpKind::Register { Self::xmm_offset(xmm_index(ins.op1_register()).unwrap()) } else { 0 };
-                for lane in 0..lanes {
-                    let loff = lane * lane_sz;
-                    let a = self.b.ins().load(lane_ty, mf, self.cpu, d_off + loff);
-                    let b_val = if let Some(addr) = src_base {
-                        let la = if loff == 0 { addr } else { self.b.ins().iadd_imm(addr, loff as i64) };
-                        let raw = self.mem_load(la, lane_sz as u32);
-                        self.b.ins().ireduce(lane_ty, raw)
-                    } else {
-                        self.b.ins().load(lane_ty, mf, self.cpu, s_off + loff)
-                    };
-                    let gt = self.b.ins().icmp(IntCC::SignedGreaterThan, a, b_val);
-                    let all1 = self.b.ins().iconst(lane_ty, -1);
-                    let zero = self.b.ins().iconst(lane_ty, 0);
-                    let res = self.b.ins().select(gt, all1, zero);
-                    self.b.ins().store(mf, res, self.cpu, d_off + loff);
-                }
+                let av = self.b.ins().load(vty, mf, self.cpu, d_off);
+                let bv = self.load_xmm_v128(ins, 1, vty);
+                let rv = self.b.ins().icmp(IntCC::SignedGreaterThan, av, bv);
+                self.b.ins().store(mf, rv, self.cpu, d_off);
                 return Ok(false);
             }
 
@@ -2965,30 +2940,22 @@ impl<'a, 'b> Lowerer<'a, 'b> {
             }
 
             Mnemonic::Addpd | Mnemonic::Subpd | Mnemonic::Mulpd | Mnemonic::Divpd | Mnemonic::Sqrtpd => {
-                let mf = mf_trusted();
+                let mf = mf_xmm();
                 let d_off = Self::xmm_offset(xmm_index(ins.op0_register()).unwrap());
-                let src_base = if ins.op1_kind() == OpKind::Memory { Some(self.effective_addr(ins)) } else { Option::None };
-                let s_off = if ins.op1_kind() == OpKind::Register { Self::xmm_offset(xmm_index(ins.op1_register()).unwrap()) } else { 0 };
-                for lane in 0..2 {
-                    let loff = lane * 8;
-                    let a = self.b.ins().load(types::F64, mf, self.cpu, d_off + loff);
-                    let b_val = if let Some(addr) = src_base {
-                        let la = if loff == 0 { addr } else { self.b.ins().iadd_imm(addr, loff as i64) };
-                        let raw = self.mem_load(la, 8);
-                        self.b.ins().bitcast(types::F64, MachMemFlags::new(), raw)
-                    } else {
-                        self.b.ins().load(types::F64, mf, self.cpu, s_off + loff)
-                    };
-                    let res = match m {
-                        Mnemonic::Addpd => self.b.ins().fadd(a, b_val),
-                        Mnemonic::Subpd => self.b.ins().fsub(a, b_val),
-                        Mnemonic::Mulpd => self.b.ins().fmul(a, b_val),
-                        Mnemonic::Divpd => self.b.ins().fdiv(a, b_val),
-                        Mnemonic::Sqrtpd => self.b.ins().sqrt(b_val),
+                let bv = self.load_xmm_v128(ins, 1, types::F64X2);
+                let rv = if m == Mnemonic::Sqrtpd {
+                    self.b.ins().sqrt(bv)
+                } else {
+                    let av = self.b.ins().load(types::F64X2, mf, self.cpu, d_off);
+                    match m {
+                        Mnemonic::Addpd => self.b.ins().fadd(av, bv),
+                        Mnemonic::Subpd => self.b.ins().fsub(av, bv),
+                        Mnemonic::Mulpd => self.b.ins().fmul(av, bv),
+                        Mnemonic::Divpd => self.b.ins().fdiv(av, bv),
                         _ => unreachable!(),
-                    };
-                    self.b.ins().store(mf, res, self.cpu, d_off + loff);
-                }
+                    }
+                };
+                self.b.ins().store(mf, rv, self.cpu, d_off);
                 return Ok(false);
             }
 

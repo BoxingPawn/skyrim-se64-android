@@ -15,9 +15,9 @@ use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::PathBuf;
 use std::sync::Mutex;
 
-const CACHE_MAGIC: &[u8; 8] = b"SE64JIT3";
-const CACHE_VERSION: u32 = 3;
-const RECORD_MAGIC: u32 = 0x5245_4333; // "REC3"
+const CACHE_MAGIC: &[u8; 8] = b"SE64JIT4";
+const CACHE_VERSION: u32 = 4;
+const RECORD_MAGIC: u32 = 0x5245_4334; // "REC4"
 
 pub const FLAG_PREFIX: u32 = 1;
 pub const FLAG_ORIG: u32 = 2;
@@ -52,13 +52,15 @@ impl DiskCache {
             "other"
         };
         let path = dir.join(format!("se64jit-v{CACHE_VERSION}-{arch}-{pe_sha16}.bin"));
-        // Clean up any older cache version files (v1/v2) on upgrade so storage stays lean.
+        // Clean up any older cache version files (v1/v2/v3) on upgrade so storage stays lean.
         if let Ok(entries) = fs::read_dir(&dir) {
             for ent in entries.flatten() {
                 let p = ent.path();
                 if p != path {
                     if let Some(name) = p.file_name().and_then(|n| n.to_str()) {
-                        if (name.starts_with("se64jit-v1-") || name.starts_with("se64jit-v2-"))
+                        if (name.starts_with("se64jit-v1-")
+                            || name.starts_with("se64jit-v2-")
+                            || name.starts_with("se64jit-v3-"))
                             && name.ends_with(".bin")
                         {
                             let _ = fs::remove_file(&p);
