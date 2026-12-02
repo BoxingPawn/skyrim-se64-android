@@ -588,6 +588,30 @@ PY
   fi
   fi
 
+  # Also bundle the 5 MiB clean-room Cranelift JIT fallback (libse64jit.so) in Expert mode
+  # so any rare unharvested jump-table / leaf / error-path target (e.g. 0x140d01e68 when AE
+  # Creation Club ESMs are not installed) compiles on the fly instead of stopping with SE_TARGET.
+  if [ -f "$ENG/jit/Cargo.toml" ] && [ ! -s "$WORK/jnilibs/arm64-v8a/libse64jit.so" ]; then
+    JIT_TARGET="${SE64_JIT_TARGET_DIR:-$WORK/jit-target-arm64}"
+    JIT_CARGO_HOME="${SE64_JIT_CARGO_HOME:-$CARGO_HOME}"
+    mkdir -p "$JIT_TARGET"
+    if CARGO_HOME="$JIT_CARGO_HOME" \
+       CARGO_TARGET_DIR="$JIT_TARGET" \
+       CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER="$CC" \
+       ANDROID_NDK_BIN="$HOST_BIN" \
+       RUSTFLAGS="-C link-arg=-Wl,-z,max-page-size=16384" \
+         cargo build --release --locked --offline --target aarch64-linux-android \
+           --manifest-path "$ENG/jit/Cargo.toml"; then
+      "$STRIP" --strip-unneeded \
+        -o "$WORK/jnilibs/arm64-v8a/libse64jit.so" \
+        "$JIT_TARGET/aarch64-linux-android/release/libse64jit.so"
+      "$PY" "$ENG/dso_tls_audit64.py" --dso "$WORK/jnilibs/arm64-v8a/libse64jit.so" --readelf "$READELF"
+      echo "OK: Built Expert AOT safety-net JIT fallback (libse64jit.so)"
+    else
+      echo "NOTE: Skipping optional libse64jit.so fallback (pull latest builder image to enable)."
+    fi
+  fi
+
   echo "=== [7d/8] Original XAPO Reverb (if XAudio2_7.dll present) + Driver + libmain.so ==="
   REVERB_DIR="$WORK/reverb"
   mkdir -p "$REVERB_DIR"
