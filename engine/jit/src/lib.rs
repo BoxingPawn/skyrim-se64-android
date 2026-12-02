@@ -52,6 +52,14 @@ impl JitEngine {
         }
     }
 
+    #[inline(always)]
+    pub(crate) fn nt_fast_lookup(&self, target: u64) -> Option<SeNtFn64> {
+        if let Some(f) = self.nt_table.get(target) {
+            return Some(f);
+        }
+        self.find_or_compile(target, false, false)
+    }
+
     fn find_or_compile(&self, target: u64, prefix_mode: bool, orig_only: bool) -> Option<SeNtFn64> {
         let table = if prefix_mode {
             &self.prefix_table
@@ -321,7 +329,12 @@ pub static se_nt_entry_count64: u32 = 2;
 
 #[no_mangle]
 pub extern "C" fn se64_nt_lookup64(entry: u64) -> Option<SeNtFn64> {
-    engine().find_or_compile(entry, false, false)
+    engine().nt_fast_lookup(entry)
+}
+
+#[inline(always)]
+pub(crate) fn nt_fast_lookup_global(entry: u64) -> Option<SeNtFn64> {
+    engine().nt_fast_lookup(entry)
 }
 
 #[no_mangle]

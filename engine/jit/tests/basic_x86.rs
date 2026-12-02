@@ -277,6 +277,8 @@ fn jit_aarch64_sweep_pe() {
     let isa = se64jit::lower::aarch64_android_isa();
     let ok = Arc::new(AtomicUsize::new(0));
     let dec_skip = Arc::new(AtomicUsize::new(0));
+    let total_bytes = Arc::new(AtomicUsize::new(0));
+    let total_relocs = Arc::new(AtomicUsize::new(0));
     let errs: Arc<Mutex<Vec<(u64, String)>>> = Arc::new(Mutex::new(Vec::new()));
     let next_idx = Arc::new(AtomicUsize::new(0));
     let n_threads = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4).min(16);
@@ -288,6 +290,8 @@ fn jit_aarch64_sweep_pe() {
             let entries = &entries[..limit];
             let ok = Arc::clone(&ok);
             let dec_skip = Arc::clone(&dec_skip);
+            let total_bytes = Arc::clone(&total_bytes);
+            let total_relocs = Arc::clone(&total_relocs);
             let errs = Arc::clone(&errs);
             let next_idx = Arc::clone(&next_idx);
             s.spawn(move || {
@@ -303,11 +307,15 @@ fn jit_aarch64_sweep_pe() {
                     };
                     match se64jit::lower::compile_function_for_isa(&dec, 0, true, isa) {
                         Ok(mut cc) => {
+                            let blen = cc.bytes.len();
+                            let rlen = cc.relocs.len();
                             if let Err(e) = se64jit::lower::patch_relocs(&mut cc.bytes, &cc.relocs) {
                                 let mut g = errs.lock().unwrap();
                                 if g.len() < 64 { g.push((entry, e)); }
                             } else {
                                 ok.fetch_add(1, Ordering::Relaxed);
+                                total_bytes.fetch_add(blen, Ordering::Relaxed);
+                                total_relocs.fetch_add(rlen, Ordering::Relaxed);
                             }
                         }
                         Err(e) => {
@@ -322,10 +330,15 @@ fn jit_aarch64_sweep_pe() {
     let elapsed = t0.elapsed();
     let ok_n = ok.load(Ordering::Relaxed);
     let skip_n = dec_skip.load(Ordering::Relaxed);
+    let bytes_n = total_bytes.load(Ordering::Relaxed);
+    let relocs_n = total_relocs.load(Ordering::Relaxed);
     let err_list = errs.lock().unwrap();
     eprintln!(
-        "AARCH64_SWEEP total={limit}/{total} compiled_ok={ok_n} decode_skip={skip_n} compile_errors={} elapsed={:.2}s",
+        "AARCH64_SWEEP total={limit}/{total} compiled_ok={ok_n} decode_skip={skip_n} compile_errors={} bytes={} ({:.1} MiB) relocs={} elapsed={:.2}s",
         err_list.len(),
+        bytes_n,
+        (bytes_n as f64) / (1024.0 * 1024.0),
+        relocs_n,
         elapsed.as_secs_f64()
     );
     for (addr, msg) in err_list.iter().take(20) {

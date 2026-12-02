@@ -473,12 +473,21 @@ unsafe fn nt_lookup_direct(target: u64) -> Option<SeNtFn64> {
 }
 
 /// Dispatch one NT target directly (without touching the caller's stack frame).
-/// Handles: (1) direct Win32 imports, (2) direct D3D11/DXGI bridge, (3) direct JIT/kernel code,
+/// Hot-ordered: (1) direct JIT/hot-kernel code (< 0x7000_000000, >95% of calls!),
+/// (2) direct Win32 imports (0x7001_...), (3) direct D3D11/DXGI bridge (0x7005..0x7011),
 /// (4) turn-wrapped `c->dispatch` fallback.
 #[inline]
 unsafe fn nt_dispatch_one(c: *mut SeCpu, target: u64, _resume: u64, rsp_after_push: u64) -> i32 {
-    // 1. Direct Win32 import fast path (0x7001_000000 + idx*16)
-    if target >= 0x7001_000000 && (target & 0xf) == 0 {
+    // 1. Hot path: Direct JIT-to-JIT / Clang -O2 hot-kernel call (zero dispatcher, zero turn!)
+    if target < 0x7000_000000 {
+        if let Some(func) = crate::nt_fast_lookup_global(target) {
+            return func(c);
+        }
+        if let Some(func) = nt_lookup_direct(target) {
+            return func(c);
+        }
+    } else if target >= 0x7001_000000 && (target & 0xf) == 0 && target < 0x7005_000000 {
+        // 2. Direct Win32 import fast path (0x7001_000000 + idx*16)
         let idx = (target - 0x7001_000000) >> 4;
         let count = NT_IMPORT_COUNT.load(Ordering::Acquire) as u64;
         if idx < count {
@@ -501,23 +510,12 @@ unsafe fn nt_dispatch_one(c: *mut SeCpu, target: u64, _resume: u64, rsp_after_pu
                 }
             }
         }
-    }
-
-    // 2. Direct D3D11/DXGI bridge fast path (0x7005_000000..0x7011_000000)
-    // Tail protocol (`resume == 0`): return address is already at `[rsp_after_push]`.
-    // `se64_nt_bridge_entry64(c, target, 0, rsp0)` handles both serve and generic fallback.
-    if (0x7005_000000..0x7011_000000).contains(&target) {
+    } else if (0x7005_000000..0x7011_000000).contains(&target) {
+        // 3. Direct D3D11/DXGI bridge fast path (tail protocol: `resume == 0`, `[rsp0]` has RA)
         let bp = NT_BRIDGE_FN.load(Ordering::Acquire);
         if !bp.is_null() {
             let bridge: SeNtBridgeFn64 = core::mem::transmute(bp);
             return bridge(c, target, 0, rsp_after_push);
-        }
-    }
-
-    // 3. Direct JIT-to-JIT / Clang -O2 hot-kernel call (zero dispatcher, zero turn overhead!)
-    if target < 0x7000_000000 {
-        if let Some(func) = nt_lookup_direct(target) {
-            return func(c);
         }
     }
 
@@ -547,10 +545,11 @@ pub unsafe extern "C" fn se_jit_call_nt_guest(c: *mut SeCpu, target: u64, resume
         cpu.error = SE_STEPS;
         return SE_STEPS;
     }
-    // Direct D3D11/DXGI bridge call protocol (`resume != 0`):
-    // `se64_nt_bridge_entry64(c, target, resume, 0)` pushes `resume` and manages
-    // turn enter/leave + fallback itself, matching `ntbridge_driver_patch64.py`.
-    if (0x7005_000000..0x7011_000000).contains(&target) {
+    // Hot-order: >95% of calls target game code (< 0x7000_000000); skip bridge check on hot path.
+    if target >= 0x7005_000000 && target < 0x7011_000000 {
+        // Direct D3D11/DXGI bridge call protocol (`resume != 0`):
+        // `se64_nt_bridge_entry64(c, target, resume, 0)` pushes `resume` and manages
+        // turn enter/leave + fallback itself, matching `ntbridge_driver_patch64.py`.
         let bp = NT_BRIDGE_FN.load(Ordering::Acquire);
         if !bp.is_null() {
             let bridge: SeNtBridgeFn64 = core::mem::transmute(bp);

@@ -117,12 +117,33 @@ public class Se64Activity extends SDLActivity {
     private static final long BOOT_PROGRESS_IDLE_MS = 10_000;
     private long bootProgressLastReads = -1;
     private long bootProgressLastChange;
+    private long measureJitCacheBytes() {
+        if (filesDir == null) return 0L;
+        File dir = new File(filesDir, "jit-cache");
+        File[] list = dir.listFiles();
+        if (list == null) return 0L;
+        long total = 0L;
+        for (File f : list) {
+            if (f.isFile()) total += f.length();
+        }
+        return total;
+    }
+
+    private boolean isLazyJitRuntime() {
+        String libDir = getApplicationInfo().nativeLibraryDir;
+        if (libDir == null) return false;
+        return new File(libDir, "libse64jit.so").isFile()
+                && !new File(libDir, "libse64native.so").isFile();
+    }
+
     private final Runnable updateBootProgress = new Runnable() {
         @Override public void run() {
             if (!lifecycle.active() || bootProgressDismissed || bootProgress == null) return;
             long[] measured = nativeReadProgress();
             if (measured != null && measured.length == 2) {
-                bootProgress.setText(Se64BootProgress.text(measured[0], measured[1]));
+                boolean lazy = isLazyJitRuntime();
+                long jitBytes = lazy ? measureJitCacheBytes() : 0L;
+                bootProgress.setText(Se64BootProgress.text(measured[0], measured[1], lazy, jitBytes));
                 long now = android.os.SystemClock.uptimeMillis();
                 if (measured[0] != bootProgressLastReads) {
                     bootProgressLastReads = measured[0];

@@ -46,7 +46,7 @@ impl CodeTable {
         let h = Self::hash(target);
         for probe in 0..8 {
             let slot = &self.slots[(h + probe) & CACHE_MASK];
-            let k = slot.target.load(Ordering::Acquire);
+            let k = slot.target.load(Ordering::Relaxed);
             if k == target {
                 let p = slot.fn_ptr.load(Ordering::Acquire);
                 if !p.is_null() {

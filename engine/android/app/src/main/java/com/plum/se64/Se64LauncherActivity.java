@@ -132,6 +132,7 @@ public class Se64LauncherActivity extends Activity {
     private TextView heroSubtitle;
     private Button heroPlayBtn;
     private Button quickCoopBtn;
+    private LinearLayout quickStartBanner;
     private Se64SkyrimTheme.StatTile statGraphics;
     private Se64SkyrimTheme.StatTile statPerformance;
     private Se64SkyrimTheme.StatTile statMods;
@@ -536,6 +537,53 @@ public class Se64LauncherActivity extends Activity {
         hero.addView(heroActions, new LinearLayout.LayoutParams(
                 dp(210), LinearLayout.LayoutParams.WRAP_CONTENT));
         col.addView(hero);
+
+        /* A2. First-run Quick-Start Setup Banner (auto-hides once game data is ready) */
+        quickStartBanner = new LinearLayout(this);
+        quickStartBanner.setOrientation(LinearLayout.HORIZONTAL);
+        quickStartBanner.setGravity(Gravity.CENTER_VERTICAL);
+        quickStartBanner.setBackground(Se64SkyrimTheme.panelBg(density, 0xFF1F1A11, COL_BORDER_GOLD, false));
+        quickStartBanner.setPadding(dp(16), dp(11), dp(16), dp(11));
+        quickStartBanner.setVisibility(View.GONE);
+
+        LinearLayout qsTextCol = new LinearLayout(this);
+        qsTextCol.setOrientation(LinearLayout.VERTICAL);
+
+        TextView qsTitle = new TextView(this);
+        qsTitle.setText(isLazyJitBuild()
+                ? tr("\u26A1 Schnellstart \u2014 Direct Lazy JIT Edition", "\u26A1 Quick Start \u2014 Direct Lazy JIT Edition")
+                : tr("Spieldaten einrichten", "Set Up Game Data"));
+        qsTitle.setTextColor(COL_TEXT_GOLD);
+        qsTitle.setTypeface(Typeface.SERIF, Typeface.BOLD);
+        qsTitle.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.2f);
+        qsTextCol.addView(qsTitle);
+
+        TextView qsBody = new TextView(this);
+        qsBody.setText(isLazyJitBuild()
+                ? tr("1. W\u00E4hle deinen legal erworbenen GOG-Skyrim-SE-1.6.1179-Ordner (kein PC n\u00F6tig).\n"
+                        + "2. Tippe auf \u201EBauen / Pr\u00FCfen\u201C und dann SPIELEN. Boot #1 baut den JIT-Cache (~1\u20132 Min.), danach startet es in Sekunden.",
+                        "1. Select your legally owned GOG Skyrim SE 1.6.1179 folder (no PC needed).\n"
+                        + "2. Tap 'Build / Verify', then PLAY. First boot builds the JIT cache (~1\u20132 min), then launches in seconds.")
+                : tr("W\u00E4hle unter \u201ESpieldaten\u201C deinen GOG-Skyrim-SE-1.6.1179-Ordner und tippe auf \u201EBauen / Pr\u00FCfen\u201C.",
+                        "Select your GOG Skyrim SE 1.6.1179 folder under 'Game Data' and tap 'Build / Verify'."));
+        qsBody.setTextColor(COL_TEXT_PRIMARY);
+        qsBody.setTextSize(TypedValue.COMPLEX_UNIT_SP, 10.8f);
+        qsBody.setLineSpacing(dp(2), 1f);
+        qsTextCol.addView(qsBody, topMargin(3));
+
+        LinearLayout.LayoutParams qsTextLp = new LinearLayout.LayoutParams(
+                0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f);
+        qsTextLp.rightMargin = dp(12);
+        quickStartBanner.addView(qsTextCol, qsTextLp);
+
+        Button qsBtn = Se64SkyrimTheme.makePrimaryButton(this, density,
+                tr("Spieldaten einrichten \u2192", "Set Up Game Data \u2192"));
+        qsBtn.setSingleLine(true);
+        qsBtn.setPadding(dp(14), dp(8), dp(14), dp(8));
+        qsBtn.setOnClickListener(v -> selectTab(4, true));
+        quickStartBanner.addView(qsBtn, new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT));
+        col.addView(quickStartBanner, topMargin(10));
 
         /* B. 4-Column Quick Status Strip (tappable shortcuts into Options / Mods / Game Data) */
         LinearLayout statRow = new LinearLayout(this);
@@ -1373,8 +1421,8 @@ public class Se64LauncherActivity extends Activity {
                     bindFastConfigToUi();
                     bindLanguageToUi();
                     renderDataAeState();
-                    refreshDashboardAndBadges();
                     initialLoadComplete = true;
+                    refreshDashboardAndBadges();
                     setStatus(rt.isLaunchReady()
                             ? tr("Bereit.", "Ready.")
                             : tr("Spieldaten unvollst\u00E4ndig (Spieldaten).", "Game data incomplete (Game Data)."),
@@ -1710,6 +1758,9 @@ public class Se64LauncherActivity extends Activity {
                 navItems[4].setBadge(null, 0, 0);
             }
         }
+        if (quickStartBanner != null) {
+            quickStartBanner.setVisibility(initialLoadComplete && !dataOk ? View.VISIBLE : View.GONE);
+        }
 
         /* Hero subtitle */
         if (heroSubtitle != null) {
@@ -1723,6 +1774,9 @@ public class Se64LauncherActivity extends Activity {
             String fpsTag = cfg.fpsCap > 0 ? cfg.fpsCap + " FPS" : tr("Max FPS", "Uncapped");
             StringBuilder sub = new StringBuilder();
             sub.append(resTag).append("  \u00B7  ").append(fpsTag).append(" @ ").append(cfg.displayHz).append(" Hz");
+            if (isLazyJitBuild()) {
+                sub.append("  \u00B7  \u26A1 Lazy JIT");
+            }
             if (activeModsCount > 0) {
                 sub.append("  \u00B7  ").append(activeModsCount).append(" Mods");
             }

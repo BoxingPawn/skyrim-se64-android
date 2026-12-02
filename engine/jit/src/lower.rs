@@ -16,9 +16,383 @@ use cranelift_codegen::isa::CallConv;
 use cranelift_codegen::settings::{self, Configurable};
 use cranelift_codegen::{Context, RelocTarget};
 use cranelift_frontend::{FunctionBuilder, FunctionBuilderContext, Variable};
-use iced_x86::{Formatter, Instruction, IntelFormatter, Mnemonic, OpKind, Register};
+use iced_x86::{
+    FlowControl, Formatter, Instruction, InstructionInfoFactory, IntelFormatter, Mnemonic, OpAccess,
+    OpKind, Register, RflagsBits,
+};
 use std::collections::HashMap;
 use std::sync::OnceLock;
+
+const ALL_ARITH_FLAGS: u32 =
+    RflagsBits::CF | RflagsBits::PF | RflagsBits::AF | RflagsBits::ZF | RflagsBits::SF | RflagsBits::OF;
+
+/// Per-function GPR and flag touch-set so leaf and small functions only load/flush
+/// the exact registers they actually touch instead of all 16 GPRs + 7 RFLAGS bits.
+#[derive(Copy, Clone, Debug)]
+pub(crate) struct FunctionUsage {
+    used_gprs: u16,
+    written_gprs: u16,
+    uses_flags: bool,
+    writes_flags: bool,
+    writes_df: bool,
+}
+
+fn is_live_flag_gated_mnemonic(m: Mnemonic) -> bool {
+    matches!(
+        m,
+        Mnemonic::Add
+            | Mnemonic::Sub
+            | Mnemonic::Cmp
+            | Mnemonic::Test
+            | Mnemonic::And
+            | Mnemonic::Or
+            | Mnemonic::Xor
+            | Mnemonic::Inc
+            | Mnemonic::Dec
+            | Mnemonic::Neg
+            | Mnemonic::Shl
+            | Mnemonic::Sal
+            | Mnemonic::Shr
+            | Mnemonic::Sar
+            | Mnemonic::Bt
+            | Mnemonic::Bts
+            | Mnemonic::Btr
+            | Mnemonic::Btc
+            | Mnemonic::Bsf
+            | Mnemonic::Tzcnt
+            | Mnemonic::Bsr
+            | Mnemonic::Lzcnt
+            | Mnemonic::Comiss
+            | Mnemonic::Ucomiss
+            | Mnemonic::Comisd
+            | Mnemonic::Ucomisd
+    )
+}
+
+fn compute_function_usage(
+    decoded: &DecodedFunction,
+    live_flags: &HashMap<u64, u32>,
+) -> FunctionUsage {
+    let mut factory = InstructionInfoFactory::new();
+    let mut used_gprs = 0u16;
+    let mut written_gprs = 0u16;
+    let mut uses_flags = false;
+    let mut writes_flags = false;
+    let mut writes_df = false;
+
+    for (&pc, ins) in &decoded.instructions {
+        let info = factory.info(ins);
+        for ur in info.used_registers() {
+            if let Some((idx, _, _)) = gpr_info(ur.register()) {
+                let bit = 1u16 << idx;
+                used_gprs |= bit;
+                match ur.access() {
+                    OpAccess::Write
+                    | OpAccess::CondWrite
+                    | OpAccess::ReadWrite
+                    | OpAccess::ReadCondWrite => {
+                        written_gprs |= bit;
+                    }
+                    _ => {}
+                }
+            }
+        }
+        if let Some((idx, _, _)) = gpr_info(ins.memory_base()) {
+            used_gprs |= 1u16 << idx;
+        }
+        if let Some((idx, _, _)) = gpr_info(ins.memory_index()) {
+            used_gprs |= 1u16 << idx;
+        }
+        for op in 0..ins.op_count() {
+            if ins.op_kind(op) == OpKind::Register {
+                if let Some((idx, _, _)) = gpr_info(ins.op_register(op)) {
+                    let bit = 1u16 << idx;
+                    used_gprs |= bit;
+                    if op == 0 || matches!(ins.mnemonic(), Mnemonic::Xchg | Mnemonic::Xadd) {
+                        written_gprs |= bit;
+                    }
+                }
+            }
+        }
+        let m = ins.mnemonic();
+        match m {
+            Mnemonic::Push | Mnemonic::Pop | Mnemonic::Pushfq | Mnemonic::Popfq | Mnemonic::Ret => {
+                used_gprs |= 1 << 4;
+                written_gprs |= 1 << 4;
+            }
+            Mnemonic::Leave => {
+                used_gprs |= (1 << 4) | (1 << 5);
+                written_gprs |= (1 << 4) | (1 << 5);
+            }
+            Mnemonic::Rdtsc | Mnemonic::Rdtscp => {
+                used_gprs |= (1 << 0) | (1 << 2);
+                written_gprs |= (1 << 0) | (1 << 2);
+            }
+            Mnemonic::Cbw | Mnemonic::Cwde | Mnemonic::Cdqe | Mnemonic::Lahf => {
+                used_gprs |= 1 << 0;
+                written_gprs |= 1 << 0;
+            }
+            Mnemonic::Cdq | Mnemonic::Cqo => {
+                used_gprs |= (1 << 0) | (1 << 2);
+                written_gprs |= 1 << 2;
+            }
+            Mnemonic::Xlatb => {
+                used_gprs |= (1 << 0) | (1 << 3);
+                written_gprs |= 1 << 0;
+            }
+            Mnemonic::Sahf => {
+                used_gprs |= 1 << 0;
+            }
+            Mnemonic::Jrcxz | Mnemonic::Jecxz => {
+                used_gprs |= 1 << 1;
+            }
+            Mnemonic::Loop | Mnemonic::Loope | Mnemonic::Loopne => {
+                used_gprs |= 1 << 1;
+                written_gprs |= 1 << 1;
+            }
+            _ => {}
+        }
+
+        // Flag usage tracking
+        let live = live_flags.get(&pc).copied().unwrap_or(ALL_ARITH_FLAGS);
+        if ins.rflags_read() != 0
+            || matches!(
+                m,
+                Mnemonic::Pushfq
+                    | Mnemonic::Lahf
+                    | Mnemonic::Loope
+                    | Mnemonic::Loopne
+                    | Mnemonic::Fcmovb
+                    | Mnemonic::Fcmovnb
+                    | Mnemonic::Fcmove
+                    | Mnemonic::Fcmovne
+                    | Mnemonic::Fcmovbe
+                    | Mnemonic::Fcmovnbe
+                    | Mnemonic::Fcmovu
+                    | Mnemonic::Fcmovnu
+            )
+        {
+            uses_flags = true;
+        }
+        if matches!(m, Mnemonic::Popfq | Mnemonic::Cld | Mnemonic::Std) {
+            uses_flags = true;
+            writes_flags = true;
+            writes_df = true;
+        }
+        let rmod = ins.rflags_written() | ins.rflags_cleared() | ins.rflags_set() | ins.rflags_undefined();
+        if (rmod & ALL_ARITH_FLAGS) != 0 {
+            if is_live_flag_gated_mnemonic(m) {
+                if live != 0 {
+                    uses_flags = true;
+                    writes_flags = true;
+                }
+            } else if !matches!(m, Mnemonic::Imul) || ins.op_count() == 1 {
+                uses_flags = true;
+                writes_flags = true;
+            }
+        }
+        if ins.has_lock_prefix() || matches!(m, Mnemonic::Cmpxchg | Mnemonic::Xadd | Mnemonic::Cmpxchg16b) {
+            uses_flags = true;
+            writes_flags = true;
+        }
+    }
+
+    FunctionUsage {
+        used_gprs,
+        written_gprs,
+        uses_flags,
+        writes_flags,
+        writes_df,
+    }
+}
+
+/// Match Expert AOT `engine/native_tier64.h:26-42`: ordinary scalar loads/stores use plain
+/// `LDR`/`STR` (`__ATOMIC_RELAXED`), with full `SeqCst` barriers on `LOCK`/XCHG/fences.
+/// Set `SE64_JIT_STRICT_TSO=1` to opt into strict per-access `LDAR`/`STLR` A/B profiling.
+fn strict_arm_tso_enabled() -> bool {
+    static STRICT: OnceLock<bool> = OnceLock::new();
+    *STRICT.get_or_init(|| {
+        std::env::var("SE64_JIT_STRICT_TSO")
+            .map(|v| v == "1")
+            .unwrap_or(false)
+    })
+}
+
+/// Exact CFG backwards liveness pass for arithmetic RFLAGS (`CF|PF|AF|ZF|SF|OF`).
+/// In cold-prefix verification mode (`identity_mem == false`), every CALL, RET, TAIL,
+/// helper-flushing op, indirect jump, and `stop_pc` forces `ALL_ARITH_FLAGS` live so the
+/// cold-prefix snapshot remains 100% bit-exact.
+/// In NT mode (`identity_mem == true`), Win64 ABI marks arithmetic flags volatile across
+/// `CALL` and `RET`, eliminating dead flag computations in function epilogues (`add rsp, N; ret`)
+/// and before calls (`sub rsp, N; call`) while keeping `TAIL`/indirect/barriers conservative.
+fn compute_live_flags(
+    decoded: &DecodedFunction,
+    stop_pc: u64,
+    identity_mem: bool,
+) -> HashMap<u64, u32> {
+    let mut starts: Vec<u64> = decoded.block_starts.iter().copied()
+        .filter(|s| decoded.instructions.contains_key(s))
+        .collect();
+    starts.sort_unstable();
+
+    let is_call = |ins: &Instruction| -> bool {
+        matches!(ins.flow_control(), FlowControl::Call | FlowControl::IndirectCall)
+    };
+
+    let is_barrier = |pc: u64, ins: &Instruction| -> bool {
+        if stop_pc != 0 && pc == stop_pc {
+            return true;
+        }
+        if ins.has_lock_prefix() || ins.has_rep_prefix() || ins.has_repe_prefix() || ins.has_repne_prefix() {
+            return true;
+        }
+        match ins.flow_control() {
+            FlowControl::Call | FlowControl::IndirectCall => return !identity_mem,
+            FlowControl::Return => return !identity_mem,
+            FlowControl::IndirectBranch | FlowControl::Exception | FlowControl::Interrupt
+            | FlowControl::XbeginXabortXend => return true,
+            _ => {}
+        }
+        matches!(
+            ins.mnemonic(),
+            Mnemonic::Pushfq | Mnemonic::Pushfd | Mnemonic::Lahf | Mnemonic::Cpuid
+            | Mnemonic::Rdtsc | Mnemonic::Rdtscp | Mnemonic::Syscall | Mnemonic::Sysenter
+            | Mnemonic::Ud2 | Mnemonic::Int3 | Mnemonic::Int
+            | Mnemonic::Fcmovb | Mnemonic::Fcmovnb | Mnemonic::Fcmove | Mnemonic::Fcmovne
+            | Mnemonic::Fcmovbe | Mnemonic::Fcmovnbe | Mnemonic::Fcmovu | Mnemonic::Fcmovnu
+        )
+    };
+
+    // Collect instruction PCs & successors per basic block.
+    struct BlkInfo {
+        pcs: Vec<u64>,
+        succ: [Option<u64>; 2],
+        exits_conservatively: bool,
+        gen: u32,
+        kill: u32,
+    }
+
+    let mut blk_map: HashMap<u64, usize> = HashMap::with_capacity(starts.len());
+    for (idx, &s) in starts.iter().enumerate() {
+        blk_map.insert(s, idx);
+    }
+
+    let mut blks: Vec<BlkInfo> = Vec::with_capacity(starts.len());
+    for &start in &starts {
+        let mut pcs = Vec::new();
+        let mut pc = start;
+        let mut succ = [None, None];
+        let mut exits_conservatively = true;
+        while let Some(ins) = decoded.instructions.get(&pc) {
+            if pc != start && blk_map.contains_key(&pc) {
+                succ[0] = Some(pc);
+                exits_conservatively = false;
+                break;
+            }
+            pcs.push(pc);
+            match ins.flow_control() {
+                FlowControl::UnconditionalBranch => {
+                    let t = ins.near_branch_target();
+                    if blk_map.contains_key(&t) {
+                        succ[0] = Some(t);
+                        exits_conservatively = false;
+                    }
+                    break;
+                }
+                FlowControl::ConditionalBranch => {
+                    let t = ins.near_branch_target();
+                    let f = ins.next_ip();
+                    if blk_map.contains_key(&t) && blk_map.contains_key(&f) {
+                        succ[0] = Some(t);
+                        succ[1] = Some(f);
+                        exits_conservatively = false;
+                    }
+                    break;
+                }
+                FlowControl::Return => {
+                    exits_conservatively = !identity_mem;
+                    break;
+                }
+                FlowControl::IndirectBranch | FlowControl::Exception
+                | FlowControl::Interrupt | FlowControl::XbeginXabortXend => {
+                    exits_conservatively = true;
+                    break;
+                }
+                _ => {
+                    pc = ins.next_ip();
+                }
+            }
+        }
+        // Compute block-level gen/kill walking backwards.
+        let mut gen = 0u32;
+        let mut kill = 0u32;
+        for &ipc in pcs.iter().rev() {
+            let ins = &decoded.instructions[&ipc];
+            if is_barrier(ipc, ins) {
+                gen = ALL_ARITH_FLAGS;
+                kill = 0;
+            } else if identity_mem && is_call(ins) {
+                // Win64 ABI: arithmetic flags are caller-clobbered across CALL.
+                gen = 0;
+                kill = ALL_ARITH_FLAGS;
+            } else {
+                let k = (ins.rflags_written() | ins.rflags_cleared() | ins.rflags_set() | ins.rflags_undefined())
+                    & ALL_ARITH_FLAGS;
+                let r = ins.rflags_read() & ALL_ARITH_FLAGS;
+                gen = (gen & !k) | r;
+                kill = (kill | k) & !r;
+            }
+        }
+        blks.push(BlkInfo { pcs, succ, exits_conservatively, gen, kill });
+    }
+
+    // Fixpoint dataflow iteration (converges in 2-4 passes for typical functions).
+    let mut live_in = vec![0u32; blks.len()];
+    let mut live_out = vec![0u32; blks.len()];
+    for _ in 0..32 {
+        let mut changed = false;
+        for i in (0..blks.len()).rev() {
+            let mut out = if blks[i].exits_conservatively { ALL_ARITH_FLAGS } else { 0 };
+            for s_pc in blks[i].succ.into_iter().flatten() {
+                if let Some(&si) = blk_map.get(&s_pc) {
+                    out |= live_in[si];
+                } else {
+                    out = ALL_ARITH_FLAGS;
+                }
+            }
+            let new_in = blks[i].gen | (out & !blks[i].kill);
+            if out != live_out[i] || new_in != live_in[i] {
+                live_out[i] = out;
+                live_in[i] = new_in;
+                changed = true;
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+
+    // Per-instruction live-after mask.
+    let mut result = HashMap::with_capacity(decoded.instructions.len());
+    for (i, blk) in blks.iter().enumerate() {
+        let mut live = live_out[i];
+        for &ipc in blk.pcs.iter().rev() {
+            let ins = &decoded.instructions[&ipc];
+            result.insert(ipc, live);
+            if is_barrier(ipc, ins) {
+                live = ALL_ARITH_FLAGS;
+            } else if identity_mem && is_call(ins) {
+                live = 0;
+            } else {
+                let k = (ins.rflags_written() | ins.rflags_cleared() | ins.rflags_set() | ins.rflags_undefined())
+                    & ALL_ARITH_FLAGS;
+                let r = ins.rflags_read() & ALL_ARITH_FLAGS;
+                live = (live & !k) | r;
+            }
+        }
+    }
+    result
+}
 
 /// Relocatable compiled native machine code for a single guest function.
 /// Every external helper call is recorded as an exact 8-byte `Reloc::Abs8` slot
@@ -236,6 +610,8 @@ pub(crate) struct Lowerer<'a, 'b> {
     pub(crate) blocks: HashMap<u64, Block>,
     pub(crate) identity_mem: bool,
     pub(crate) arm_tso: bool,
+    pub(crate) cur_live_flags: u32,
+    pub(crate) usage: FunctionUsage,
     pub(crate) helper_gvs: [Option<GlobalValue>; HELPER_COUNT],
     // Cached Cranelift SigRefs for helper calls
     pub(crate) sig_load_u64: cranelift_codegen::ir::SigRef,
@@ -282,61 +658,88 @@ impl<'a, 'b> Lowerer<'a, 'b> {
     }
 
     pub(crate) fn load_state_from_cpu(&mut self) {
+        self.load_state_from_cpu_ex(self.usage.uses_flags);
+    }
+
+    pub(crate) fn load_state_from_cpu_ex(&mut self, load_flags: bool) {
         let mf = mf_trusted();
+        let used = self.usage.used_gprs;
         for i in 0..16 {
-            let v = self.b.ins().load(types::I64, mf, self.cpu, (i * 8) as i32);
-            self.b.def_var(self.regs[i], v);
+            if (used & (1u16 << i)) != 0 {
+                let v = self.b.ins().load(types::I64, mf, self.cpu, (i * 8) as i32);
+                self.b.def_var(self.regs[i], v);
+            }
         }
-        let fl = self.b.ins().load(types::I64, mf, self.cpu, 136);
-        let extract = |b: &mut FunctionBuilder, fl: Value, mask: u64| -> Value {
-            let masked = b.ins().band_imm(fl, mask as i64);
-            b.ins().icmp_imm(IntCC::NotEqual, masked, 0)
-        };
-        let v_cf = extract(self.b, fl, FLAG_CF);
-        let v_zf = extract(self.b, fl, FLAG_ZF);
-        let v_sf = extract(self.b, fl, FLAG_SF);
-        let v_of = extract(self.b, fl, FLAG_OF);
-        let v_pf = extract(self.b, fl, FLAG_PF);
-        let v_af = extract(self.b, fl, FLAG_AF);
-        let v_df = extract(self.b, fl, FLAG_DF);
-        self.b.def_var(self.cf, v_cf);
-        self.b.def_var(self.zf, v_zf);
-        self.b.def_var(self.sf, v_sf);
-        self.b.def_var(self.of, v_of);
-        self.b.def_var(self.pf, v_pf);
-        self.b.def_var(self.af, v_af);
-        self.b.def_var(self.df, v_df);
+        if load_flags && self.usage.uses_flags {
+            let fl = self.b.ins().load(types::I64, mf, self.cpu, 136);
+            let extract = |b: &mut FunctionBuilder, fl: Value, mask: u64| -> Value {
+                let masked = b.ins().band_imm(fl, mask as i64);
+                b.ins().icmp_imm(IntCC::NotEqual, masked, 0)
+            };
+            let v_cf = extract(self.b, fl, FLAG_CF);
+            let v_zf = extract(self.b, fl, FLAG_ZF);
+            let v_sf = extract(self.b, fl, FLAG_SF);
+            let v_of = extract(self.b, fl, FLAG_OF);
+            let v_pf = extract(self.b, fl, FLAG_PF);
+            let v_af = extract(self.b, fl, FLAG_AF);
+            let v_df = extract(self.b, fl, FLAG_DF);
+            self.b.def_var(self.cf, v_cf);
+            self.b.def_var(self.zf, v_zf);
+            self.b.def_var(self.sf, v_sf);
+            self.b.def_var(self.of, v_of);
+            self.b.def_var(self.pf, v_pf);
+            self.b.def_var(self.af, v_af);
+            self.b.def_var(self.df, v_df);
+        }
     }
 
     pub(crate) fn flush_state_to_cpu(&mut self) {
+        self.flush_state_to_cpu_ex(self.usage.writes_flags);
+    }
+
+    pub(crate) fn flush_state_for_call_or_ret(&mut self) {
+        let flush_flags = self.usage.writes_flags && (!self.identity_mem || self.usage.writes_df);
+        self.flush_state_to_cpu_ex(flush_flags);
+    }
+
+    pub(crate) fn flush_state_to_cpu_ex(&mut self, flush_flags: bool) {
         let mf = mf_trusted();
+        let written = self.usage.written_gprs;
         for i in 0..16 {
-            let v = self.b.use_var(self.regs[i]);
-            self.b.ins().store(mf, v, self.cpu, (i * 8) as i32);
+            if (written & (1u16 << i)) != 0 {
+                let v = self.b.use_var(self.regs[i]);
+                self.b.ins().store(mf, v, self.cpu, (i * 8) as i32);
+            }
         }
-        let mut fl = self.b.ins().iconst(types::I64, 2); // reserved bit 1 always set
-        let flags_bits = [
-            (self.cf, 0i64),
-            (self.pf, 2i64),
-            (self.af, 4i64),
-            (self.zf, 6i64),
-            (self.sf, 7i64),
-            (self.df, 10i64),
-            (self.of, 11i64),
-        ];
-        for (var, shift) in flags_bits {
-            let bit = self.b.use_var(var);
-            let ext = self.b.ins().uextend(types::I64, bit);
-            let shifted = if shift == 0 { ext } else { self.b.ins().ishl_imm(ext, shift) };
-            fl = self.b.ins().bor(fl, shifted);
+        if flush_flags {
+            let mut fl = self.b.ins().iconst(types::I64, 2); // reserved bit 1 always set
+            let flags_bits = [
+                (self.cf, 0i64),
+                (self.pf, 2i64),
+                (self.af, 4i64),
+                (self.zf, 6i64),
+                (self.sf, 7i64),
+                (self.df, 10i64),
+                (self.of, 11i64),
+            ];
+            for (var, shift) in flags_bits {
+                let bit = self.b.use_var(var);
+                let ext = self.b.ins().uextend(types::I64, bit);
+                let shifted = if shift == 0 { ext } else { self.b.ins().ishl_imm(ext, shift) };
+                fl = self.b.ins().bor(fl, shifted);
+            }
+            self.b.ins().store(mf, fl, self.cpu, 136);
+            let def = self.b.ins().iconst(types::I64, FLAG_ARITH as i64);
+            self.b.ins().store(mf, def, self.cpu, 144);
         }
-        self.b.ins().store(mf, fl, self.cpu, 136);
-        let def = self.b.ins().iconst(types::I64, FLAG_ARITH as i64);
-        self.b.ins().store(mf, def, self.cpu, 144);
     }
 
     pub(crate) fn read_gpr(&mut self, reg: Register) -> Value {
         let (idx, width, hi) = gpr_info(reg).unwrap();
+        assert!(
+            (self.usage.used_gprs & (1u16 << idx)) != 0,
+            "GPR r{idx} read without being in FunctionUsage.used_gprs"
+        );
         let full = self.b.use_var(self.regs[idx]);
         if hi {
             let sh = self.b.ins().ushr_imm(full, 8);
@@ -354,6 +757,11 @@ impl<'a, 'b> Lowerer<'a, 'b> {
 
     pub(crate) fn write_gpr(&mut self, reg: Register, val: Value) {
         let (idx, width, hi) = gpr_info(reg).unwrap();
+        assert!(
+            (self.usage.used_gprs & (1u16 << idx)) != 0
+                && (self.usage.written_gprs & (1u16 << idx)) != 0,
+            "GPR r{idx} written without being in FunctionUsage.written_gprs"
+        );
         let new_full = if hi {
             let old = self.b.use_var(self.regs[idx]);
             let cleared = self.b.ins().band_imm(old, !0xff00i64);
@@ -645,82 +1053,132 @@ impl<'a, 'b> Lowerer<'a, 'b> {
     }
 
     fn set_zsp_flags(&mut self, res: Value, width: u32) {
+        let live = self.cur_live_flags;
+        if (live & (RflagsBits::ZF | RflagsBits::SF | RflagsBits::PF)) == 0 {
+            return;
+        }
         let m = self.mask_width(res, width);
-        let z8 = self.b.ins().icmp_imm(IntCC::Equal, m, 0);
-        self.b.def_var(self.zf, z8);
-
-        let sign_shift = (width * 8 - 1) as i64;
-        let s = self.b.ins().ushr_imm(m, sign_shift);
-        let s1 = self.b.ins().band_imm(s, 1);
-        let s8 = self.b.ins().ireduce(types::I8, s1);
-        self.b.def_var(self.sf, s8);
-
-        // PF: even parity of low 8 bits
-        let lo8 = self.b.ins().ireduce(types::I8, m);
-        let pc = self.b.ins().popcnt(lo8);
-        let odd = self.b.ins().band_imm(pc, 1);
-        let even = self.b.ins().bxor_imm(odd, 1);
-        self.b.def_var(self.pf, even);
+        if (live & RflagsBits::ZF) != 0 {
+            let z8 = self.b.ins().icmp_imm(IntCC::Equal, m, 0);
+            self.b.def_var(self.zf, z8);
+        }
+        if (live & RflagsBits::SF) != 0 {
+            let sign_shift = (width * 8 - 1) as i64;
+            let s = self.b.ins().ushr_imm(m, sign_shift);
+            let s1 = self.b.ins().band_imm(s, 1);
+            let s8 = self.b.ins().ireduce(types::I8, s1);
+            self.b.def_var(self.sf, s8);
+        }
+        if (live & RflagsBits::PF) != 0 {
+            // PF: even parity of low 8 bits (only emitted when PF is actually live!)
+            let lo8 = self.b.ins().ireduce(types::I8, m);
+            let pc = self.b.ins().popcnt(lo8);
+            let odd = self.b.ins().band_imm(pc, 1);
+            let even = self.b.ins().bxor_imm(odd, 1);
+            self.b.def_var(self.pf, even);
+        }
     }
 
     fn set_logic_flags(&mut self, res: Value, width: u32) {
+        let live = self.cur_live_flags;
+        if live == 0 {
+            return;
+        }
         self.set_zsp_flags(res, width);
-        let zero = self.b.ins().iconst(types::I8, 0);
-        self.b.def_var(self.cf, zero);
-        self.b.def_var(self.of, zero);
-        self.b.def_var(self.af, zero);
+        if (live & (RflagsBits::CF | RflagsBits::OF | RflagsBits::AF)) != 0 {
+            let zero = self.b.ins().iconst(types::I8, 0);
+            if (live & RflagsBits::CF) != 0 { self.b.def_var(self.cf, zero); }
+            if (live & RflagsBits::OF) != 0 { self.b.def_var(self.of, zero); }
+            if (live & RflagsBits::AF) != 0 { self.b.def_var(self.af, zero); }
+        }
     }
 
     fn set_add_flags(&mut self, lhs: Value, rhs: Value, res: Value, width: u32, set_cf: bool) {
-        let a = self.mask_width(lhs, width);
-        let b = self.mask_width(rhs, width);
+        let live = self.cur_live_flags;
+        let need_cf = set_cf && (live & RflagsBits::CF) != 0;
+        let need_of = (live & RflagsBits::OF) != 0;
+        let need_af = (live & RflagsBits::AF) != 0;
+        let need_zsp = (live & (RflagsBits::ZF | RflagsBits::SF | RflagsBits::PF)) != 0;
+        if !need_cf && !need_of && !need_af && !need_zsp {
+            return;
+        }
         let r = self.mask_width(res, width);
-        self.set_zsp_flags(r, width);
-        if set_cf {
+        if need_zsp {
+            self.set_zsp_flags(r, width);
+        }
+        if !need_cf && !need_of && !need_af {
+            return;
+        }
+        let a = self.mask_width(lhs, width);
+        if need_cf {
             let c8 = self.b.ins().icmp(IntCC::UnsignedLessThan, r, a);
             self.b.def_var(self.cf, c8);
         }
-        // OF = ((~(a ^ b)) & (a ^ r)) >> (bits - 1)
-        let ab = self.b.ins().bxor(a, b);
-        let nab = self.b.ins().bnot(ab);
-        let ar = self.b.ins().bxor(a, r);
-        let ov = self.b.ins().band(nab, ar);
-        let ovs = self.b.ins().ushr_imm(ov, (width * 8 - 1) as i64);
-        let ov1 = self.b.ins().band_imm(ovs, 1);
-        let ov8 = self.b.ins().ireduce(types::I8, ov1);
-        self.b.def_var(self.of, ov8);
-
-        // AF = ((a ^ b ^ r) >> 4) & 1
-        let t = self.b.ins().bxor(ab, r);
-        let ts = self.b.ins().ushr_imm(t, 4);
-        let t1 = self.b.ins().band_imm(ts, 1);
-        let t8 = self.b.ins().ireduce(types::I8, t1);
-        self.b.def_var(self.af, t8);
+        if need_of || need_af {
+            let b = self.mask_width(rhs, width);
+            let ab = self.b.ins().bxor(a, b);
+            if need_of {
+                // OF = ((~(a ^ b)) & (a ^ r)) >> (bits - 1)
+                let nab = self.b.ins().bnot(ab);
+                let ar = self.b.ins().bxor(a, r);
+                let ov = self.b.ins().band(nab, ar);
+                let ovs = self.b.ins().ushr_imm(ov, (width * 8 - 1) as i64);
+                let ov1 = self.b.ins().band_imm(ovs, 1);
+                let ov8 = self.b.ins().ireduce(types::I8, ov1);
+                self.b.def_var(self.of, ov8);
+            }
+            if need_af {
+                // AF = ((a ^ b ^ r) >> 4) & 1
+                let t = self.b.ins().bxor(ab, r);
+                let ts = self.b.ins().ushr_imm(t, 4);
+                let t1 = self.b.ins().band_imm(ts, 1);
+                let t8 = self.b.ins().ireduce(types::I8, t1);
+                self.b.def_var(self.af, t8);
+            }
+        }
     }
 
     fn set_sub_flags(&mut self, lhs: Value, rhs: Value, res: Value, width: u32, set_cf: bool) {
+        let live = self.cur_live_flags;
+        let need_cf = set_cf && (live & RflagsBits::CF) != 0;
+        let need_of = (live & RflagsBits::OF) != 0;
+        let need_af = (live & RflagsBits::AF) != 0;
+        let need_zsp = (live & (RflagsBits::ZF | RflagsBits::SF | RflagsBits::PF)) != 0;
+        if !need_cf && !need_of && !need_af && !need_zsp {
+            return;
+        }
+        let r = self.mask_width(res, width);
+        if need_zsp {
+            self.set_zsp_flags(r, width);
+        }
+        if !need_cf && !need_of && !need_af {
+            return;
+        }
         let a = self.mask_width(lhs, width);
         let b = self.mask_width(rhs, width);
-        let r = self.mask_width(res, width);
-        self.set_zsp_flags(r, width);
-        if set_cf {
+        if need_cf {
             let c8 = self.b.ins().icmp(IntCC::UnsignedLessThan, a, b);
             self.b.def_var(self.cf, c8);
         }
-        // OF = ((a ^ b) & (a ^ r)) >> (bits - 1)
-        let ab = self.b.ins().bxor(a, b);
-        let ar = self.b.ins().bxor(a, r);
-        let ov = self.b.ins().band(ab, ar);
-        let ovs = self.b.ins().ushr_imm(ov, (width * 8 - 1) as i64);
-        let ov1 = self.b.ins().band_imm(ovs, 1);
-        let ov8 = self.b.ins().ireduce(types::I8, ov1);
-        self.b.def_var(self.of, ov8);
-
-        let t = self.b.ins().bxor(ab, r);
-        let ts = self.b.ins().ushr_imm(t, 4);
-        let t1 = self.b.ins().band_imm(ts, 1);
-        let t8 = self.b.ins().ireduce(types::I8, t1);
-        self.b.def_var(self.af, t8);
+        if need_of || need_af {
+            let ab = self.b.ins().bxor(a, b);
+            if need_of {
+                // OF = ((a ^ b) & (a ^ r)) >> (bits - 1)
+                let ar = self.b.ins().bxor(a, r);
+                let ov = self.b.ins().band(ab, ar);
+                let ovs = self.b.ins().ushr_imm(ov, (width * 8 - 1) as i64);
+                let ov1 = self.b.ins().band_imm(ovs, 1);
+                let ov8 = self.b.ins().ireduce(types::I8, ov1);
+                self.b.def_var(self.of, ov8);
+            }
+            if need_af {
+                let t = self.b.ins().bxor(ab, r);
+                let ts = self.b.ins().ushr_imm(t, 4);
+                let t1 = self.b.ins().band_imm(ts, 1);
+                let t8 = self.b.ins().ireduce(types::I8, t1);
+                self.b.def_var(self.af, t8);
+            }
+        }
     }
 
     /// Evaluate an x86 condition code (0..15) returning I8 (0 or 1).
@@ -772,15 +1230,21 @@ impl<'a, 'b> Lowerer<'a, 'b> {
 
     pub(crate) fn emit_tail(&mut self, target: Value) {
         self.flush_state_to_cpu();
-        let id = if self.identity_mem { HelperId::TailNtGuest } else { HelperId::TailGuest };
-        let fn_addr = self.helper_ptr(id);
+        if self.identity_mem {
+            // Fast inline tail return: c->rip = target; return SE_TAIL_PENDING (0 helper call, 0 reloc!).
+            self.b.ins().store(mf_trusted(), target, self.cpu, 128);
+            let rc = self.b.ins().iconst(types::I32, SE_TAIL_PENDING as i64);
+            self.b.ins().return_(&[rc]);
+            return;
+        }
+        let fn_addr = self.helper_ptr(HelperId::TailGuest);
         let call = self.b.ins().call_indirect(self.sig_tail_guest, fn_addr, &[self.cpu, target]);
         let rc = self.b.inst_results(call)[0];
         self.b.ins().return_(&[rc]);
     }
 
     pub(crate) fn emit_call(&mut self, target: Value, resume_pc: u64) {
-        self.flush_state_to_cpu();
+        self.flush_state_for_call_or_ret();
         let id = if self.identity_mem { HelperId::CallNtGuest } else { HelperId::CallGuest };
         let fn_addr = self.helper_ptr(id);
         let res = self.b.ins().iconst(types::I64, resume_pc as i64);
@@ -795,7 +1259,8 @@ impl<'a, 'b> Lowerer<'a, 'b> {
         self.b.seal_block(err_blk);
         self.b.switch_to_block(ok_blk);
         self.b.seal_block(ok_blk);
-        self.load_state_from_cpu();
+        let reload_flags = !self.identity_mem || self.cur_live_flags != 0 || self.usage.writes_df;
+        self.load_state_from_cpu_ex(reload_flags);
     }
 
     pub(crate) fn emit_poll_backedge(&mut self) {
@@ -1367,38 +1832,53 @@ impl<'a, 'b> Lowerer<'a, 'b> {
                 };
                 self.write_op(ins, 0, res, w);
                 if matches!(m, Mnemonic::Shl | Mnemonic::Sal | Mnemonic::Shr | Mnemonic::Sar) {
-                    let nz = self.b.ins().icmp_imm(IntCC::NotEqual, cnt, 0);
-                    let old_zf = self.b.use_var(self.zf);
-                    let old_sf = self.b.use_var(self.sf);
-                    let old_pf = self.b.use_var(self.pf);
-                    let old_cf = self.b.use_var(self.cf);
-                    self.set_zsp_flags(res, w);
-                    let new_zf = self.b.use_var(self.zf);
-                    let new_sf = self.b.use_var(self.sf);
-                    let new_pf = self.b.use_var(self.pf);
-                    let c_val = match m {
-                        Mnemonic::Shl | Mnemonic::Sal => {
-                            let bits = self.b.ins().iconst(types::I64, (w * 8) as i64);
-                            let sh = self.b.ins().isub(bits, cnt);
-                            let t = self.b.ins().ushr(a, sh);
-                            let b1 = self.b.ins().band_imm(t, 1);
-                            self.b.ins().ireduce(types::I8, b1)
+                    let live = self.cur_live_flags;
+                    if (live & (RflagsBits::ZF | RflagsBits::SF | RflagsBits::PF | RflagsBits::CF)) != 0 {
+                        let nz = self.b.ins().icmp_imm(IntCC::NotEqual, cnt, 0);
+                        let need_zf = (live & RflagsBits::ZF) != 0;
+                        let need_sf = (live & RflagsBits::SF) != 0;
+                        let need_pf = (live & RflagsBits::PF) != 0;
+                        let need_cf = (live & RflagsBits::CF) != 0;
+                        let old_zf = if need_zf { Some(self.b.use_var(self.zf)) } else { None };
+                        let old_sf = if need_sf { Some(self.b.use_var(self.sf)) } else { None };
+                        let old_pf = if need_pf { Some(self.b.use_var(self.pf)) } else { None };
+                        let old_cf = if need_cf { Some(self.b.use_var(self.cf)) } else { None };
+                        self.set_zsp_flags(res, w);
+                        if let Some(oz) = old_zf {
+                            let new_zf = self.b.use_var(self.zf);
+                            let zf = self.b.ins().select(nz, new_zf, oz);
+                            self.b.def_var(self.zf, zf);
                         }
-                        _ => {
-                            let sh = self.b.ins().iadd_imm(cnt, -1);
-                            let t = self.b.ins().ushr(a, sh);
-                            let b1 = self.b.ins().band_imm(t, 1);
-                            self.b.ins().ireduce(types::I8, b1)
+                        if let Some(os) = old_sf {
+                            let new_sf = self.b.use_var(self.sf);
+                            let sf = self.b.ins().select(nz, new_sf, os);
+                            self.b.def_var(self.sf, sf);
                         }
-                    };
-                    let zf = self.b.ins().select(nz, new_zf, old_zf);
-                    let sf = self.b.ins().select(nz, new_sf, old_sf);
-                    let pf = self.b.ins().select(nz, new_pf, old_pf);
-                    let cf = self.b.ins().select(nz, c_val, old_cf);
-                    self.b.def_var(self.zf, zf);
-                    self.b.def_var(self.sf, sf);
-                    self.b.def_var(self.pf, pf);
-                    self.b.def_var(self.cf, cf);
+                        if let Some(op) = old_pf {
+                            let new_pf = self.b.use_var(self.pf);
+                            let pf = self.b.ins().select(nz, new_pf, op);
+                            self.b.def_var(self.pf, pf);
+                        }
+                        if let Some(oc) = old_cf {
+                            let c_val = match m {
+                                Mnemonic::Shl | Mnemonic::Sal => {
+                                    let bits = self.b.ins().iconst(types::I64, (w * 8) as i64);
+                                    let sh = self.b.ins().isub(bits, cnt);
+                                    let t = self.b.ins().ushr(a, sh);
+                                    let b1 = self.b.ins().band_imm(t, 1);
+                                    self.b.ins().ireduce(types::I8, b1)
+                                }
+                                _ => {
+                                    let sh = self.b.ins().iadd_imm(cnt, -1);
+                                    let t = self.b.ins().ushr(a, sh);
+                                    let b1 = self.b.ins().band_imm(t, 1);
+                                    self.b.ins().ireduce(types::I8, b1)
+                                }
+                            };
+                            let cf = self.b.ins().select(nz, c_val, oc);
+                            self.b.def_var(self.cf, cf);
+                        }
+                    }
                 }
                 return Ok(false);
             }
@@ -1419,10 +1899,12 @@ impl<'a, 'b> Lowerer<'a, 'b> {
                 let a = self.read_op(ins, 0, w);
                 let bit_raw = self.read_op(ins, 1, w);
                 let bit = self.b.ins().band_imm(bit_raw, (w * 8 - 1) as i64);
-                let sh = self.b.ins().ushr(a, bit);
-                let cf1 = self.b.ins().band_imm(sh, 1);
-                let cf8 = self.b.ins().ireduce(types::I8, cf1);
-                self.b.def_var(self.cf, cf8);
+                if (self.cur_live_flags & RflagsBits::CF) != 0 {
+                    let sh = self.b.ins().ushr(a, bit);
+                    let cf1 = self.b.ins().band_imm(sh, 1);
+                    let cf8 = self.b.ins().ireduce(types::I8, cf1);
+                    self.b.def_var(self.cf, cf8);
+                }
                 if m != Mnemonic::Bt {
                     let one = self.b.ins().iconst(types::I64, 1);
                     let mask = self.b.ins().ishl(one, bit);
@@ -1442,7 +1924,9 @@ impl<'a, 'b> Lowerer<'a, 'b> {
                 let v_raw = self.read_op(ins, 1, w);
                 let v = self.mask_width(v_raw, w);
                 let is_z = self.b.ins().icmp_imm(IntCC::Equal, v, 0);
-                self.b.def_var(self.zf, is_z);
+                if (self.cur_live_flags & RflagsBits::ZF) != 0 {
+                    self.b.def_var(self.zf, is_z);
+                }
                 let res = match m {
                     Mnemonic::Bsf | Mnemonic::Tzcnt => {
                         if w == 4 {
@@ -1573,7 +2057,7 @@ impl<'a, 'b> Lowerer<'a, 'b> {
                 let pop_extra = if ins.op_count() == 1 { ins.immediate16() as i64 } else { 0 };
                 let nrsp = self.b.ins().iadd_imm(rsp, 8 + pop_extra);
                 self.b.def_var(self.regs[4], nrsp);
-                self.flush_state_to_cpu();
+                self.flush_state_for_call_or_ret();
                 self.b.ins().store(mf_trusted(), ra, self.cpu, 128);
                 let ok = self.b.ins().iconst(types::I32, SE_OK as i64);
                 self.b.ins().return_(&[ok]);
@@ -1862,19 +2346,29 @@ impl<'a, 'b> Lowerer<'a, 'b> {
                         self.b.ins().bitcast(types::F32, MachMemFlags::new(), r32)
                     }
                 };
-                let unord = self.b.ins().fcmp(FloatCC::Unordered, a, b_val);
-                let eq = self.b.ins().fcmp(FloatCC::Equal, a, b_val);
-                let lt = self.b.ins().fcmp(FloatCC::LessThan, a, b_val);
-                let zf8 = self.b.ins().bor(eq, unord);
-                let cf8 = self.b.ins().bor(lt, unord);
-                let pf8 = unord;
-                let zero = self.b.ins().iconst(types::I8, 0);
-                self.b.def_var(self.zf, zf8);
-                self.b.def_var(self.cf, cf8);
-                self.b.def_var(self.pf, pf8);
-                self.b.def_var(self.sf, zero);
-                self.b.def_var(self.of, zero);
-                self.b.def_var(self.af, zero);
+                let live = self.cur_live_flags;
+                if live != 0 {
+                    let unord = self.b.ins().fcmp(FloatCC::Unordered, a, b_val);
+                    if (live & RflagsBits::ZF) != 0 {
+                        let eq = self.b.ins().fcmp(FloatCC::Equal, a, b_val);
+                        let zf8 = self.b.ins().bor(eq, unord);
+                        self.b.def_var(self.zf, zf8);
+                    }
+                    if (live & RflagsBits::CF) != 0 {
+                        let lt = self.b.ins().fcmp(FloatCC::LessThan, a, b_val);
+                        let cf8 = self.b.ins().bor(lt, unord);
+                        self.b.def_var(self.cf, cf8);
+                    }
+                    if (live & RflagsBits::PF) != 0 {
+                        self.b.def_var(self.pf, unord);
+                    }
+                    if (live & (RflagsBits::SF | RflagsBits::OF | RflagsBits::AF)) != 0 {
+                        let zero = self.b.ins().iconst(types::I8, 0);
+                        if (live & RflagsBits::SF) != 0 { self.b.def_var(self.sf, zero); }
+                        if (live & RflagsBits::OF) != 0 { self.b.def_var(self.of, zero); }
+                        if (live & RflagsBits::AF) != 0 { self.b.def_var(self.af, zero); }
+                    }
+                }
                 return Ok(false);
             }
 
@@ -2389,6 +2883,13 @@ impl<'a, 'b> Lowerer<'a, 'b> {
 
             Mnemonic::Rdtsc => {
                 let s = self.b.ins().load(types::I64, mf_trusted(), self.cpu, 424);
+                let s = if self.identity_mem {
+                    let ns = self.b.ins().iadd_imm(s, 1);
+                    self.b.ins().store(mf_trusted(), ns, self.cpu, 424);
+                    ns
+                } else {
+                    s
+                };
                 let lo = self.b.ins().band_imm(s, 0xffff_ffff);
                 let hi = self.b.ins().ushr_imm(s, 32);
                 self.b.def_var(self.regs[0], lo);
@@ -2608,7 +3109,10 @@ pub fn compile_function_for_isa(
     identity_mem: bool,
     isa: &dyn cranelift_codegen::isa::TargetIsa,
 ) -> Result<CompiledCode, String> {
-    let arm_tso = matches!(isa.triple().architecture, target_lexicon::Architecture::Aarch64(_));
+    let arm_tso = matches!(isa.triple().architecture, target_lexicon::Architecture::Aarch64(_))
+        && strict_arm_tso_enabled();
+    let live_flags = compute_live_flags(decoded, stop_pc, identity_mem);
+    let usage = compute_function_usage(decoded, &live_flags);
     let cc = CallConv::triple_default(isa.triple());
 
     let mut sig = Signature::new(cc);
@@ -2686,6 +3190,8 @@ pub fn compile_function_for_isa(
             blocks,
             identity_mem,
             arm_tso,
+            cur_live_flags: ALL_ARITH_FLAGS,
+            usage,
             helper_gvs: [None; HELPER_COUNT],
             sig_load_u64,
             sig_store_u64,
@@ -2726,7 +3232,7 @@ pub fn compile_function_for_isa(
                 if pc != start_pc && lower.blocks.contains_key(&pc) {
                     // Fallthrough into next basic block
                     let next_blk = lower.blocks[&pc];
-                    if steps_in_blk > 0 {
+                    if !identity_mem && steps_in_blk > 0 {
                         let s = lower.b.ins().load(types::I64, mf_trusted(), lower.cpu, 424);
                         let ns = lower.b.ins().iadd_imm(s, steps_in_blk as i64);
                         lower.b.ins().store(mf_trusted(), ns, lower.cpu, 424);
@@ -2736,6 +3242,7 @@ pub fn compile_function_for_isa(
                     break;
                 }
                 steps_in_blk += 1;
+                lower.cur_live_flags = live_flags.get(&pc).copied().unwrap_or(ALL_ARITH_FLAGS);
                 let ended = lower.lower_insn(ins, stop_pc)?;
                 if ended {
                     terminated = true;
