@@ -109,17 +109,34 @@ impl CodeTable {
 }
 
 struct Slab {
-    base: *mut u8,
+    /// Executable base address (always PROT_READ | PROT_EXEC for published pages).
+    rx_base: *mut u8,
+    /// Optional separate writable alias (dual-mapped memfd, always PROT_READ | PROT_WRITE).
+    /// When null, this slab uses monotone one-way RW -> RX transitions (never RX -> RW!).
+    rw_base: *mut u8,
     len: usize,
     used: usize,
+    /// For one-way RW -> RX slabs: [0 .. rx_end) is permanently RX and NEVER flipped back to RW.
+    /// Pages [rx_end .. len) remain RW until published.
+    rx_end: usize,
 }
 unsafe impl Send for Slab {}
 
-/// Strict W^X arena: switches current slab RW -> copy -> RX + icache flush.
-/// Never maps a page PROT_WRITE|PROT_EXEC simultaneously (Android SELinux safe).
+/// Strict W^X thread-safe code arena (Android 10-16 SELinux & 4K/16K page safe).
+///
+/// Never maps any page `PROT_WRITE | PROT_EXEC` simultaneously, and **never** flips an
+/// already-published `PROT_EXEC` page back to `PROT_WRITE` (preventing concurrent
+/// `SIGSEGV / SEGV_ACCERR` on multi-threaded ARM64 execution):
+///   1. Primary: dual-mapped anonymous `memfd_create` (`rx_base` RX + `rw_base` RW) —
+///      16-byte dense packing, zero `mprotect` calls after slab creation.
+///   2. Automatic fallback (when SELinux blocks `PROT_EXEC` on `memfd`): monotone
+///      one-way `RW -> RX` anonymous slabs where `emit()` always starts on a fresh
+///      untouched RW page (`rx_end`) and `emit_batch()` packs disk-cache reloads
+///      densely into one single `RW -> RX` flip per slab.
 pub struct WxArena {
     slabs: Mutex<Vec<Slab>>,
     page_size: usize,
+    use_memfd: std::sync::atomic::AtomicBool,
 }
 
 impl WxArena {
@@ -129,16 +146,81 @@ impl WxArena {
         Self {
             slabs: Mutex::new(Vec::new()),
             page_size,
+            use_memfd: std::sync::atomic::AtomicBool::new(true),
+        }
+    }
+
+    fn try_alloc_memfd_slab(&self, size: usize) -> Option<Slab> {
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        unsafe {
+            let name = b"se64jit\0";
+            let fd = libc::syscall(
+                libc::SYS_memfd_create,
+                name.as_ptr() as *const libc::c_char,
+                libc::MFD_CLOEXEC as libc::c_uint,
+            ) as libc::c_int;
+            if fd < 0 {
+                return None;
+            }
+            if libc::ftruncate(fd, size as libc::off_t) != 0 {
+                libc::close(fd);
+                return None;
+            }
+            let rx = libc::mmap(
+                ptr::null_mut(),
+                size,
+                libc::PROT_READ | libc::PROT_EXEC,
+                libc::MAP_SHARED,
+                fd,
+                0,
+            );
+            if rx == libc::MAP_FAILED {
+                libc::close(fd);
+                return None;
+            }
+            let rw = libc::mmap(
+                ptr::null_mut(),
+                size,
+                libc::PROT_READ | libc::PROT_WRITE,
+                libc::MAP_SHARED,
+                fd,
+                0,
+            );
+            libc::close(fd);
+            if rw == libc::MAP_FAILED {
+                libc::munmap(rx, size);
+                return None;
+            }
+            return Some(Slab {
+                rx_base: rx as *mut u8,
+                rw_base: rw as *mut u8,
+                len: size,
+                used: 0,
+                rx_end: size,
+            });
+        }
+        #[cfg(not(any(target_os = "linux", target_os = "android")))]
+        {
+            let _ = size;
+            None
         }
     }
 
     fn alloc_slab(&self, min_size: usize) -> Result<Slab, String> {
         let size = (min_size.max(CHUNK_SIZE) + self.page_size - 1) & !(self.page_size - 1);
+        if self.use_memfd.load(Ordering::Relaxed) {
+            if let Some(slab) = self.try_alloc_memfd_slab(size) {
+                return Ok(slab);
+            }
+            // SELinux or kernel rejected memfd RX; stick to monotone one-way RW->RX slabs.
+            self.use_memfd.store(false, Ordering::Relaxed);
+            eprintln!("se64_jit arena: memfd dual-map unavailable, using monotone one-way RW->RX slabs");
+        }
         let p = unsafe {
             libc::mmap(
                 ptr::null_mut(),
                 size,
-                libc::PROT_READ | libc::PROT_EXEC,
+                libc::PROT_READ | libc::PROT_WRITE,
                 libc::MAP_PRIVATE | libc::MAP_ANONYMOUS,
                 -1,
                 0,
@@ -148,13 +230,16 @@ impl WxArena {
             return Err(format!("mmap W^X slab failed (size={size})"));
         }
         Ok(Slab {
-            base: p as *mut u8,
+            rx_base: p as *mut u8,
+            rw_base: ptr::null_mut(),
             len: size,
             used: 0,
+            rx_end: 0,
         })
     }
 
     /// Emit machine code bytes aligned to 16 bytes into an executable W^X page.
+    /// Safe to call concurrently while other threads execute previously emitted code.
     pub fn emit(&self, code: &[u8]) -> Result<*const u8, String> {
         if code.is_empty() {
             return Err("empty machine code".into());
@@ -163,61 +248,169 @@ impl WxArena {
         let need = (code.len() + 15) & !15;
         let has_room = slabs
             .last()
-            .map(|s| s.used + need <= s.len)
+            .map(|s| {
+                if !s.rw_base.is_null() {
+                    s.used + need <= s.len
+                } else {
+                    // Always start on an untouched RW page (>= rx_end) so we NEVER
+                    // flip an already-executing RX page back to RW.
+                    let start = s.rx_end;
+                    start + need <= s.len
+                }
+            })
             .unwrap_or(false);
         if !has_room {
             let slab = self.alloc_slab(need)?;
             slabs.push(slab);
         }
         let slab = slabs.last_mut().unwrap();
-        let start_off = slab.used;
-        let end_off = start_off + need;
-        let page_start = start_off & !(self.page_size - 1);
-        let page_end = (end_off + self.page_size - 1) & !(self.page_size - 1);
-        let prot_ptr = unsafe { slab.base.add(page_start) };
-        let prot_len = page_end - page_start;
 
-        // W^X transition: RX -> RW -> copy -> RX -> clear icache.
-        if unsafe { libc::mprotect(prot_ptr as *mut _, prot_len, libc::PROT_READ | libc::PROT_WRITE) } != 0 {
-            return Err("mprotect RW failed".into());
+        if !slab.rw_base.is_null() {
+            // Dual-mapped memfd fast-path: write via RW alias, execute via RX alias, 0 mprotect.
+            let start_off = slab.used;
+            let dst_rw = unsafe { slab.rw_base.add(start_off) };
+            let dst_rx = unsafe { slab.rx_base.add(start_off) };
+            unsafe {
+                ptr::copy_nonoverlapping(code.as_ptr(), dst_rw, code.len());
+                if need > code.len() {
+                    ptr::write_bytes(dst_rw.add(code.len()), 0, need - code.len());
+                }
+            }
+            clear_icache_dual(dst_rw, dst_rx, code.len());
+            slab.used = start_off + need;
+            Ok(dst_rx)
+        } else {
+            // Monotone one-way RW -> RX path: [0..rx_end) is never modified again.
+            let start_off = slab.rx_end;
+            let end_off = start_off + need;
+            let new_rx_end = (end_off + self.page_size - 1) & !(self.page_size - 1);
+            let dst = unsafe { slab.rx_base.add(start_off) };
+            unsafe {
+                ptr::copy_nonoverlapping(code.as_ptr(), dst, code.len());
+                if need > code.len() {
+                    ptr::write_bytes(dst.add(code.len()), 0, need - code.len());
+                }
+            }
+            if unsafe {
+                libc::mprotect(
+                    dst as *mut _,
+                    new_rx_end - start_off,
+                    libc::PROT_READ | libc::PROT_EXEC,
+                )
+            } != 0
+            {
+                return Err("mprotect RX failed".into());
+            }
+            clear_icache_dual(dst, dst, code.len());
+            slab.rx_end = new_rx_end;
+            slab.used = new_rx_end;
+            Ok(dst)
         }
-        let dst = unsafe { slab.base.add(start_off) };
-        unsafe {
-            ptr::copy_nonoverlapping(code.as_ptr(), dst, code.len());
-            // Pad remaining alignment bytes with safe traps/nops
-            if need > code.len() {
-                ptr::write_bytes(dst.add(code.len()), 0, need - code.len());
+    }
+
+    /// Emit a batch of machine code blobs densely packed at 16-byte alignment.
+    /// Used on warm-boot disk-cache preload so even fallback monotone slabs pack
+    /// thousands of functions tightly into one `RW -> RX` `mprotect` per 4 MiB slab.
+    pub fn emit_batch(&self, items: &[&[u8]]) -> Result<Vec<*const u8>, String> {
+        if items.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut slabs = self.slabs.lock().unwrap();
+        let mut out = Vec::with_capacity(items.len());
+
+        // Track pending RW region on current fallback slab so we seal it in one mprotect.
+        let seal_fallback = |slab: &mut Slab, page_size: usize| -> Result<(), String> {
+            if !slab.rw_base.is_null() || slab.used <= slab.rx_end {
+                return Ok(());
+            }
+            let start_off = slab.rx_end;
+            let new_rx_end = (slab.used + page_size - 1) & !(page_size - 1);
+            let dst = unsafe { slab.rx_base.add(start_off) };
+            if unsafe {
+                libc::mprotect(
+                    dst as *mut _,
+                    new_rx_end - start_off,
+                    libc::PROT_READ | libc::PROT_EXEC,
+                )
+            } != 0
+            {
+                return Err("mprotect RX batch failed".into());
+            }
+            clear_icache_dual(dst, dst, slab.used - start_off);
+            slab.rx_end = new_rx_end;
+            slab.used = new_rx_end;
+            Ok(())
+        };
+
+        for code in items {
+            if code.is_empty() {
+                return Err("empty machine code".into());
+            }
+            let need = (code.len() + 15) & !15;
+            let fits = slabs.last().map(|s| s.used + need <= s.len).unwrap_or(false);
+            if !fits {
+                if let Some(prev) = slabs.last_mut() {
+                    seal_fallback(prev, self.page_size)?;
+                }
+                let slab = self.alloc_slab(need)?;
+                slabs.push(slab);
+            }
+            let slab = slabs.last_mut().unwrap();
+            let start_off = slab.used;
+            if !slab.rw_base.is_null() {
+                let dst_rw = unsafe { slab.rw_base.add(start_off) };
+                let dst_rx = unsafe { slab.rx_base.add(start_off) };
+                unsafe {
+                    ptr::copy_nonoverlapping(code.as_ptr(), dst_rw, code.len());
+                    if need > code.len() {
+                        ptr::write_bytes(dst_rw.add(code.len()), 0, need - code.len());
+                    }
+                }
+                clear_icache_dual(dst_rw, dst_rx, code.len());
+                slab.used = start_off + need;
+                out.push(dst_rx as *const u8);
+            } else {
+                let dst = unsafe { slab.rx_base.add(start_off) };
+                unsafe {
+                    ptr::copy_nonoverlapping(code.as_ptr(), dst, code.len());
+                    if need > code.len() {
+                        ptr::write_bytes(dst.add(code.len()), 0, need - code.len());
+                    }
+                }
+                slab.used = start_off + need;
+                out.push(dst as *const u8);
             }
         }
-        if unsafe { libc::mprotect(prot_ptr as *mut _, prot_len, libc::PROT_READ | libc::PROT_EXEC) } != 0 {
-            return Err("mprotect RX failed".into());
+
+        if let Some(last) = slabs.last_mut() {
+            seal_fallback(last, self.page_size)?;
         }
-        clear_icache(dst, code.len());
-        slab.used = end_off;
-        Ok(dst)
+        Ok(out)
     }
 }
 
 #[inline]
-fn clear_icache(start: *const u8, len: usize) {
+fn clear_icache_dual(rw_start: *const u8, rx_start: *const u8, len: usize) {
     #[cfg(target_arch = "aarch64")]
     unsafe {
-        // Explicit ARMv8 D-cache clean to PoU + I-cache invalidate to PoU.
+        // Explicit ARMv8 D-cache clean to PoU (on RW alias) + I-cache invalidate to PoU (on RX alias).
         // Works on all Android ARM64 kernels without needing libgcc __clear_cache.
         let mut ctr: u64;
         core::arch::asm!("mrs {}, ctr_el0", out(reg) ctr, options(nomem, nostack, preserves_flags));
         let dline = 4usize << ((ctr >> 16) & 0xf);
         let iline = 4usize << (ctr & 0xf);
-        let s = start as usize;
-        let e = s + len;
-        let mut p = s & !(dline - 1);
-        while p < e {
+        let ds = rw_start as usize;
+        let de = ds + len;
+        let mut p = ds & !(dline - 1);
+        while p < de {
             core::arch::asm!("dc cvau, {}", in(reg) p, options(nostack, preserves_flags));
             p += dline;
         }
         core::arch::asm!("dsb ish", options(nostack, preserves_flags));
-        let mut q = s & !(iline - 1);
-        while q < e {
+        let is = rx_start as usize;
+        let ie = is + len;
+        let mut q = is & !(iline - 1);
+        while q < ie {
             core::arch::asm!("ic ivau, {}", in(reg) q, options(nostack, preserves_flags));
             q += iline;
         }
@@ -225,6 +418,43 @@ fn clear_icache(start: *const u8, len: usize) {
     }
     #[cfg(not(target_arch = "aarch64"))]
     {
-        let _ = (start, len);
+        let _ = (rw_start, rx_start, len);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::Arc;
+
+    #[test]
+    fn concurrent_emit_and_execute_no_wx_race() {
+        let arena = Arc::new(WxArena::new());
+        // Tiny `ret` instruction on x86_64 (0xC3) or aarch64 (0xD65F03C0)
+        #[cfg(target_arch = "x86_64")]
+        let stub: &[u8] = &[0xC3];
+        #[cfg(target_arch = "aarch64")]
+        let stub: &[u8] = &[0xC0, 0x03, 0x5F, 0xD6];
+
+        let first = arena.emit(stub).expect("emit first") as usize;
+        let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let stop_r = stop.clone();
+        let reader = std::thread::spawn(move || {
+            let f: extern "C" fn() = unsafe { core::mem::transmute(first) };
+            let mut n = 0u64;
+            while !stop_r.load(Ordering::Relaxed) {
+                f();
+                n += 1;
+            }
+            n
+        });
+
+        for _ in 0..512 {
+            let p = arena.emit(stub).expect("emit concurrent");
+            let f: extern "C" fn() = unsafe { core::mem::transmute(p) };
+            f();
+        }
+        stop.store(true, Ordering::Relaxed);
+        assert!(reader.join().unwrap() > 0);
     }
 }

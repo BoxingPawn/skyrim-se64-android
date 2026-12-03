@@ -85,6 +85,7 @@ impl DiskCache {
                 header_ok = true;
                 valid_len = 24;
                 let mut rec_hdr = [0u8; 24];
+                let mut pending: Vec<(u64, u32, Vec<u8>)> = Vec::new();
                 while f.read_exact(&mut rec_hdr).is_ok() {
                     let rmagic = u32::from_le_bytes(rec_hdr[0..4].try_into().unwrap());
                     if rmagic != RECORD_MAGIC {
@@ -114,22 +115,24 @@ impl DiskCache {
                     if patch_relocs(&mut code_buf, &relocs).is_err() {
                         break;
                     }
-                    let Ok(ptr) = arena.emit(&code_buf) else {
-                        break;
-                    };
-                    let func: SeNtFn64 = unsafe { core::mem::transmute(ptr) };
-                    if (flags & FLAG_PREFIX) != 0 {
-                        prefix_table.insert(va, func);
-                    } else if (flags & FLAG_ORIG) != 0 {
-                        orig_table.insert(va, func);
-                    } else {
-                        // Do not overwrite already-installed verified Clang -O2 hot kernels.
-                        if nt_table.get(va).is_none() {
-                            nt_table.insert(va, func);
+                    pending.push((va, flags, code_buf));
+                    valid_len += 24 + (reloc_count as u64) * 8 + (code_len as u64);
+                }
+                if !pending.is_empty() {
+                    let slices: Vec<&[u8]> = pending.iter().map(|(_, _, b)| b.as_slice()).collect();
+                    if let Ok(ptrs) = arena.emit_batch(&slices) {
+                        for ((va, flags, _), ptr) in pending.into_iter().zip(ptrs.into_iter()) {
+                            let func: SeNtFn64 = unsafe { core::mem::transmute(ptr) };
+                            if (flags & FLAG_PREFIX) != 0 {
+                                prefix_table.insert(va, func);
+                            } else if (flags & FLAG_ORIG) != 0 {
+                                orig_table.insert(va, func);
+                            } else if nt_table.get(va).is_none() {
+                                nt_table.insert(va, func);
+                            }
+                            loaded += 1;
                         }
                     }
-                    loaded += 1;
-                    valid_len += 24 + (reloc_count as u64) * 8 + (code_len as u64);
                 }
             }
         }
