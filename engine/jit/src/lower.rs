@@ -556,6 +556,31 @@ fn host_isa() -> &'static dyn cranelift_codegen::isa::TargetIsa {
     .as_ref()
 }
 
+/// Fast unoptimized ISA (`opt_level = "none"`) used exclusively for one-shot cold-prefix
+/// C++ static initializers (`identity_mem = false`), cutting first-launch compile time
+/// without affecting any gameplay/NT function (`identity_mem = true` still uses `speed`).
+fn host_isa_prefix_fast() -> &'static dyn cranelift_codegen::isa::TargetIsa {
+    static ISA: OnceLock<std::sync::Arc<dyn cranelift_codegen::isa::TargetIsa>> = OnceLock::new();
+    ISA.get_or_init(|| {
+        let mut fb = settings::builder();
+        fb.set("opt_level", "none").unwrap();
+        fb.set("is_pic", "false").unwrap();
+        #[allow(unused_mut)]
+        let mut isa_builder = cranelift_codegen::isa::lookup(target_lexicon::Triple::host())
+            .expect("unsupported host arch");
+        #[cfg(target_arch = "x86_64")]
+        {
+            let _ = isa_builder.enable("has_sse41");
+            let _ = isa_builder.enable("has_popcnt");
+        }
+        let flags = settings::Flags::new(fb);
+        isa_builder
+            .finish(flags)
+            .expect("failed to build fast-prefix host TargetIsa")
+    })
+    .as_ref()
+}
+
 #[inline]
 pub(crate) fn mf_trusted() -> MachMemFlags {
     MachMemFlags::trusted()
@@ -3066,7 +3091,17 @@ pub fn compile_function(
     stop_pc: u64,
     identity_mem: bool,
 ) -> Result<CompiledCode, String> {
-    compile_function_for_isa(decoded, stop_pc, identity_mem, host_isa())
+    let isa = if identity_mem {
+        host_isa()
+    } else {
+        host_isa_prefix_fast()
+    };
+    compile_function_for_isa(decoded, stop_pc, identity_mem, isa)
+}
+
+thread_local! {
+    static TL_CLIF_CTX: std::cell::RefCell<(Context, FunctionBuilderContext)> =
+        std::cell::RefCell::new((Context::new(), FunctionBuilderContext::new()));
 }
 
 /// Compile a decoded x86-64 function for an explicit Cranelift `TargetIsa` (e.g. `aarch64-linux-android`).
@@ -3086,13 +3121,15 @@ pub fn compile_function_for_isa(
     sig.params.push(AbiParam::new(types::I64)); // SeCpu *
     sig.returns.push(AbiParam::new(types::I32)); // int rc
 
-    let mut ctx = Context::new();
-    ctx.func.name = UserFuncName::user(0, decoded.entry as u32);
-    ctx.func.signature = sig;
+    TL_CLIF_CTX.with(|cell| {
+        let (ctx, fb_ctx) = &mut *cell.borrow_mut();
+        ctx.clear();
+        // FunctionBuilder::new() clears and reuses fb_ctx's internal allocations.
+        ctx.func.name = UserFuncName::user(0, decoded.entry as u32);
+        ctx.func.signature = sig;
 
-    let mut fb_ctx = FunctionBuilderContext::new();
-    {
-        let mut b = FunctionBuilder::new(&mut ctx.func, &mut fb_ctx);
+        {
+            let mut b = FunctionBuilder::new(&mut ctx.func, fb_ctx);
 
         let entry_blk = b.create_block();
         b.append_block_params_for_function_params(entry_blk);
@@ -3258,10 +3295,11 @@ pub fn compile_function_for_isa(
         (compiled.code_buffer().to_vec(), raw_relocs)
     };
 
-    let relocs: Vec<(u32, u16)> = raw_relocs
-        .into_iter()
-        .map(|(off, uref)| (off, ctx.func.params.user_named_funcs()[uref].index as u16))
-        .collect();
+        let relocs: Vec<(u32, u16)> = raw_relocs
+            .into_iter()
+            .map(|(off, uref)| (off, ctx.func.params.user_named_funcs()[uref].index as u16))
+            .collect();
 
-    Ok(CompiledCode { bytes, relocs })
+        Ok(CompiledCode { bytes, relocs })
+    })
 }

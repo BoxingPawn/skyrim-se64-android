@@ -109,13 +109,24 @@ public class Se64Activity extends SDLActivity {
     };
     private final Se64Lifecycle lifecycle = new Se64Lifecycle();
     private boolean startupFailed;
-    private TextView bootProgress;
+    private android.widget.LinearLayout bootProgressCard;
+    private TextView bootProgressTitle;
+    private android.widget.ProgressBar bootProgressBar;
+    private TextView bootProgressDetail;
+    private TextView bootProgressHint;
     private boolean bootProgressDismissed;
+    private long bootProgressStartUptimeMs;
+    private boolean bootProgressWarmCache;
+    private int bootProgressPermille;
+    private long bootProgressShmInitSeq = -1L;
+    private long bootProgressShmInitMs = -1L;
+    private final Se64SkseUiShmBridge.Snapshot bootProgressShmSnap = new Se64SkseUiShmBridge.Snapshot();
     private final Handler progressHandler = new Handler(Looper.getMainLooper());
-    /* Auto-hide: once reads stop advancing for BOOT_PROGRESS_IDLE_MS (main
-       menu / in-world, i.e. boot loading is over) the banner hides itself. */
-    private static final long BOOT_PROGRESS_IDLE_MS = 10_000;
+    /* Auto-hide: once THIS process publishes a fresh live menu/world context (CTX_VALID),
+       or as a safety net after 60 s of complete I/O+JIT inactivity post-Vulkan-init. */
+    private static final long BOOT_PROGRESS_IDLE_MS = 60_000;
     private long bootProgressLastReads = -1;
+    private long bootProgressLastJitBytes = -1;
     private long bootProgressLastChange;
     private long measureJitCacheBytes() {
         if (filesDir == null) return 0L;
@@ -138,23 +149,48 @@ public class Se64Activity extends SDLActivity {
 
     private final Runnable updateBootProgress = new Runnable() {
         @Override public void run() {
-            if (!lifecycle.active() || bootProgressDismissed || bootProgress == null) return;
-            long[] measured = nativeReadProgress();
-            if (measured != null && measured.length == 2) {
-                boolean lazy = isLazyJitRuntime();
-                long jitBytes = lazy ? measureJitCacheBytes() : 0L;
-                bootProgress.setText(Se64BootProgress.text(measured[0], measured[1], lazy, jitBytes));
-                long now = android.os.SystemClock.uptimeMillis();
-                if (measured[0] != bootProgressLastReads) {
-                    bootProgressLastReads = measured[0];
-                    bootProgressLastChange = now;
-                } else if (measured[0] > 0 && now - bootProgressLastChange >= BOOT_PROGRESS_IDLE_MS) {
-                    Log.i(TAG, "boot progress idle at " + measured[0] + " reads; hiding banner");
-                    dismissBootProgress();
-                    return;
-                }
+            if (!lifecycle.active() || bootProgressDismissed || bootProgressCard == null) return;
+            long now = android.os.SystemClock.uptimeMillis();
+            if (bootProgressStartUptimeMs == 0L) bootProgressStartUptimeMs = now;
+            long elapsedSec = (now - bootProgressStartUptimeMs) / 1000L;
+            // Instant auto-hide as soon as THIS session (fresh seq/timestamp, never stale SHM!)
+            // publishes a live menu / loading / world context.
+            if (elapsedSec >= 6 && ctxShmBridge != null
+                    && ctxShmBridge.readSnapshot(bootProgressShmSnap)
+                    && (bootProgressShmSnap.seq != bootProgressShmInitSeq
+                        || bootProgressShmSnap.updatedMs != bootProgressShmInitMs)
+                    && (bootProgressShmSnap.ctxFlags & Se64SkseUiShmBridge.CTX_VALID) != 0) {
+                Log.i(TAG, "boot progress: fresh live game context active (seq="
+                        + bootProgressShmSnap.seq + "); hiding banner");
+                dismissBootProgress();
+                return;
             }
-            progressHandler.postDelayed(this, 1000);
+            long[] measured = nativeReadProgress();
+            long reads = (measured != null && measured.length == 2) ? measured[0] : 0L;
+            long bytes = (measured != null && measured.length == 2) ? measured[1] : 0L;
+            boolean lazy = isLazyJitRuntime();
+            long jitBytes = lazy ? measureJitCacheBytes() : 0L;
+
+            Se64BootProgress.State st = Se64BootProgress.compute(
+                    reads, bytes, lazy, jitBytes, bootProgressWarmCache, elapsedSec, bootProgressPermille);
+            bootProgressPermille = st.permille;
+            if (bootProgressTitle != null) bootProgressTitle.setText(st.title);
+            if (bootProgressBar != null) bootProgressBar.setProgress(st.permille);
+            if (bootProgressDetail != null) bootProgressDetail.setText(st.detail);
+            if (bootProgressHint != null) bootProgressHint.setText(st.hint);
+
+            boolean changed = (reads != bootProgressLastReads) || (jitBytes != bootProgressLastJitBytes);
+            if (changed) {
+                bootProgressLastReads = reads;
+                bootProgressLastJitBytes = jitBytes;
+                bootProgressLastChange = now;
+            } else if (reads >= 400 && (!lazy || jitBytes >= 18_000_000L)
+                    && now - bootProgressLastChange >= BOOT_PROGRESS_IDLE_MS) {
+                Log.i(TAG, "boot progress idle at " + reads + " reads / " + jitBytes + " jitB; hiding banner");
+                dismissBootProgress();
+                return;
+            }
+            progressHandler.postDelayed(this, 500);
         }
     };
 
@@ -442,28 +478,90 @@ public class Se64Activity extends SDLActivity {
             }
             @Override public boolean keyboardShown() { return textInput.isShown64(); }
         });
-        bootProgress = new TextView(this);
-        bootProgress.setFocusable(false);
-        bootProgress.setText(Se64BootProgress.text(0, 0));
-        bootProgress.setTextColor(Se64SkyrimTheme.TEXT_PRIMARY);
-        bootProgress.setTypeface(android.graphics.Typeface.SERIF, android.graphics.Typeface.NORMAL);
-        bootProgress.setTextSize(12);
-        bootProgress.setGravity(Gravity.CENTER);
         float d = getResources().getDisplayMetrics().density;
-        bootProgress.setPadding(Math.round(14 * d), Math.round(5 * d), Math.round(14 * d), Math.round(5 * d));
-        bootProgress.setBackground(Se64SkyrimTheme.panelBg(d, Se64SkyrimTheme.BG_SURFACE, Se64SkyrimTheme.BORDER_IRON, false));
+        boolean lazyRt = isLazyJitRuntime();
+        long initialJitBytes = lazyRt ? measureJitCacheBytes() : 0L;
+        bootProgressWarmCache = lazyRt && initialJitBytes >= 15_000_000L;
+        bootProgressStartUptimeMs = android.os.SystemClock.uptimeMillis();
+        bootProgressLastChange = bootProgressStartUptimeMs;
+        Se64BootProgress.State initState = Se64BootProgress.compute(
+                0L, 0L, lazyRt, initialJitBytes, bootProgressWarmCache, 0L, 0);
+        bootProgressPermille = initState.permille;
+
+        bootProgressCard = new android.widget.LinearLayout(this);
+        bootProgressCard.setOrientation(android.widget.LinearLayout.VERTICAL);
+        bootProgressCard.setGravity(Gravity.CENTER_HORIZONTAL);
+        bootProgressCard.setFocusable(false);
+        bootProgressCard.setPadding(Math.round(18 * d), Math.round(11 * d), Math.round(18 * d), Math.round(10 * d));
+        bootProgressCard.setBackground(Se64SkyrimTheme.panelBg(
+                d, Se64SkyrimTheme.BG_SURFACE, lazyRt ? Se64SkyrimTheme.BORDER_GOLD : Se64SkyrimTheme.BORDER_IRON, false));
+
+        bootProgressTitle = new TextView(this);
+        bootProgressTitle.setText(initState.title);
+        bootProgressTitle.setTextColor(lazyRt ? 0xFFF2D898 : Se64SkyrimTheme.TEXT_PRIMARY);
+        bootProgressTitle.setTypeface(android.graphics.Typeface.SERIF, android.graphics.Typeface.BOLD);
+        bootProgressTitle.setTextSize(13);
+        bootProgressTitle.setGravity(Gravity.CENTER);
+        bootProgressCard.addView(bootProgressTitle);
+
+        bootProgressBar = new android.widget.ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal);
+        bootProgressBar.setMax(1000);
+        bootProgressBar.setProgress(initState.permille);
+        android.graphics.drawable.GradientDrawable track = new android.graphics.drawable.GradientDrawable();
+        track.setColor(0xFF232730);
+        track.setCornerRadius(4 * d);
+        android.graphics.drawable.GradientDrawable fill = new android.graphics.drawable.GradientDrawable();
+        fill.setColor(0xFFD4AF37);
+        fill.setCornerRadius(4 * d);
+        android.graphics.drawable.ClipDrawable clip = new android.graphics.drawable.ClipDrawable(
+                fill, Gravity.START, android.graphics.drawable.ClipDrawable.HORIZONTAL);
+        android.graphics.drawable.LayerDrawable barDrawable = new android.graphics.drawable.LayerDrawable(
+                new android.graphics.drawable.Drawable[]{track, clip});
+        barDrawable.setId(0, android.R.id.background);
+        barDrawable.setId(1, android.R.id.progress);
+        bootProgressBar.setProgressDrawable(barDrawable);
+        android.widget.LinearLayout.LayoutParams barLp = new android.widget.LinearLayout.LayoutParams(
+                Math.round(320 * d), Math.round(8 * d));
+        barLp.topMargin = Math.round(7 * d);
+        barLp.bottomMargin = Math.round(6 * d);
+        bootProgressCard.addView(bootProgressBar, barLp);
+
+        bootProgressDetail = new TextView(this);
+        bootProgressDetail.setText(initState.detail);
+        bootProgressDetail.setTextColor(Se64SkyrimTheme.TEXT_PRIMARY);
+        bootProgressDetail.setTypeface(android.graphics.Typeface.SANS_SERIF, android.graphics.Typeface.NORMAL);
+        bootProgressDetail.setTextSize(11.5f);
+        bootProgressDetail.setGravity(Gravity.CENTER);
+        bootProgressCard.addView(bootProgressDetail);
+
+        bootProgressHint = new TextView(this);
+        bootProgressHint.setText(initState.hint);
+        bootProgressHint.setTextColor(0xFFA8A399);
+        bootProgressHint.setTypeface(android.graphics.Typeface.SANS_SERIF, android.graphics.Typeface.NORMAL);
+        bootProgressHint.setTextSize(10.5f);
+        bootProgressHint.setGravity(Gravity.CENTER);
+        android.widget.LinearLayout.LayoutParams hintLp = new android.widget.LinearLayout.LayoutParams(
+                android.widget.LinearLayout.LayoutParams.WRAP_CONTENT,
+                android.widget.LinearLayout.LayoutParams.WRAP_CONTENT);
+        hintLp.topMargin = Math.round(3 * d);
+        bootProgressCard.addView(bootProgressHint, hintLp);
+
         RelativeLayout.LayoutParams progressLayout = new RelativeLayout.LayoutParams(
                 RelativeLayout.LayoutParams.WRAP_CONTENT, RelativeLayout.LayoutParams.WRAP_CONTENT);
         progressLayout.addRule(RelativeLayout.ALIGN_PARENT_TOP);
         progressLayout.addRule(RelativeLayout.CENTER_HORIZONTAL);
-        progressLayout.topMargin = Math.round(30 * d);
-        mLayout.addView(bootProgress, progressLayout);
-        bootProgress.setOnClickListener(view -> dismissBootProgress());
-        bootProgress.setOnLongClickListener(view -> { openCoopSetupDialog(); return true; });
+        progressLayout.topMargin = Math.round(52 * d);
+        mLayout.addView(bootProgressCard, progressLayout);
+        bootProgressCard.setOnClickListener(view -> dismissBootProgress());
+        bootProgressCard.setOnLongClickListener(view -> { openCoopSetupDialog(); return true; });
         initCoopIfEnabled();
         initSkseOverlayIfPresent();
         initInGameMenuOverlay();
         ctxShmBridge = new Se64SkseUiShmBridge(runDir);
+        if (ctxShmBridge.readSnapshot(bootProgressShmSnap)) {
+            bootProgressShmInitSeq = bootProgressShmSnap.seq;
+            bootProgressShmInitMs = bootProgressShmSnap.updatedMs;
+        }
         applyUiConfigToTouch();
         registerInputDeviceMonitor();
         maybeHandleCoopSetupIntent(getIntent());
@@ -798,7 +896,7 @@ public class Se64Activity extends SDLActivity {
         if (skseOverlay != null) skseOverlay.setActive(lifecycle.active());
         if (inGameMenu != null) inGameMenu.setActive(lifecycle.active());
         progressHandler.removeCallbacks(updateBootProgress);
-        if (lifecycle.active() && !bootProgressDismissed && bootProgress != null)
+        if (lifecycle.active() && !bootProgressDismissed && bootProgressCard != null)
             progressHandler.post(updateBootProgress);
         progressHandler.removeCallbacks(ctxPollTask);
         if (lifecycle.active() && ctxShmBridge != null)
@@ -881,7 +979,7 @@ public class Se64Activity extends SDLActivity {
     private void dismissBootProgress() {
         bootProgressDismissed = true;
         progressHandler.removeCallbacks(updateBootProgress);
-        if (bootProgress != null) bootProgress.setVisibility(View.GONE);
+        if (bootProgressCard != null) bootProgressCard.setVisibility(View.GONE);
     }
 
     @Override public void onBackPressed() {

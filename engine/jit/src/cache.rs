@@ -11,7 +11,7 @@ use crate::cpu::SeNtFn64;
 use crate::lower::{patch_relocs, CompiledCode};
 use crate::memory::HELPER_COUNT;
 use std::fs::{self, File, OpenOptions};
-use std::io::{Read, Seek, SeekFrom, Write};
+use std::io::{BufWriter, Read, Seek, SeekFrom, Write};
 use std::path::PathBuf;
 use std::sync::Mutex;
 
@@ -22,9 +22,14 @@ const RECORD_MAGIC: u32 = 0x5245_4334; // "REC4"
 pub const FLAG_PREFIX: u32 = 1;
 pub const FLAG_ORIG: u32 = 2;
 
+struct CacheWriter {
+    buf: BufWriter<File>,
+    pending_records: u32,
+}
+
 pub struct DiskCache {
     path: PathBuf,
-    writer: Mutex<Option<File>>,
+    writer: Mutex<Option<CacheWriter>>,
 }
 
 impl DiskCache {
@@ -172,9 +177,14 @@ impl DiskCache {
             valid_len
         );
 
+        let wrapped = writer.map(|f| CacheWriter {
+            buf: BufWriter::with_capacity(256 * 1024, f),
+            pending_records: 0,
+        });
+
         Some(Self {
             path,
-            writer: Mutex::new(writer),
+            writer: Mutex::new(wrapped),
         })
     }
 
@@ -182,28 +192,55 @@ impl DiskCache {
         let Ok(mut guard) = self.writer.lock() else {
             return;
         };
-        let Some(ref mut f) = *guard else {
+        let Some(ref mut w) = *guard else {
             return;
         };
-        let mut buf = Vec::with_capacity(24 + unpatched.relocs.len() * 8 + unpatched.bytes.len());
-        buf.extend_from_slice(&RECORD_MAGIC.to_le_bytes());
-        buf.extend_from_slice(&va.to_le_bytes());
-        buf.extend_from_slice(&flags.to_le_bytes());
-        buf.extend_from_slice(&(unpatched.bytes.len() as u32).to_le_bytes());
-        buf.extend_from_slice(&(unpatched.relocs.len() as u32).to_le_bytes());
-        for &(off, id) in &unpatched.relocs {
-            buf.extend_from_slice(&off.to_le_bytes());
-            buf.extend_from_slice(&id.to_le_bytes());
-            buf.extend_from_slice(&0u16.to_le_bytes());
+        let mut hdr = [0u8; 24];
+        hdr[0..4].copy_from_slice(&RECORD_MAGIC.to_le_bytes());
+        hdr[4..12].copy_from_slice(&va.to_le_bytes());
+        hdr[12..16].copy_from_slice(&flags.to_le_bytes());
+        hdr[16..20].copy_from_slice(&(unpatched.bytes.len() as u32).to_le_bytes());
+        hdr[20..24].copy_from_slice(&(unpatched.relocs.len() as u32).to_le_bytes());
+        if w.buf.write_all(&hdr).is_err() {
+            *guard = None;
+            return;
         }
-        buf.extend_from_slice(&unpatched.bytes);
-        if f.write_all(&buf).is_err() {
+        for &(off, id) in &unpatched.relocs {
+            let mut r = [0u8; 8];
+            r[0..4].copy_from_slice(&off.to_le_bytes());
+            r[4..6].copy_from_slice(&id.to_le_bytes());
+            if w.buf.write_all(&r).is_err() {
+                *guard = None;
+                return;
+            }
+        }
+        if w.buf.write_all(&unpatched.bytes).is_err() {
             // Stop writing if storage is full; runtime JIT keeps working in RAM.
             *guard = None;
+            return;
+        }
+        w.pending_records += 1;
+        // Flush periodically so crash-tail recovery stays tight and Android's
+        // first-boot progress bar reflects live cache growth smoothly.
+        if w.pending_records >= 64 {
+            w.pending_records = 0;
+            if w.buf.flush().is_err() {
+                *guard = None;
+            }
         }
     }
 
     pub fn path(&self) -> &PathBuf {
         &self.path
+    }
+}
+
+impl Drop for DiskCache {
+    fn drop(&mut self) {
+        if let Ok(mut guard) = self.writer.lock() {
+            if let Some(ref mut w) = *guard {
+                let _ = w.buf.flush();
+            }
+        }
     }
 }
