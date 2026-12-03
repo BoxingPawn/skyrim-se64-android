@@ -648,8 +648,10 @@ public final class Se64VortexModTabController {
             listBox.addView(row, rlp);
         }
         sv.addView(listBox);
-        dlgRoot.addView(sv, new LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.MATCH_PARENT, dp(265)));
+        LinearLayout.LayoutParams svLp = new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f);
+        svLp.topMargin = dp(4);
+        dlgRoot.addView(sv, svLp);
 
         LinearLayout btns = new LinearLayout(activity);
         btns.setOrientation(LinearLayout.HORIZONTAL);
@@ -669,13 +671,15 @@ public final class Se64VortexModTabController {
         btns.addView(goBtn, wrapLp(6));
         LinearLayout.LayoutParams blp = new LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT);
-        blp.topMargin = dp(6);
+        blp.topMargin = dp(8);
         dlgRoot.addView(btns, blp);
 
-        final AlertDialog dlg = new AlertDialog.Builder(activity)
-                .setView(dlgRoot)
-                .setCancelable(false)
-                .create();
+        final android.app.Dialog dlg = new android.app.Dialog(activity);
+        dlg.requestWindowFeature(android.view.Window.FEATURE_NO_TITLE);
+        dlg.setCancelable(false);
+        dlgRoot.setBackground(boxBg(COL_BG_CARD, COL_BORDER_GOLD, 8, 1));
+        dlg.setContentView(dlgRoot, new ViewGroup.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
         cancelBtn.setOnClickListener(v -> {
             busy = false;
             dlg.dismiss();
@@ -714,6 +718,13 @@ public final class Se64VortexModTabController {
             processImportQueue(queue, 0, tmpRoot, 0, autoFomod);
         });
         dlg.show();
+        if (dlg.getWindow() != null) {
+            android.util.DisplayMetrics dm = activity.getResources().getDisplayMetrics();
+            dlg.getWindow().setBackgroundDrawable(new android.graphics.drawable.ColorDrawable(0x00000000));
+            dlg.getWindow().setLayout(
+                    Math.round(dm.widthPixels * 0.94f),
+                    Math.round(dm.heightPixels * 0.90f));
+        }
     }
 
     private static boolean isDefaultSelectedBatchPlugin(String plLow) {
@@ -1090,6 +1101,9 @@ public final class Se64VortexModTabController {
             return;
         }
 
+        android.util.DisplayMetrics dm = activity.getResources().getDisplayMetrics();
+        boolean wide = dm.widthPixels >= dp(520);
+
         LinearLayout dlgRoot = new LinearLayout(activity);
         dlgRoot.setOrientation(LinearLayout.VERTICAL);
         dlgRoot.setBackgroundColor(COL_BG_CARD);
@@ -1098,7 +1112,9 @@ public final class Se64VortexModTabController {
         final TextView titleView = new TextView(activity);
         titleView.setTextColor(COL_TEXT_GOLD);
         titleView.setTypeface(Typeface.SERIF, Typeface.BOLD);
-        titleView.setTextSize(TypedValue.COMPLEX_UNIT_SP, 14f);
+        titleView.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13.5f);
+        titleView.setMaxLines(2);
+        titleView.setEllipsize(TextUtils.TruncateAt.END);
         dlgRoot.addView(titleView);
 
         final TextView errView = new TextView(activity);
@@ -1108,35 +1124,58 @@ public final class Se64VortexModTabController {
         dlgRoot.addView(errView);
 
         LinearLayout split = new LinearLayout(activity);
-        split.setOrientation(LinearLayout.HORIZONTAL);
-        ScrollView optScroll = new ScrollView(activity);
+        split.setOrientation(wide ? LinearLayout.HORIZONTAL : LinearLayout.VERTICAL);
+        final ScrollView optScroll = new ScrollView(activity);
+        optScroll.setFillViewport(false);
         final LinearLayout optBox = new LinearLayout(activity);
         optBox.setOrientation(LinearLayout.VERTICAL);
         optScroll.addView(optBox);
-        split.addView(optScroll, new LinearLayout.LayoutParams(0, dp(290), 1.35f));
 
         final TextView descBox = new TextView(activity);
         descBox.setTextColor(COL_TEXT_PRIMARY);
         descBox.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f);
         descBox.setBackground(boxBg(COL_BG_ITEM, COL_BORDER_SLATE, 6, 1));
         descBox.setPadding(dp(8), dp(8), dp(8), dp(8));
-        ScrollView descScroll = new ScrollView(activity);
+        final ScrollView descScroll = new ScrollView(activity);
         descScroll.addView(descBox);
-        LinearLayout.LayoutParams dLp = new LinearLayout.LayoutParams(0, dp(290), 0.9f);
-        dLp.leftMargin = dp(8);
-        split.addView(descScroll, dLp);
+
+        if (wide) {
+            split.addView(optScroll, new LinearLayout.LayoutParams(
+                    0, LinearLayout.LayoutParams.MATCH_PARENT, 1.35f));
+            LinearLayout.LayoutParams dLp = new LinearLayout.LayoutParams(
+                    0, LinearLayout.LayoutParams.MATCH_PARENT, 0.9f);
+            dLp.leftMargin = dp(8);
+            split.addView(descScroll, dLp);
+        } else {
+            split.addView(optScroll, new LinearLayout.LayoutParams(
+                    LinearLayout.LayoutParams.MATCH_PARENT, 0, 1.45f));
+            LinearLayout.LayoutParams dLp = new LinearLayout.LayoutParams(
+                    LinearLayout.LayoutParams.MATCH_PARENT, 0, 0.55f);
+            dLp.topMargin = dp(6);
+            split.addView(descScroll, dLp);
+        }
 
         LinearLayout.LayoutParams spLp = new LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT);
+                LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f);
         spLp.topMargin = dp(6);
         dlgRoot.addView(split, spLp);
 
+        View btnDivider = new View(activity);
+        btnDivider.setBackgroundColor(COL_BORDER_SLATE);
+        LinearLayout.LayoutParams divLp = new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, Math.max(1, dp(1)));
+        divLp.topMargin = dp(6);
+        dlgRoot.addView(btnDivider, divLp);
+
         LinearLayout btnBar = new LinearLayout(activity);
         btnBar.setOrientation(LinearLayout.HORIZONTAL);
-        btnBar.setGravity(Gravity.END);
+        btnBar.setGravity(Gravity.END | Gravity.CENTER_VERTICAL);
         final Button cancelBtn = makeButton(tr("Abbrechen", "Cancel"), COL_BG_BTN, COL_BORDER_SLATE);
         final Button prevBtn = makeButton(tr("< Zur\u00FCck", "< Back"), COL_BG_BTN, COL_BORDER_SLATE);
         final Button nextBtn = makeButton(tr("Weiter >", "Next >"), COL_BG_GOLD, COL_BORDER_GOLD);
+        cancelBtn.setMinimumWidth(dp(72));
+        prevBtn.setMinimumWidth(dp(72));
+        nextBtn.setMinimumWidth(dp(84));
         btnBar.addView(cancelBtn, wrapLp(0));
         btnBar.addView(prevBtn, wrapLp(6));
         btnBar.addView(nextBtn, wrapLp(6));
@@ -1145,10 +1184,12 @@ public final class Se64VortexModTabController {
         bbLp.topMargin = dp(8);
         dlgRoot.addView(btnBar, bbLp);
 
-        final AlertDialog dlg = new AlertDialog.Builder(activity)
-                .setView(dlgRoot)
-                .setCancelable(false)
-                .create();
+        final android.app.Dialog dlg = new android.app.Dialog(activity);
+        dlg.requestWindowFeature(android.view.Window.FEATURE_NO_TITLE);
+        dlg.setCancelable(false);
+        dlgRoot.setBackground(boxBg(COL_BG_CARD, COL_BORDER_GOLD, 8, 1));
+        dlg.setContentView(dlgRoot, new ViewGroup.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
 
         final Runnable renderStep = new Runnable() {
             @Override public void run() {
@@ -1172,6 +1213,8 @@ public final class Se64VortexModTabController {
                         : tr("W\u00E4hle eine Option f\u00FCr Details.", "Select an option for details."));
 
                 optBox.removeAllViews();
+                optScroll.scrollTo(0, 0);
+                descScroll.scrollTo(0, 0);
                 for (int g = 0; g < step.groups.size(); g++) {
                     final int gIdx = g;
                     final Se64FomodParser.OptionGroup grp = step.groups.get(g);
@@ -1286,6 +1329,12 @@ public final class Se64VortexModTabController {
 
         renderStep.run();
         dlg.show();
+        if (dlg.getWindow() != null) {
+            dlg.getWindow().setBackgroundDrawable(new android.graphics.drawable.ColorDrawable(0x00000000));
+            dlg.getWindow().setLayout(
+                    Math.round(dm.widthPixels * 0.94f),
+                    Math.round(dm.heightPixels * 0.90f));
+        }
     }
 
     private static int firstVisibleStepFrom(
