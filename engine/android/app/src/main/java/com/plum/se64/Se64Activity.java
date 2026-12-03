@@ -962,6 +962,14 @@ public class Se64Activity extends SDLActivity {
             skseOverlay = null;
         }
         super.onDestroy();
+        // Terminate the isolated game process after clean SDL/driver teardown so Android
+        // never reuses stale SDL2 window or native static state on the next Play tap
+        // (SDL_CreateWindow would fail with "Android only supports one window" and
+        // se64_watch.kill_request would stay 1). Se64LauncherActivity lives in :launcher.
+        if (!isChangingConfigurations()) {
+            Log.i(TAG, "exiting game process cleanly for fresh next launch");
+            android.os.Process.killProcess(android.os.Process.myPid());
+        }
     }
 
     @Override public void onLowMemory() {

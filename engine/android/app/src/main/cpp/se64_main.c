@@ -998,6 +998,11 @@ static int se64_driver_run(void)
 #endif
     Uint32 last_report = SDL_GetTicks();
 
+    memset(&se64_watch, 0, sizeof se64_watch);
+    se64_watch.child = -1;
+    se64_watch.capture.pipe_fd = -1;
+    se64_watch.capture.log_fd = -1;
+    se64_driver_exit_code = -9900000000LL;
     if (chdir(se64_files_dir) != 0) {
         LOGE("chdir(%s) failed: %s", se64_files_dir, strerror(errno));
         return 1;
@@ -1507,7 +1512,17 @@ int SDL_main(int argc, char **argv)
         SDL_Delay(2000);
     }
     LOGI("inputs ready; starting the SE64 driver");
-    return se64_driver_run();
+    {
+        int rc = se64_driver_run();
+#if defined(SE64_ANDROID_DRIVER) || defined(SE64_ANDROID_EXEC_DRIVER)
+        if (se64_shell_window) {
+            SDL_DestroyWindow(se64_shell_window);
+            se64_shell_window = NULL;
+        }
+#endif
+        SDL_Quit();
+        return rc;
+    }
 }
 
 #else /* stub shell with the animated present path */
