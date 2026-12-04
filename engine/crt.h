@@ -382,8 +382,9 @@ static inline int se_crt_import(SeCpu *c,SeCrt *p,unsigned service){
             if (__builtin_expect(se_crt_fast_ready64(c, &w) && se_crt_win_covers64(w, rsp, 8u, 0) &&
                 (!length || (se_crt_win_covers64(w, source, length, 0) && se_crt_win_covers64(w, arg, length, 1))), 1)) {
                 if (length) {
-                    if (__builtin_expect(source < arg + length && arg < source + length, 0)) return c->error = SE_TRAP;
-                    memcpy((void *)(uintptr_t)arg, (const void *)(uintptr_t)source, (size_t)length);
+                    /* Windows x64 VCRUNTIME140!memcpy is aliased to overlap-safe memmove;
+                       MSVC-compiled Skyrim SE code legally calls memcpy on overlapping buffers. */
+                    memmove((void *)(uintptr_t)arg, (const void *)(uintptr_t)source, (size_t)length);
                 }
                 c->r[0] = result;
                 c->rip = __atomic_load_n((const uint64_t *)(uintptr_t)rsp, __ATOMIC_RELAXED);
@@ -396,10 +397,8 @@ static inline int se_crt_import(SeCpu *c,SeCrt *p,unsigned service){
             const uint8_t *in=se_ptr(c,source,(size_t)length,0);uint8_t *out=se_ptr(c,arg,(size_t)length,1);
             if(!in||!out)return c->error;
             if(source>UINT64_MAX-length||arg>UINT64_MAX-length)return c->error=SE_MEMORY;
-            /* Overlap is undefined for memcpy. Stop instead of invoking C UB;
-               memmove/implementation-specific overlap behavior remains open. */
-            if(source<arg+length&&arg<source+length)return c->error=SE_TRAP;
-            memcpy(out,in,(size_t)length);
+            /* Windows x64 VCRUNTIME140!memcpy is overlap-safe (aliased to memmove). */
+            memmove(out,in,(size_t)length);
         }
 #ifdef SE64_REGION_GATES64_H
         se_crt_win_learn_one64(c, c->r[4], 8u, 0);
