@@ -410,6 +410,7 @@ final class Se64SkyrimTheme {
         private final TextView labelView;
         private final TextView badgeView;
         private boolean active;
+        private boolean glideManaged;
 
         NavRailItem(Context ctx, float d, int iconId, String label) {
             super(ctx);
@@ -445,12 +446,21 @@ final class Se64SkyrimTheme {
             addView(badgeView);
 
             setActive(false);
-            attachTactileFeedback(this, 0.985f, 1.0f);
+            attachTactileFeedback(this, 0.95f, 1.0f);
+        }
+
+        void setGlideManaged(boolean managed) {
+            this.glideManaged = managed;
+            setActive(this.active);
         }
 
         void setActive(boolean active) {
             this.active = active;
-            setBackground(railItemBg(d, active));
+            if (glideManaged) {
+                setBackgroundColor(0x00000000);
+            } else {
+                setBackground(railItemBg(d, active));
+            }
             iconView.setImageDrawable(makeIcon(d, iconId, active ? TEXT_GOLD : TEXT_MUTED));
             labelView.setTextColor(active ? TEXT_BRIGHT : TEXT_MUTED);
         }

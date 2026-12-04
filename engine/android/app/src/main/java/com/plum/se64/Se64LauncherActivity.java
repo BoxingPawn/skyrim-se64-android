@@ -26,6 +26,7 @@ import android.widget.AdapterView;
 import android.widget.Button;
 import android.widget.EditText;
 import android.widget.FrameLayout;
+import android.widget.ImageView;
 import android.widget.LinearLayout;
 import android.widget.ProgressBar;
 import android.widget.ScrollView;
@@ -114,11 +115,30 @@ public class Se64LauncherActivity extends Activity {
     private final List<String> recentServers = new ArrayList<>();
     private boolean linkVoiceToText = true;
     private int savedGamesCount;
+    private long jitCacheBytes;
+    private Se64SavePreview.LatestSave latestSave;
     private Se64GameBuilder.RuntimeStatus runtimeStatus = new Se64GameBuilder.RuntimeStatus();
     private Uri gogTreeUri;
     private Uri steamTreeUri;
     private final AtomicBoolean buildCancelFlag = new AtomicBoolean(false);
     private volatile boolean buildRunning;
+
+    /* NexusPlay / DroidDeck Motion & Atmosphere Layer */
+    private Se64LauncherMotion.AmbientBackdropView ambientBackdrop;
+    private Se64LauncherMotion.RailGlideView railGlide;
+    private Se64LauncherMotion.FocusGlideOverlay focusGlide;
+    private Se64LauncherMotion.LaunchFloodOverlay launchFlood;
+    private Se64LauncherMotion.ConsoleActionBar consoleActionBar;
+    private boolean controllerInputMode;
+    private android.view.GestureDetector tabSwipeDetector;
+    private int stickRepeatKey;
+    private final Runnable stickRepeatTask = new Runnable() {
+        @Override public void run() {
+            if (stickRepeatKey == 0 || isFinishing() || isDestroyed()) return;
+            dispatchDirectionalKey(stickRepeatKey);
+            mainHandler.postDelayed(this, 135L);
+        }
+    };
 
     /* Left Navigation Rail */
     private TextView railEditionText;
@@ -130,6 +150,10 @@ public class Se64LauncherActivity extends Activity {
     /* Tab 0: Start Hero Dashboard */
     private TextView heroEditionTitle;
     private TextView heroSubtitle;
+    private LinearLayout heroSaveStrip;
+    private ImageView heroSaveThumb;
+    private TextView heroSavePrimary;
+    private TextView heroSaveMeta;
     private Button heroPlayBtn;
     private Button quickCoopBtn;
     private LinearLayout quickStartBanner;
@@ -243,7 +267,17 @@ public class Se64LauncherActivity extends Activity {
     protected void onDestroy() {
         super.onDestroy();
         mainHandler.removeCallbacks(pendingAutoSave);
+        mainHandler.removeCallbacks(stickRepeatTask);
+        if (ambientBackdrop != null) ambientBackdrop.setActive(false);
         ioExecutor.shutdownNow();
+    }
+
+    @Override
+    protected void onPause() {
+        super.onPause();
+        mainHandler.removeCallbacks(stickRepeatTask);
+        stickRepeatKey = 0;
+        if (ambientBackdrop != null) ambientBackdrop.setActive(false);
     }
 
     private void applyImmersiveSafe() {
@@ -260,6 +294,7 @@ public class Se64LauncherActivity extends Activity {
     public void onWindowFocusChanged(boolean hasFocus) {
         super.onWindowFocusChanged(hasFocus);
         if (hasFocus) applyImmersiveSafe();
+        if (focusGlide != null) focusGlide.setSuppressed(!hasFocus);
     }
 
     @Override
@@ -270,28 +305,150 @@ public class Se64LauncherActivity extends Activity {
             return;
         }
         applyImmersiveSafe();
+        if (launchFlood != null) launchFlood.reset();
+        if (ambientBackdrop != null) ambientBackdrop.setActive(true);
+        if (hasPhysicalGamepadConnected()) setControllerInputMode(true);
         /* Avoid re-scanning 160 mods on initial launch; refresh asynchronously when returning from game */
         if (initialLoadComplete && System.currentTimeMillis() - lastAsyncScanMs > 2500L) {
             reloadHeavyStateAsync();
         }
     }
 
+    private boolean hasPhysicalGamepadConnected() {
+        try {
+            int[] ids = android.view.InputDevice.getDeviceIds();
+            for (int id : ids) {
+                android.view.InputDevice dev = android.view.InputDevice.getDevice(id);
+                if (dev == null || dev.isVirtual()) continue;
+                int src = dev.getSources();
+                boolean gp = (src & android.view.InputDevice.SOURCE_GAMEPAD) == android.view.InputDevice.SOURCE_GAMEPAD;
+                boolean joy = (src & android.view.InputDevice.SOURCE_JOYSTICK) == android.view.InputDevice.SOURCE_JOYSTICK;
+                if (!gp && !joy) continue;
+                String name = dev.getName();
+                if (name == null) continue;
+                String low = name.toLowerCase(Locale.ROOT);
+                if (low.contains("fingerprint") || low.contains("uinput")
+                        || low.contains("touch") || low.contains("sensor")) continue;
+                return true;
+            }
+        } catch (Throwable ignored) {}
+        return false;
+    }
+
+    private void setControllerInputMode(boolean enabled) {
+        controllerInputMode = enabled;
+        if (focusGlide != null) focusGlide.setControllerMode(enabled);
+        if (consoleActionBar != null) consoleActionBar.update(enabled, activeTab);
+    }
+
+    private void triggerNavHaptic(View v) {
+        try {
+            View target = v != null ? v : getWindow().getDecorView();
+            if (target != null) {
+                target.performHapticFeedback(android.view.HapticFeedbackConstants.CLOCK_TICK);
+            }
+        } catch (Throwable ignored) {}
+    }
+
+    private void dispatchDirectionalKey(int dpadKeyCode) {
+        setControllerInputMode(true);
+        KeyEvent down = new KeyEvent(KeyEvent.ACTION_DOWN, dpadKeyCode);
+        KeyEvent up = new KeyEvent(KeyEvent.ACTION_UP, dpadKeyCode);
+        dispatchKeyEvent(down);
+        dispatchKeyEvent(up);
+    }
+
     @Override
-    public void onConfigurationChanged(android.content.res.Configuration newConfig) {
-        super.onConfigurationChanged(newConfig);
-        if (isDe() != uiBuiltGerman) {
-            recreate();
+    public boolean dispatchTouchEvent(android.view.MotionEvent ev) {
+        if (ev.getActionMasked() == android.view.MotionEvent.ACTION_DOWN) {
+            setControllerInputMode(false);
         }
+        if (tabSwipeDetector != null && ev.getPointerCount() == 1) {
+            tabSwipeDetector.onTouchEvent(ev);
+        }
+        return super.dispatchTouchEvent(ev);
+    }
+
+    @Override
+    public boolean onGenericMotionEvent(android.view.MotionEvent event) {
+        int src = event.getSource();
+        if ((src & android.view.InputDevice.SOURCE_JOYSTICK) == android.view.InputDevice.SOURCE_JOYSTICK
+                && event.getAction() == android.view.MotionEvent.ACTION_MOVE) {
+            float hx = event.getAxisValue(android.view.MotionEvent.AXIS_HAT_X);
+            float hy = event.getAxisValue(android.view.MotionEvent.AXIS_HAT_Y);
+            float lx = event.getAxisValue(android.view.MotionEvent.AXIS_X);
+            float ly = event.getAxisValue(android.view.MotionEvent.AXIS_Y);
+            float ax = Math.abs(hx) > 0.5f ? hx : lx;
+            float ay = Math.abs(hy) > 0.5f ? hy : ly;
+
+            int dirKey = 0;
+            if (Math.abs(ax) > 0.52f || Math.abs(ay) > 0.52f) {
+                if (Math.abs(ax) > Math.abs(ay)) {
+                    dirKey = ax < 0 ? KeyEvent.KEYCODE_DPAD_LEFT : KeyEvent.KEYCODE_DPAD_RIGHT;
+                } else {
+                    dirKey = ay < 0 ? KeyEvent.KEYCODE_DPAD_UP : KeyEvent.KEYCODE_DPAD_DOWN;
+                }
+            }
+            if (dirKey != stickRepeatKey) {
+                mainHandler.removeCallbacks(stickRepeatTask);
+                stickRepeatKey = dirKey;
+                if (dirKey != 0) {
+                    dispatchDirectionalKey(dirKey);
+                    mainHandler.postDelayed(stickRepeatTask, 340L);
+                }
+            }
+
+            /* Right analog stick smoothly scrolls the current page */
+            float rz = event.getAxisValue(android.view.MotionEvent.AXIS_RZ);
+            if (Math.abs(rz) > 0.25f && tabPages[activeTab] instanceof ScrollView) {
+                ((ScrollView) tabPages[activeTab]).smoothScrollBy(0, Math.round(rz * dp(26)));
+            }
+            return true;
+        }
+        return super.onGenericMotionEvent(event);
+    }
+
+    @Override
+    public boolean dispatchKeyEvent(KeyEvent event) {
+        if (event.getAction() == KeyEvent.ACTION_DOWN) {
+            int kc = event.getKeyCode();
+            if (kc == KeyEvent.KEYCODE_DPAD_UP || kc == KeyEvent.KEYCODE_DPAD_DOWN
+                    || kc == KeyEvent.KEYCODE_DPAD_LEFT || kc == KeyEvent.KEYCODE_DPAD_RIGHT
+                    || kc == KeyEvent.KEYCODE_DPAD_CENTER || kc == KeyEvent.KEYCODE_ENTER
+                    || kc == KeyEvent.KEYCODE_BUTTON_A || kc == KeyEvent.KEYCODE_BUTTON_B
+                    || kc == KeyEvent.KEYCODE_BUTTON_X || kc == KeyEvent.KEYCODE_BUTTON_Y
+                    || kc == KeyEvent.KEYCODE_BUTTON_L1 || kc == KeyEvent.KEYCODE_BUTTON_R1
+                    || kc == KeyEvent.KEYCODE_BUTTON_START || kc == KeyEvent.KEYCODE_TAB) {
+                setControllerInputMode(true);
+                if (focusGlide != null) {
+                    View cur = getCurrentFocus();
+                    if (cur != null) focusGlide.trackView(cur);
+                }
+            }
+        }
+        return super.dispatchKeyEvent(event);
     }
 
     @Override
     public boolean onKeyDown(int keyCode, KeyEvent event) {
         if (keyCode == KeyEvent.KEYCODE_BUTTON_L1) {
             selectTab((activeTab + 4) % 5, true);
+            focusTabPrimaryControl(activeTab);
             return true;
         }
         if (keyCode == KeyEvent.KEYCODE_BUTTON_R1) {
             selectTab((activeTab + 1) % 5, true);
+            focusTabPrimaryControl(activeTab);
+            return true;
+        }
+        if (keyCode == KeyEvent.KEYCODE_BUTTON_X && activeTab != 1) {
+            selectTab(1, true);
+            focusTabPrimaryControl(1);
+            return true;
+        }
+        if (keyCode == KeyEvent.KEYCODE_BUTTON_Y && activeTab != 3) {
+            selectTab(3, true);
+            focusTabPrimaryControl(3);
             return true;
         }
         if (keyCode == KeyEvent.KEYCODE_BUTTON_START) {
@@ -306,17 +463,42 @@ public class Se64LauncherActivity extends Activity {
         return super.onKeyDown(keyCode, event);
     }
 
+    private void focusTabPrimaryControl(int tab) {
+        View target = (tab == 0 && heroPlayBtn != null) ? heroPlayBtn : navItems[tab];
+        if (target != null) {
+            target.post(target::requestFocus);
+        }
+    }
+
+    @Override
+    public void onConfigurationChanged(android.content.res.Configuration newConfig) {
+        super.onConfigurationChanged(newConfig);
+        if (isDe() != uiBuiltGerman) {
+            recreate();
+        } else if (railGlide != null) {
+            railGlide.post(railGlide::syncLayoutNow);
+        }
+    }
+
     /* ==================== UI Construction (Left Rail + Content Stage) ==================== */
 
     private void buildUi() {
+        FrameLayout rootStack = new FrameLayout(this);
+
+        /* Layer 0: Living Ambient Artwork + Per-Tab Mood + Skyrim Particles */
+        ambientBackdrop = new Se64LauncherMotion.AmbientBackdropView(this, density);
+        rootStack.addView(ambientBackdrop, new FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT));
+
+        /* Layer 1: Translucent Rail + Content Stage + Dynamic Console Prompt Bar */
         LinearLayout shell = new LinearLayout(this);
         shell.setOrientation(LinearLayout.HORIZONTAL);
-        shell.setBackground(Se64SkyrimTheme.backdropBg(density));
+        shell.setBackgroundColor(0x00000000);
 
         /* 1. Left Navigation Rail (console-grade 16:9 layout, saves vertical height) */
         LinearLayout rail = new LinearLayout(this);
         rail.setOrientation(LinearLayout.VERTICAL);
-        rail.setBackgroundColor(Se64SkyrimTheme.BG_RAIL);
+        rail.setBackgroundColor(0xD80A0D12);
         rail.setPadding(0, dp(14), 0, dp(10));
 
         /* Masthead: Skyrim Crest + Title */
@@ -362,7 +544,14 @@ public class Se64LauncherActivity extends Activity {
         tdLp.bottomMargin = dp(8);
         rail.addView(topDiv, tdLp);
 
-        /* 5 Vertical Navigation Destinations */
+        /* 5 Vertical Navigation Destinations with shared spring-gliding active rail bar */
+        FrameLayout navWrap = new FrameLayout(this);
+        railGlide = new Se64LauncherMotion.RailGlideView(this, density);
+        navWrap.addView(railGlide, new FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT));
+
+        LinearLayout navCol = new LinearLayout(this);
+        navCol.setOrientation(LinearLayout.VERTICAL);
         int[] icons = {
                 Se64SkyrimTheme.ICON_PLAY,
                 Se64SkyrimTheme.ICON_OPTIONS,
@@ -380,13 +569,18 @@ public class Se64LauncherActivity extends Activity {
         for (int i = 0; i < 5; i++) {
             final int idx = i;
             Se64SkyrimTheme.NavRailItem item = new Se64SkyrimTheme.NavRailItem(this, density, icons[i], navLabels[i]);
+            item.setGlideManaged(true);
             item.setOnClickListener(v -> selectTab(idx, true));
             LinearLayout.LayoutParams nlLp = new LinearLayout.LayoutParams(
                     LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT);
             if (i > 0) nlLp.topMargin = dp(2);
-            rail.addView(item, nlLp);
+            navCol.addView(item, nlLp);
             navItems[i] = item;
         }
+        navWrap.addView(navCol, new FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.WRAP_CONTENT));
+        rail.addView(navWrap, new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT));
 
         /* Flexible spacer */
         rail.addView(new View(this), new LinearLayout.LayoutParams(
@@ -424,9 +618,9 @@ public class Se64LauncherActivity extends Activity {
         rail.addView(statusRow);
 
         TextView gamepadHint = new TextView(this);
-        gamepadHint.setText(tr("L1/R1 Reiter  \u00B7  START Spielen", "L1/R1 Tabs  \u00B7  START Play"));
-        gamepadHint.setTextColor(0xFF5D6470);
-        gamepadHint.setTextSize(TypedValue.COMPLEX_UNIT_SP, 9.5f);
+        gamepadHint.setText(isLazyJitBuild() ? "\u26A1 Direct Lazy JIT" : "Static AOT Engine");
+        gamepadHint.setTextColor(0xFF6B7380);
+        gamepadHint.setTextSize(TypedValue.COMPLEX_UNIT_SP, 9.8f);
         gamepadHint.setPadding(dp(14), dp(2), dp(12), dp(2));
         gamepadHint.setSingleLine(true);
         rail.addView(gamepadHint);
@@ -440,9 +634,12 @@ public class Se64LauncherActivity extends Activity {
         shell.addView(railSep, new LinearLayout.LayoutParams(
                 Math.max(1, dp(1)), LinearLayout.LayoutParams.MATCH_PARENT));
 
-        /* 2. Right Content Stage */
+        /* 2. Right Content Stage + Dynamic Console/Touch Action Bar */
+        LinearLayout rightStage = new LinearLayout(this);
+        rightStage.setOrientation(LinearLayout.VERTICAL);
+
         FrameLayout contentFrame = new FrameLayout(this);
-        contentFrame.setPadding(dp(14), dp(12), dp(14), dp(12));
+        contentFrame.setPadding(dp(14), dp(12), dp(14), dp(8));
         tabPages[0] = buildStartHeroPage();
         tabPages[1] = buildOptionsPage();
         tabPages[2] = buildCoopPage();
@@ -452,11 +649,65 @@ public class Se64LauncherActivity extends Activity {
             contentFrame.addView(tabPages[i], new FrameLayout.LayoutParams(
                     FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT));
         }
-        shell.addView(contentFrame, new LinearLayout.LayoutParams(
+        rightStage.addView(contentFrame, new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f));
+
+        View barSep = new View(this);
+        barSep.setBackgroundColor(Se64SkyrimTheme.BORDER_SUBTLE);
+        rightStage.addView(barSep, new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, Math.max(1, dp(1))));
+
+        consoleActionBar = new Se64LauncherMotion.ConsoleActionBar(this, density, isDe());
+        rightStage.addView(consoleActionBar, new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT));
+
+        shell.addView(rightStage, new LinearLayout.LayoutParams(
                 0, LinearLayout.LayoutParams.MATCH_PARENT, 1f));
 
-        setContentView(shell);
+        rootStack.addView(shell, new FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT));
+
+        /* Layer 2: Global 4-Edge Elastic Controller Focus Frame (FocusGlide) */
+        focusGlide = new Se64LauncherMotion.FocusGlideOverlay(this, density);
+        rootStack.addView(focusGlide, new FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT));
+
+        /* Layer 3: Radial Gold-Obsidian Launch Flood Transition */
+        launchFlood = new Se64LauncherMotion.LaunchFloodOverlay(this, density);
+        rootStack.addView(launchFlood, new FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT));
+
+        rootStack.getViewTreeObserver().addOnGlobalFocusChangeListener((oldFocus, newFocus) -> {
+            if (focusGlide != null && newFocus != null) {
+                focusGlide.trackView(newFocus);
+            }
+        });
+
+        /* Horizontal touch swipe switches tabs smoothly without hijacking SeekBar/EditText drags */
+        tabSwipeDetector = new android.view.GestureDetector(this, new android.view.GestureDetector.SimpleOnGestureListener() {
+            @Override
+            public boolean onFling(android.view.MotionEvent e1, android.view.MotionEvent e2, float vx, float vy) {
+                if (e1 == null || e2 == null) return false;
+                View cur = getCurrentFocus();
+                if (cur instanceof SeekBar || cur instanceof EditText) return false;
+                float dx = e2.getX() - e1.getX();
+                float dy = e2.getY() - e1.getY();
+                if (Math.abs(dx) > dp(96) && Math.abs(dx) > Math.abs(dy) * 1.9f && Math.abs(vx) > dp(220)) {
+                    if (dx < 0 && activeTab < 4) {
+                        selectTab(activeTab + 1, true);
+                        return true;
+                    } else if (dx > 0 && activeTab > 0) {
+                        selectTab(activeTab - 1, true);
+                        return true;
+                    }
+                }
+                return false;
+            }
+        });
+
+        setContentView(rootStack);
         selectTab(0, false);
+        setControllerInputMode(hasPhysicalGamepadConnected());
     }
 
     /* ==================== Tab 0: Start Hero Dashboard ==================== */
@@ -503,13 +754,56 @@ public class Se64LauncherActivity extends Activity {
         heroSubtitle = new TextView(this);
         heroSubtitle.setText("1920\u00D71080 Nativ  \u00B7  60 FPS @ 120 Hz");
         heroSubtitle.setTextColor(COL_TEXT_MUTED);
-        heroSubtitle.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.8f);
-        heroSubtitle.setSingleLine(true);
+        heroSubtitle.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.4f);
+        heroSubtitle.setMaxLines(2);
         heroSubtitle.setEllipsize(TextUtils.TruncateAt.END);
         LinearLayout.LayoutParams hsLp = new LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT);
-        hsLp.topMargin = dp(5);
+        hsLp.topMargin = dp(4);
         heroLeft.addView(heroSubtitle, hsLp);
+
+        /* Live Latest-Save Preview Card (real .ess thumbnail + character/level/location) */
+        heroSaveStrip = new LinearLayout(this);
+        heroSaveStrip.setOrientation(LinearLayout.HORIZONTAL);
+        heroSaveStrip.setGravity(Gravity.CENTER_VERTICAL);
+        heroSaveStrip.setBackground(Se64SkyrimTheme.panelBg(density, 0xB80E121A, Se64SkyrimTheme.BORDER_SUBTLE, false));
+        heroSaveStrip.setPadding(dp(8), dp(6), dp(10), dp(6));
+        heroSaveStrip.setFocusable(true);
+        heroSaveStrip.setClickable(true);
+        heroSaveStrip.setOnClickListener(v -> launchGameSolo());
+        Se64SkyrimTheme.attachTactileFeedback(heroSaveStrip, 0.985f, 1.0f);
+        heroSaveStrip.setVisibility(View.GONE);
+
+        FrameLayout thumbFrame = new FrameLayout(this);
+        thumbFrame.setBackground(Se64SkyrimTheme.panelBg(density, 0xFF0A0C10, COL_BORDER_GOLD, false));
+        thumbFrame.setPadding(dp(1), dp(1), dp(1), dp(1));
+        heroSaveThumb = new ImageView(this);
+        heroSaveThumb.setScaleType(ImageView.ScaleType.CENTER_CROP);
+        thumbFrame.addView(heroSaveThumb, new FrameLayout.LayoutParams(dp(92), dp(54)));
+        heroSaveStrip.addView(thumbFrame);
+
+        LinearLayout saveTextCol = new LinearLayout(this);
+        saveTextCol.setOrientation(LinearLayout.VERTICAL);
+        heroSavePrimary = new TextView(this);
+        heroSavePrimary.setTextColor(Se64SkyrimTheme.TEXT_BRIGHT);
+        heroSavePrimary.setTypeface(Typeface.SERIF, Typeface.BOLD);
+        heroSavePrimary.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.6f);
+        heroSavePrimary.setSingleLine(true);
+        heroSavePrimary.setEllipsize(TextUtils.TruncateAt.END);
+        saveTextCol.addView(heroSavePrimary);
+
+        heroSaveMeta = new TextView(this);
+        heroSaveMeta.setTextColor(COL_TEXT_GOLD);
+        heroSaveMeta.setTextSize(TypedValue.COMPLEX_UNIT_SP, 10.4f);
+        heroSaveMeta.setSingleLine(true);
+        heroSaveMeta.setEllipsize(TextUtils.TruncateAt.END);
+        saveTextCol.addView(heroSaveMeta, topMargin(2));
+
+        LinearLayout.LayoutParams stLp = new LinearLayout.LayoutParams(
+                0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f);
+        stLp.leftMargin = dp(10);
+        heroSaveStrip.addView(saveTextCol, stLp);
+        heroLeft.addView(heroSaveStrip, topMargin(8));
 
         LinearLayout.LayoutParams hlLp = new LinearLayout.LayoutParams(
                 0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f);
@@ -712,7 +1006,7 @@ public class Se64LauncherActivity extends Activity {
         quickRow.addView(subCard, scLp);
 
         col.addView(quickRow, new LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f));
+                LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT));
         ((LinearLayout.LayoutParams) quickRow.getLayoutParams()).topMargin = dp(10);
 
         scroll.addView(col);
@@ -1399,6 +1693,8 @@ public class Se64LauncherActivity extends Activity {
         ioExecutor.execute(() -> {
             final Se64GameBuilder.RuntimeStatus rt = Se64GameBuilder.inspectRuntime(runDir);
             final int saves = Se64ConfigStore.countSaves(profileDir);
+            final Se64SavePreview.LatestSave latest = Se64SavePreview.loadLatest(profileDir);
+            final long jitBytes = measureJitCacheBytes();
             final List<String> voices = Se64ConfigStore.detectAvailableVoices(runDir);
             final Se64ConfigStore.LanguageState ls = Se64ConfigStore.readLanguageState(runDir, profileDir);
             final Se64ConfigStore.GraphicsConfig gc = Se64ConfigStore.readGraphics(runDir);
@@ -1411,6 +1707,8 @@ public class Se64LauncherActivity extends Activity {
                 try {
                     runtimeStatus = rt;
                     savedGamesCount = saves;
+                    latestSave = latest;
+                    jitCacheBytes = jitBytes;
                     availableVoices = voices.isEmpty() ? java.util.Collections.singletonList("en") : voices;
                     langState = ls;
                     gfxConfig = gc;
@@ -1418,6 +1716,9 @@ public class Se64LauncherActivity extends Activity {
                     coopConfig = cc;
                     loadRecentServers();
 
+                    if (ambientBackdrop != null && latest != null && latest.ambientBlur != null) {
+                        ambientBackdrop.setAmbientArtwork(latest.ambientBlur);
+                    }
                     bindFastConfigToUi();
                     bindLanguageToUi();
                     renderDataAeState();
@@ -1604,9 +1905,35 @@ public class Se64LauncherActivity extends Activity {
         }
     }
 
+    private long measureJitCacheBytes() {
+        File dir = new File(getFilesDir(), "jit-cache");
+        File[] list = dir.listFiles();
+        if (list == null) return 0L;
+        long total = 0L;
+        for (File f : list) {
+            if (f.isFile()) total += f.length();
+        }
+        return total;
+    }
+
+    private void startGameWithFlood(View origin) {
+        triggerNavHaptic(origin);
+        Runnable startNow = () -> {
+            startActivity(new Intent(this, Se64Activity.class));
+            overridePendingTransition(android.R.anim.fade_in, android.R.anim.fade_out);
+        };
+        if (launchFlood != null) {
+            if (focusGlide != null) focusGlide.setSuppressed(true);
+            launchFlood.launchFrom(origin, startNow);
+        } else {
+            startNow.run();
+        }
+    }
+
     /* ==================== Launch Flows ==================== */
 
     private void launchGameSolo() {
+        if (launchFlood != null && launchFlood.isBusy()) return;
         runtimeStatus = Se64GameBuilder.inspectRuntime(runDir);
         if (!runtimeStatus.isLaunchReady()) {
             selectTab(4, true);
@@ -1616,7 +1943,7 @@ public class Se64LauncherActivity extends Activity {
         }
         CoopSidecarManager.disableCoop(runDir);
         if (!applyAllConfigToDisk(null)) return;
-        Runnable go = () -> startActivity(new Intent(this, Se64Activity.class));
+        Runnable go = () -> startGameWithFlood(heroPlayBtn);
         if (modTabController != null) {
             modTabController.ensureReadyAndDeployForLaunch(go);
         } else {
@@ -1677,7 +2004,7 @@ public class Se64LauncherActivity extends Activity {
             return;
         }
         if (!saveCoopOnly()) return;
-        Runnable go = () -> startActivity(new Intent(this, Se64Activity.class));
+        Runnable go = () -> startGameWithFlood(quickCoopBtn);
         if (modTabController != null) {
             modTabController.ensureReadyAndDeployForLaunch(go);
         } else {
@@ -1690,7 +2017,14 @@ public class Se64LauncherActivity extends Activity {
     private void selectTab(int idx, boolean animate) {
         if (idx < 0 || idx >= 5) return;
         int prev = activeTab;
+        boolean changed = (prev != idx);
         activeTab = idx;
+        if (changed && animate) triggerNavHaptic(navItems[idx]);
+        if (railGlide != null) railGlide.moveTo(navItems[idx], animate && changed);
+        if (ambientBackdrop != null) ambientBackdrop.setTabMood(idx);
+        if (consoleActionBar != null) consoleActionBar.update(controllerInputMode, idx);
+
+        boolean reduced = Se64LauncherMotion.isReducedMotion(this);
         for (int i = 0; i < 5; i++) {
             boolean sel = (i == idx);
             navItems[i].setActive(sel);
@@ -1698,20 +2032,28 @@ public class Se64LauncherActivity extends Activity {
             page.animate().cancel();
             if (sel) {
                 page.setVisibility(View.VISIBLE);
-                if (animate && prev != idx) {
-                    float dir = idx > prev ? dp(10) : -dp(10);
+                if (animate && changed && !reduced) {
+                    float dir = idx > prev ? dp(14) : -dp(14);
                     page.setAlpha(0f);
                     page.setTranslationY(dir);
-                    page.animate().alpha(1f).translationY(0f).setDuration(155)
-                            .setInterpolator(new DecelerateInterpolator()).start();
+                    page.setScaleX(0.985f);
+                    page.setScaleY(0.985f);
+                    page.animate().alpha(1f).translationY(0f).scaleX(1f).scaleY(1f)
+                            .setDuration(210L)
+                            .setInterpolator(new android.view.animation.PathInterpolator(0.22f, 1f, 0.36f, 1f))
+                            .start();
                 } else {
                     page.setAlpha(1f);
                     page.setTranslationY(0f);
+                    page.setScaleX(1f);
+                    page.setScaleY(1f);
                 }
             } else {
                 page.setVisibility(View.GONE);
                 page.setAlpha(1f);
                 page.setTranslationY(0f);
+                page.setScaleX(1f);
+                page.setScaleY(1f);
             }
         }
     }
@@ -1816,8 +2158,36 @@ public class Se64LauncherActivity extends Activity {
             String sMain = savedGamesCount + (savedGamesCount == 1
                     ? tr(" Spielstand", " Save")
                     : tr(" Spielst\u00E4nde", " Saves"));
-            String sSub = aeActive ? "AE " + ae.activePlugins + "/70" : (dataOk ? "Special Edition" : tr("Setup offen", "Setup needed"));
+            String sSub;
+            if (isLazyJitBuild() && jitCacheBytes >= 10_000_000L) {
+                long mb = jitCacheBytes / 1_000_000L;
+                sSub = (aeActive ? "AE 70/70 \u00B7 " : "") + "JIT " + mb + " MB";
+            } else {
+                sSub = aeActive ? "AE " + ae.activePlugins + "/70" : (dataOk ? "Special Edition" : tr("Setup offen", "Setup needed"));
+            }
             statSaves.bind(sMain, sSub, dataOk ? COL_TEXT_PRIMARY : COL_WARN);
+        }
+
+        /* Latest Save Hero Preview Strip */
+        if (heroSaveStrip != null) {
+            if (latestSave != null) {
+                heroSaveStrip.setVisibility(View.VISIBLE);
+                if (heroSaveThumb != null && latestSave.thumbnail != null) {
+                    heroSaveThumb.setImageBitmap(latestSave.thumbnail);
+                }
+                if (heroSavePrimary != null) {
+                    heroSavePrimary.setText(tr("Fortsetzen: ", "Continue: ")
+                            + latestSave.playerName + "  \u00B7  Lv. " + latestSave.level);
+                }
+                if (heroSaveMeta != null) {
+                    StringBuilder m = new StringBuilder(latestSave.location);
+                    if (!latestSave.raceFormatted.isEmpty()) m.append("  \u00B7  ").append(latestSave.raceFormatted);
+                    if (!latestSave.playtimeFormatted.isEmpty()) m.append("  \u00B7  ").append(latestSave.playtimeFormatted);
+                    heroSaveMeta.setText(m.toString());
+                }
+            } else {
+                heroSaveStrip.setVisibility(View.GONE);
+            }
         }
 
         /* Quick Co-op CTA */
