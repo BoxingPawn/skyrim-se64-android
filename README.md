@@ -67,7 +67,7 @@ It translates your legally owned Windows `SkyrimSE.exe` directly into native ARM
 - **Docker** (**Docker Desktop** on Windows/macOS — must be installed **and running**; Docker Engine 24+ on Linux)
 - **RAM**: 16 GB minimum, **32 GB+ recommended** for the full AOT compile (`--jobs 4` / `-Jobs 4` recommended on 16 GB machines)
 - **Disk Space**: ~40 GB free (builder image + intermediate AOT build cache)
-- **Game Copy**: Legally owned **GOG Skyrim Special Edition `1.6.1179.0`** installed or extracted on your computer (folder containing `SkyrimSE.exe`, `Skyrim_Default.ini`, and `Data/` — Steam `1.6.1170` will not match)
+- **Game Copy**: Legally owned **GOG Skyrim Special Edition `1.6.1179.0`** installed or extracted on your computer (folder containing `SkyrimSE.exe`, `Skyrim.ccc`, `Skyrim_Default.ini`, and `Data/` — Steam `1.6.1170` will not match)
   - Optional: `XAudio2_7.dll` (`SHA-256: f8636ccc37bbfc84107992b60e4226eb7237417112267ed64b08f72983ac4314`) from DirectX redistributables placed next to `SkyrimSE.exe` for original lifted XAPO reverb. If omitted, the build succeeds cleanly using the approximate reverb profile.
 
 ### Android Device
@@ -111,7 +111,7 @@ cd skyrim-se64-android
 ### Option C: No PC? Build Privately via GitHub Actions (BYOG)
 If you don't own a PC, you can compile your own APK privately on GitHub's cloud runners without ever sharing game files:
 1. **Fork** this repository on GitHub (recommended: keep your fork private or delete the artifact right after downloading).
-2. Zip **only these 4 files** from your legally owned GOG `1.6.1179.0` copy (`SkyrimSE.exe`, `Skyrim_Default.ini`, `d3dx9_42.dll`, `X3DAudio1_7.dll` — plus optional `XAudio2_7.dll`) and host that `.zip`/`.7z` on a private direct-download URL you control.
+2. Zip **only these 5 files** from your legally owned GOG `1.6.1179.0` copy (`SkyrimSE.exe`, `Skyrim.ccc`, `Skyrim_Default.ini`, `d3dx9_42.dll`, `X3DAudio1_7.dll` — plus optional `XAudio2_7.dll`) and host that `.zip`/`.7z` on a private direct-download URL you control.
 3. In your fork, open **Settings -> Secrets and variables -> Actions -> New repository secret** and create `BYOG_GOG_BUNDLE_URL` with that private URL.
 4. Open the **Actions** tab -> **Build APK (BYOG Private Cloud)** -> **Run workflow** (uses `--jobs 3` + prebuilt clean-room builder image; download your private `skyrim-se64-android-apk` artifact once finished, auto-deleted after 3 days).
 

@@ -25,7 +25,13 @@ STOP_DESCRIPTION='explicit stop before original _strlwr_s after readonly origina
 FRONTIER_DESCRIPTION='bounded original platform/readonly CCC file startup; no window/menu/boot'
 def extend(image,functions):
     global BOUNDARY,ROOT_BYTES,ROOT_META,ROOT_PATH
-    source=image.path.parent/'Skyrim.ccc';ROOT_BYTES=source.read_bytes();status=source.stat()
+    source=image.path.parent/'Skyrim.ccc'
+    if not source.is_file():
+        for cand in image.path.parent.iterdir():
+            if cand.is_file() and cand.name.lower()=='skyrim.ccc':source=cand;break
+    if not source.is_file():
+        raise FileNotFoundError(f"Missing Skyrim.ccc next to {image.path} (required GOG 1.6.1179.0 2,035-byte file)")
+    ROOT_BYTES=source.read_bytes();status=source.stat()
     if len(ROOT_BYTES)!=2035 or hashlib.sha256(ROOT_BYTES).hexdigest()!='abdbd029c2aaf1c401c7537ae8bd9201258eb68a36f0513253c54d7c0e244a3b':raise ValueError('original GOG CCC fixture changed')
     ROOT_META={'mode':status.st_mode&0o777,'atime_ns':status.st_atime_ns,'mtime_ns':status.st_mtime_ns,'bytes':len(ROOT_BYTES),'sha256':hashlib.sha256(ROOT_BYTES).hexdigest()}
     ROOT_PATH=platform_services_prefix.MISSING[1].replace(b'NullStream',b'Skyrim.ccc')
