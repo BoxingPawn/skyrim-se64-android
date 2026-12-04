@@ -1172,7 +1172,7 @@ final class Se64TouchControls extends View {
         pressed.clear();
         keyHolds.clear();
         for (Control c : controls) c.liveMask = 0;
-        if (mouseHeld != 0) SDLActivity.onNativeMouse(mouseHeld,
+        if (mouseHeld != 0) SDLActivity.onNativeMouse(0,
                 MotionEvent.ACTION_UP, 0, 0, false);
         mouseHeld = 0;
         TouchGamepad.reset();
@@ -1257,12 +1257,12 @@ final class Se64TouchControls extends View {
         float[] point = Se64TouchMap.framePoint(x, y, getWidth(), getHeight(), frameWidth, frameHeight);
         if (buttons != 0 && point == null) return false;
         float gx = point == null ? 0 : point[0], gy = point == null ? 0 : point[1];
-        // Shared-memory buttons use left=1/right=2; SDL Android's JNI takes
-        // Android MotionEvent button bits (not SDL button ordinals).
-        int old = mouseHeld;
+        // Shared-memory buttons use left=1/right=2; SDL Android's onNativeMouse
+        // expects the live Android getButtonState() bitmask (0 on release so
+        // SDL computes changes = last_state & ~button instead of emitting button=0).
         mouseHeld = buttons;
         TouchGamepad.mouse(gx, gy, buttons);
-        SDLActivity.onNativeMouse(buttons == 0 ? old : buttons,
+        SDLActivity.onNativeMouse(buttons,
                 buttons == 0 ? MotionEvent.ACTION_UP : MotionEvent.ACTION_DOWN, x, y, false);
         return true;
     }

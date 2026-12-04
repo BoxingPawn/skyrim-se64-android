@@ -7,7 +7,7 @@ static inline int se_player_from_sdl64(const SDL_Event*e,SePlayerEvent64*out){
  SePlayerEvent64 v={0};switch(e->type){
  case SDL_KEYDOWN:case SDL_KEYUP:v.kind=SE_PLAYER_KEY64;v.code=(uint32_t)e->key.keysym.scancode;v.a=e->type==SDL_KEYDOWN;v.b=e->key.keysym.mod;if(!v.code||v.code>=SDL_NUM_SCANCODES)return 0;break;
  case SDL_MOUSEMOTION:if(e->motion.which==SDL_TOUCH_MOUSEID)return 0;v.kind=SE_PLAYER_MOTION64;v.a=e->motion.xrel;v.b=e->motion.yrel;break;
- case SDL_MOUSEBUTTONDOWN:case SDL_MOUSEBUTTONUP:if(e->button.which==SDL_TOUCH_MOUSEID)return 0;v.kind=SE_PLAYER_BUTTON64;v.code=e->button.button;v.a=e->type==SDL_MOUSEBUTTONDOWN;break;
+ case SDL_MOUSEBUTTONDOWN:case SDL_MOUSEBUTTONUP:if(e->button.which==SDL_TOUCH_MOUSEID||e->button.button<1||e->button.button>8)return 0;v.kind=SE_PLAYER_BUTTON64;v.code=e->button.button;v.a=e->type==SDL_MOUSEBUTTONDOWN;break;
  case SDL_MOUSEWHEEL:if(e->wheel.which==SDL_TOUCH_MOUSEID)return 0;v.kind=SE_PLAYER_WHEEL64;v.a=e->wheel.x;v.b=e->wheel.y;if(e->wheel.direction==SDL_MOUSEWHEEL_FLIPPED){v.a=(int32_t)(0u-(uint32_t)v.a);v.b=(int32_t)(0u-(uint32_t)v.b);}break;
  default:return 0;
  }*out=v;return 1;
