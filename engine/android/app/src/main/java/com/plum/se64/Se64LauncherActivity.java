@@ -261,6 +261,26 @@ public class Se64LauncherActivity extends Activity {
         setStatus(tr("Lade Spieldaten & Mods...", "Scanning game data & mods..."), COL_TEXT_GOLD);
         reloadHeavyStateAsync();
         inspectSavedSafFoldersAsync();
+        handleIncomingNxmIntent(getIntent());
+    }
+
+    @Override
+    protected void onNewIntent(Intent intent) {
+        super.onNewIntent(intent);
+        setIntent(intent);
+        handleIncomingNxmIntent(intent);
+    }
+
+    private void handleIncomingNxmIntent(Intent intent) {
+        if (intent == null || intent.getData() == null) return;
+        Uri u = intent.getData();
+        if (!"nxm".equalsIgnoreCase(u.getScheme())) return;
+        final String raw = u.toString();
+        intent.setData(null);
+        mainHandler.post(() -> {
+            selectTab(3, true);
+            if (modTabController != null) modTabController.handleNxmUri(raw);
+        });
     }
 
     @Override

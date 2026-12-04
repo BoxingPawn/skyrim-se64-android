@@ -124,35 +124,27 @@ public final class Se64VortexModTabController {
         root.setBackground(boxBg(COL_BG_CARD, COL_BORDER_SLATE, 8, 1));
         root.setPadding(dp(10), dp(8), dp(10), dp(8));
 
-        /* Row 1: Vortex Toolbar (+Archive, +Folder, Deploy, Purge, Auto-Sort, Profile) */
+        /* Row 1: Streamlined Vortex Toolbar (★ Nexus Mods, + Import ▾, Deploy, Auto-Sort, Tools ▾, Profile) */
         LinearLayout topBar = new LinearLayout(activity);
         topBar.setOrientation(LinearLayout.HORIZONTAL);
         topBar.setGravity(Gravity.CENTER_VERTICAL);
 
-        Button addArchBtn = makeButton(tr("+ Archiv", "+ Archive"), COL_BG_GOLD, COL_BORDER_GOLD);
-        addArchBtn.setOnClickListener(v -> host.onPickModFiles());
-        Button addDirBtn = makeButton(tr("+ Ordner", "+ Folder"), COL_BG_BTN, COL_BORDER_SLATE);
-        addDirBtn.setOnClickListener(v -> host.onPickModFolder());
-        Button addPackBtn = makeButton("+ Modpack", COL_BG_COOP, 0xFF66C98C);
-        addPackBtn.setOnClickListener(v -> host.onPickModpackFolder());
+        Button nexusBtn = makeButton("\u2605 Nexus Mods", COL_BG_GOLD, COL_BORDER_GOLD);
+        nexusBtn.setTextColor(COL_TEXT_GOLD);
+        nexusBtn.setPadding(dp(16), dp(4), dp(16), dp(4));
+        nexusBtn.setOnClickListener(v -> openNexusModsDialog());
+
+        Button importBtn = makeButton(tr("+ Import \u25BE", "+ Import \u25BE"), COL_BG_BTN, COL_BORDER_GOLD);
+        importBtn.setOnClickListener(v -> showImportMenu(v));
 
         deployBtn = makeButton("Deploy", COL_BG_BTN, COL_BORDER_SLATE);
         deployBtn.setOnClickListener(v -> runDeployAsync(null));
 
-        Button purgeBtn = makeButton("Purge", COL_BG_BTN, COL_BORDER_SLATE);
-        purgeBtn.setOnClickListener(v -> confirmPurge());
-
         Button autoSortBtn = makeButton("Auto-Sort", COL_BG_BTN, COL_BORDER_SLATE);
         autoSortBtn.setOnClickListener(v -> runAutoSort());
 
-        Button bodySlideBtn = makeButton("BodySlide", COL_BG_BTN, COL_BORDER_GOLD);
-        bodySlideBtn.setOnClickListener(v -> openBodySlideDialog());
-
-        Button fnisBtn = makeButton("FNIS", COL_BG_BTN, COL_BORDER_GOLD);
-        fnisBtn.setOnClickListener(v -> openFnisDialog());
-
-        Button skseBtn = makeButton("SKSE64", COL_BG_BTN, COL_BORDER_GOLD);
-        skseBtn.setOnClickListener(v -> openSkseDialog());
+        Button toolsBtn = makeButton(tr("Werkzeuge \u25BE", "Tools \u25BE"), COL_BG_BTN, COL_BORDER_SLATE);
+        toolsBtn.setOnClickListener(v -> showToolsMenu(v));
 
         profileSpinner = makeSpinner();
         profileSpinner.setOnItemSelectedListener(new AdapterView.OnItemSelectedListener() {
@@ -166,23 +158,15 @@ public final class Se64VortexModTabController {
             @Override public void onNothingSelected(AdapterView<?> p) {}
         });
 
-        Button profBtn = makeButton(tr("Profile", "Profiles"), COL_BG_BTN, COL_BORDER_SLATE);
-        profBtn.setOnClickListener(v -> showProfileManagerDialog());
-
-        topBar.addView(addArchBtn, wrapLp(0));
-        topBar.addView(addDirBtn, wrapLp(4));
-        topBar.addView(addPackBtn, wrapLp(4));
-        topBar.addView(deployBtn, wrapLp(4));
-        topBar.addView(purgeBtn, wrapLp(4));
-        topBar.addView(autoSortBtn, wrapLp(4));
-        topBar.addView(bodySlideBtn, wrapLp(4));
-        topBar.addView(fnisBtn, wrapLp(4));
-        topBar.addView(skseBtn, wrapLp(4));
+        topBar.addView(nexusBtn, wrapLp(0));
+        topBar.addView(importBtn, wrapLp(6));
+        topBar.addView(deployBtn, wrapLp(6));
+        topBar.addView(autoSortBtn, wrapLp(6));
+        topBar.addView(toolsBtn, wrapLp(6));
         LinearLayout.LayoutParams profSpLp = new LinearLayout.LayoutParams(
-                dp(135), dp(36));
-        profSpLp.leftMargin = dp(6);
+                dp(148), dp(36));
+        profSpLp.leftMargin = dp(8);
         topBar.addView(profileSpinner, profSpLp);
-        topBar.addView(profBtn, wrapLp(4));
         android.widget.HorizontalScrollView topBarScroll = new android.widget.HorizontalScrollView(activity);
         topBarScroll.setHorizontalScrollBarEnabled(false);
         topBarScroll.setHorizontalFadingEdgeEnabled(true);
@@ -315,6 +299,164 @@ public final class Se64VortexModTabController {
 
         selectSubTab(0);
         return root;
+    }
+
+    /** Opens the integrated Nexus Mods Browser, Catalog & Direct Downloader. */
+    public void openNexusModsDialog() {
+        new Se64NexusModsDialog(activity, runDir, this::importDownloadedArchive).show();
+    }
+
+    /** Opens a specific Nexus Mods mod page/files directly inside the app. */
+    public void openNexusModId(int modId) {
+        if (modId <= 0) {
+            openNexusModsDialog();
+            return;
+        }
+        new Se64NexusModsDialog(activity, runDir, this::importDownloadedArchive).showModId(modId);
+    }
+
+    /** Handles an incoming {@code nxm://} Mod Manager Download link. */
+    public void handleNxmUri(String nxmUri) {
+        if (nxmUri == null || nxmUri.isEmpty()) return;
+        new Se64NexusModsDialog(activity, runDir, this::importDownloadedArchive).showAndHandleNxm(nxmUri);
+    }
+
+    /** Feeds a locally downloaded archive (e.g., from Nexus Mods) straight into the FOMOD/Vortex pipeline. */
+    public void importDownloadedArchive(final File archiveFile, final String displayName) {
+        if (archiveFile == null || !archiveFile.isFile()) return;
+        if (busy) {
+            host.onStatus(tr("Bitte warten, anderer Mod-Vorgang l\u00E4uft noch.", "Please wait, another mod task is active."), COL_WARN);
+            return;
+        }
+        busy = true;
+        final String name = (displayName != null && !displayName.isEmpty()) ? displayName : archiveFile.getName();
+        host.onStatus(tr("Installiere Nexus-Download: ", "Installing Nexus download: ") + name, COL_TEXT_GOLD);
+        File tmpRoot = new File(runDir, "ModStaging/.tmp-nexus-" + System.currentTimeMillis());
+        tmpRoot.mkdirs();
+        PendingImportItem item = new PendingImportItem(name, archiveFile, false, null);
+        item.deleteTempOnDone = true;
+        List<PendingImportItem> queue = new ArrayList<>();
+        queue.add(item);
+        processImportQueue(queue, 0, tmpRoot, 0, false);
+    }
+
+    private void showImportMenu(View anchor) {
+        String[] opts = {
+                tr("+ Archiv / Datei (.zip, .7z, .rar, .esp, .bsa)", "+ Archive / File (.zip, .7z, .rar, .esp, .bsa)"),
+                tr("+ Entpackter Mod-Ordner", "+ Unpacked Mod Folder"),
+                tr("+ Modpack-Ordner (Batch-Import)", "+ Modpack Folder (Batch Import)")
+        };
+        new AlertDialog.Builder(activity)
+                .setTitle(tr("Mods importieren", "Import Mods"))
+                .setItems(opts, (d, which) -> {
+                    if (which == 0) host.onPickModFiles();
+                    else if (which == 1) host.onPickModFolder();
+                    else if (which == 2) host.onPickModpackFolder();
+                })
+                .setNegativeButton(tr("Abbrechen", "Cancel"), null)
+                .show();
+    }
+
+    private void showToolsMenu(View anchor) {
+        String[] opts = {
+                tr("\u2605 Nexus-Updates f\u00FCr installierte Mods pr\u00FCfen", "\u2605 Check Nexus Updates for Installed Mods"),
+                "BodySlide (Outfit / Body Builder)",
+                "FNIS (Animation Generator)",
+                "SKSE64 (Native Script Extender)",
+                tr("Alle Mods aktivieren", "Enable All Mods"),
+                tr("Alle Mods deaktivieren", "Disable All Mods"),
+                tr("Profile verwalten...", "Manage Profiles..."),
+                tr("Purge (Deployment leeren)", "Purge Deployed Files")
+        };
+        new AlertDialog.Builder(activity)
+                .setTitle(tr("Mod-Werkzeuge", "Mod Tools"))
+                .setItems(opts, (d, which) -> {
+                    if (which == 0) checkNexusUpdatesAsync();
+                    else if (which == 1) openBodySlideDialog();
+                    else if (which == 2) openFnisDialog();
+                    else if (which == 3) openSkseDialog();
+                    else if (which == 4) setAllModsEnabled(true);
+                    else if (which == 5) setAllModsEnabled(false);
+                    else if (which == 6) showProfileManagerDialog();
+                    else if (which == 7) confirmPurge();
+                })
+                .setNegativeButton(tr("Schlie\u00DFen", "Close"), null)
+                .show();
+    }
+
+    private void setAllModsEnabled(boolean enable) {
+        Se64VortexCatalog.ModProfile prof = state.activeProfile();
+        if (enable) {
+            for (String id : state.modsById.keySet()) {
+                if (!prof.enabledModIds.contains(id)) prof.enabledModIds.add(id);
+            }
+        } else {
+            prof.enabledModIds.clear();
+        }
+        prof.needsDeploy = true;
+        saveQuiet();
+        recomputePlansAndRender();
+        host.onStatus(enable
+                ? tr("Alle Mods aktiviert (Deploy ausstehend).", "All mods enabled (Deploy pending).")
+                : tr("Alle Mods deaktiviert (Deploy ausstehend).", "All mods disabled (Deploy pending)."),
+                COL_TEXT_GOLD);
+    }
+
+    private void checkNexusUpdatesAsync() {
+        final String apiKey = Se64NexusModsClient.loadApiKey(activity);
+        if (apiKey.isEmpty()) {
+            new AlertDialog.Builder(activity)
+                    .setTitle(tr("Nexus API-Key ben\u00F6tigt", "Nexus API Key Needed"))
+                    .setMessage(tr(
+                            "F\u00FCr die automatische Update-Pr\u00FCfung wird dein kostenloser Nexus Personal API-Key ben\u00F6tigt.",
+                            "Automatic update checks use your free Nexus Personal API Key."))
+                    .setPositiveButton(tr("API-Key eintragen", "Open Nexus Hub"), (d, w) -> openNexusModsDialog())
+                    .setNegativeButton(tr("Abbrechen", "Cancel"), null)
+                    .show();
+            return;
+        }
+        final List<Se64VortexCatalog.ManagedMod> tracked = new ArrayList<>();
+        for (Se64VortexCatalog.ManagedMod m : state.modsById.values()) {
+            if (m.nexusId != null && !m.nexusId.isEmpty()) tracked.add(m);
+        }
+        if (tracked.isEmpty()) {
+            host.onStatus(tr("Keine Mods mit Nexus-ID gefunden.", "No mods with Nexus ID found."), COL_TEXT_MUTED);
+            return;
+        }
+        host.onStatus(tr("Pr\u00FCfe ", "Checking ") + tracked.size() + tr(" Mods bei Nexus Mods...", " mods on Nexus Mods..."), COL_TEXT_GOLD);
+        new Thread(() -> {
+            final List<String> updateLines = new ArrayList<>();
+            final List<Integer> updateIds = new ArrayList<>();
+            int checked = 0;
+            for (Se64VortexCatalog.ManagedMod m : tracked) {
+                int id = Se64NexusModsClient.parseModId(m.nexusId);
+                if (id <= 0) continue;
+                try {
+                    Se64NexusModsClient.ModCard latest = Se64NexusModsClient.fetchModInfo(apiKey, id);
+                    checked++;
+                    if (!latest.version.isEmpty() && !latest.version.equalsIgnoreCase(m.version)) {
+                        updateLines.add(m.name + ":  v" + (m.version.isEmpty() ? "?" : m.version)
+                                + "  \u2192  v" + latest.version + "  (#" + id + ")");
+                        updateIds.add(id);
+                    }
+                } catch (Throwable ignored) {}
+            }
+            final int totalChecked = checked;
+            mainHandler.post(() -> {
+                if (activity.isFinishing() || activity.isDestroyed()) return;
+                if (updateLines.isEmpty()) {
+                    host.onStatus(tr("\u2713 Alle ", "\u2713 All ") + totalChecked
+                            + tr(" gepr\u00FCften Mods sind aktuell.", " checked mods are up to date."), COL_OK);
+                    return;
+                }
+                host.onStatus(updateLines.size() + tr(" Mod-Update(s) auf Nexus verf\u00FCgbar.", " mod update(s) available on Nexus."), COL_TEXT_GOLD);
+                new AlertDialog.Builder(activity)
+                        .setTitle(tr("Nexus-Updates verf\u00FCgbar (", "Nexus Updates Available (") + updateLines.size() + ")")
+                        .setItems(updateLines.toArray(new String[0]), (d, which) -> openNexusModId(updateIds.get(which)))
+                        .setNegativeButton(tr("Schlie\u00DFen", "Close"), null)
+                        .show();
+            });
+        }, "se64-nexus-updates").start();
     }
 
     public void reloadFromDisk() {
@@ -1459,9 +1601,47 @@ public final class Se64VortexModTabController {
     /* ---------- Sub-Tab 0: Mods Packages ---------- */
     private void renderModsView() {
         if (state.modsById.isEmpty()) {
-            addEmptyHint(tr(
-                    "Noch keine Mods installiert. Tippe auf '+ Archiv / Datei' (.zip/.7z/.esp/.bsa), '+ Ordner' oder '+ Modpack'.",
-                    "No mods installed yet. Tap '+ Archive' (.zip/.7z/.esp/.bsa), '+ Folder', or '+ Modpack'."));
+            LinearLayout card = new LinearLayout(activity);
+            card.setOrientation(LinearLayout.VERTICAL);
+            card.setGravity(Gravity.CENTER_HORIZONTAL);
+            card.setBackground(boxBg(COL_BG_ITEM, COL_BORDER_GOLD, 8, 1));
+            card.setPadding(dp(18), dp(18), dp(18), dp(18));
+
+            TextView head = new TextView(activity);
+            head.setText(tr("Noch keine Mods installiert", "No Mods Installed Yet"));
+            head.setTextColor(COL_TEXT_GOLD);
+            head.setTypeface(Typeface.SERIF, Typeface.BOLD);
+            head.setTextSize(TypedValue.COMPLEX_UNIT_SP, 14f);
+            card.addView(head);
+
+            TextView body = new TextView(activity);
+            body.setText(tr(
+                    "Lade Mods direkt \u00FCber Nexus Mods herunter (mit automatischem FOMOD-Installer & Auto-Deploy) oder importiere lokale .zip/.7z/.rar-Archive.",
+                    "Download mods directly from Nexus Mods (with automatic FOMOD wizard & auto-deploy) or import local .zip/.7z/.rar archives."));
+            body.setTextColor(COL_TEXT_MUTED);
+            body.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f);
+            body.setGravity(Gravity.CENTER);
+            LinearLayout.LayoutParams bLp = new LinearLayout.LayoutParams(
+                    LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT);
+            bLp.topMargin = dp(6);
+            card.addView(body, bLp);
+
+            LinearLayout ctas = new LinearLayout(activity);
+            ctas.setOrientation(LinearLayout.HORIZONTAL);
+            ctas.setGravity(Gravity.CENTER);
+            Button nBtn = makeButton(tr("\u2605 Nexus Mods durchsuchen", "\u2605 Browse Nexus Mods"), COL_BG_GOLD, COL_BORDER_GOLD);
+            nBtn.setTextColor(COL_TEXT_GOLD);
+            nBtn.setOnClickListener(v -> openNexusModsDialog());
+            Button lBtn = makeButton(tr("+ Lokales Archiv", "+ Local Archive"), COL_BG_BTN, COL_BORDER_SLATE);
+            lBtn.setOnClickListener(v -> host.onPickModFiles());
+            ctas.addView(nBtn, wrapLp(0));
+            ctas.addView(lBtn, wrapLp(8));
+            LinearLayout.LayoutParams cLp = new LinearLayout.LayoutParams(
+                    LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT);
+            cLp.topMargin = dp(12);
+            card.addView(ctas, cLp);
+
+            addListRow(card, false);
             return;
         }
         final Se64VortexCatalog.ModProfile prof = state.activeProfile();
@@ -1500,7 +1680,14 @@ public final class Se64VortexModTabController {
             row.setGravity(Gravity.CENTER_VERTICAL);
             int border = hardWarn ? COL_WARN : (confCount > 0 && enabled ? COL_BORDER_GOLD : COL_BORDER_SLATE);
             row.setBackground(boxBg(COL_BG_ITEM, border, 6, 1));
-            row.setPadding(dp(8), dp(5), dp(8), dp(5));
+            row.setPadding(dp(4), dp(5), dp(8), dp(5));
+
+            View accentBar = new View(activity);
+            int barCol = hardWarn ? COL_WARN : (enabled ? COL_BORDER_GOLD : 0xFF2B3240);
+            accentBar.setBackgroundColor(barCol);
+            LinearLayout.LayoutParams abLp = new LinearLayout.LayoutParams(dp(3), dp(34));
+            abLp.rightMargin = dp(6);
+            row.addView(accentBar, abLp);
 
             CheckBox cb = new CheckBox(activity);
             Se64SkyrimTheme.styleCheckBox(cb, density);
@@ -2779,11 +2966,13 @@ public final class Se64VortexModTabController {
                 .setNegativeButton(tr("Schlie\u00DFen", "Close"), null);
 
         if (!m.nexusId.isEmpty()) {
-            b.setNeutralButton("Nexus #" + m.nexusId, (d, w) -> {
-                try {
-                    activity.startActivity(new Intent(Intent.ACTION_VIEW,
-                            Uri.parse("https://www.nexusmods.com/skyrimspecialedition/mods/" + m.nexusId)));
-                } catch (Throwable ignore) {}
+            final int parsedId = Se64NexusModsClient.parseModId(m.nexusId);
+            b.setNeutralButton("\u2605 Nexus #" + m.nexusId, (d, w) -> {
+                if (parsedId > 0) {
+                    openNexusModId(parsedId);
+                } else {
+                    openNexusModsDialog();
+                }
             });
         }
         b.show();
