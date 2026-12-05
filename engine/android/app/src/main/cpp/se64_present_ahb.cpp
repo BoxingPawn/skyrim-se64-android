@@ -47,6 +47,7 @@ typedef struct {
     int child_fd;  /* fd number exported to the driver process */
     pthread_t thread;
     int thread_running;
+    int stop_requested;
     pthread_mutex_t mutex;
     Se64AhbAppState st;        /* tested display state machine */
     ANativeWindow* window;     /* parent; mirrors st.window, ref held */
@@ -551,18 +552,20 @@ static void* se64_ahb_presenter(void* arg) {
     sock = g_ahb.app_sock;
     pthread_mutex_unlock(&g_ahb.mutex);
 
-    while (sock >= 0) {
+    while (sock >= 0 && !__atomic_load_n(&g_ahb.stop_requested, __ATOMIC_ACQUIRE)) {
         struct pollfd pfd;
         int rc;
         pfd.fd = sock;
         pfd.events = POLLIN;
         rc = poll(&pfd, 1, 250);
+        if (__atomic_load_n(&g_ahb.stop_requested, __ATOMIC_ACQUIRE)) break;
         if (rc < 0) {
             if (errno == EINTR) continue;
             LOGW("poll: %s", strerror(errno));
             break;
         }
         if (!(pfd.revents & (POLLIN | POLLHUP | POLLERR | POLLNVAL))) continue;
+        if (pfd.revents & POLLNVAL) break;
         for (;;) {
             Se64PresentAhbMessage m, d;
             ssize_t n;
@@ -708,6 +711,7 @@ int se64_present_ahb_prepare(void) {
     }
     g_ahb.app_sock = fds[0];
     g_ahb.child_fd = fds[1];
+    __atomic_store_n(&g_ahb.stop_requested, 0, __ATOMIC_RELEASE);
     se64_ahb_state_init(&g_ahb.st, 1);
     snprintf(env, sizeof env, "%d", fds[1]);
     setenv("SE64_PRESENT_AHB_FD", env, 1);
@@ -807,13 +811,16 @@ void se64_present_ahb_parent_after_fork(void) {
 
 void se64_present_ahb_stop(void) {
     if (!g_ahb.st.prepared) return;
+    __atomic_store_n(&g_ahb.stop_requested, 1, __ATOMIC_RELEASE);
     pthread_mutex_lock(&g_ahb.mutex);
     se64_ahb_do_actions_locked(se64_ahb_state_event(&g_ahb.st, SE64_AHB_EV_STOP, NULL));
     if (g_ahb.child_fd >= 0) {
+        shutdown(g_ahb.child_fd, SHUT_RDWR);
         close(g_ahb.child_fd);
         g_ahb.child_fd = -1;
     }
     if (g_ahb.app_sock >= 0) {
+        shutdown(g_ahb.app_sock, SHUT_RDWR);
         close(g_ahb.app_sock);
         g_ahb.app_sock = -1;
     }

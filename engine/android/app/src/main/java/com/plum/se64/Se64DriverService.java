@@ -10,6 +10,7 @@ import android.content.Intent;
 import android.os.Build;
 import android.os.IBinder;
 import android.os.PowerManager;
+import android.os.Process;
 import android.util.Log;
 
 /** Foreground service held while the SE64 driver runs: keeps the process
@@ -63,6 +64,24 @@ public class Se64DriverService extends Service {
             Log.w(TAG, "driver wake lock unavailable: " + e);
         }
         return START_NOT_STICKY;
+    }
+
+    @Override
+    public void onTaskRemoved(Intent rootIntent) {
+        Log.i(TAG, "task removed from Recents: stopping driver service and game process");
+        if (wake != null) {
+            try { wake.release(); } catch (Exception ignore) {}
+            wake = null;
+        }
+        try {
+            stopForeground(STOP_FOREGROUND_REMOVE);
+        } catch (Throwable ignore) {}
+        try {
+            stopSelf();
+        } catch (Throwable ignore) {}
+        Se64Activity.requestCleanShutdown();
+        super.onTaskRemoved(rootIntent);
+        Process.killProcess(Process.myPid());
     }
 
     @Override

@@ -1941,6 +1941,13 @@ public class Se64LauncherActivity extends Activity {
         Runnable startNow = () -> {
             startActivity(new Intent(this, Se64Activity.class));
             overridePendingTransition(android.R.anim.fade_in, android.R.anim.fade_out);
+            /* Safety net: if the activity transition is suppressed or returns without
+             * hitting onResume, never leave the launcher trapped behind a black overlay. */
+            mainHandler.postDelayed(() -> {
+                if (launchFlood != null && launchFlood.isBusy() && hasWindowFocus()) {
+                    launchFlood.reset();
+                }
+            }, 1500L);
         };
         if (launchFlood != null) {
             if (focusGlide != null) focusGlide.setSuppressed(true);

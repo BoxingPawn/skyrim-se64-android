@@ -204,6 +204,17 @@ public class Se64Activity extends SDLActivity {
     public static native void nativeImportFinished(int copied, int verified, int failed, long bytes, long ms);
     /* libmain.so driver build (SE64_ANDROID_DRIVER): packaged .so dir + argv paths. */
     public static native void nativeSetRuntime(String nativeLibDir, String image, String input, String output);
+    public static native void nativeRequestShutdown();
+
+    static void requestCleanShutdown() {
+        try {
+            nativeRequestShutdown();
+        } catch (UnsatisfiedLinkError e) {
+            Log.w(TAG, "nativeRequestShutdown unavailable: " + e);
+        } catch (Throwable t) {
+            Log.w(TAG, "nativeRequestShutdown failed: " + t);
+        }
+    }
 
     @Override
     protected String[] getLibraries() {
@@ -961,12 +972,16 @@ public class Se64Activity extends SDLActivity {
             if (mLayout != null) mLayout.removeView(skseOverlay);
             skseOverlay = null;
         }
+        if (!isChangingConfigurations()) {
+            Se64DriverService.stop(this);
+        }
         super.onDestroy();
         // Terminate the isolated game process after clean SDL/driver teardown so Android
         // never reuses stale SDL2 window or native static state on the next Play tap
         // (SDL_CreateWindow would fail with "Android only supports one window" and
         // se64_watch.kill_request would stay 1). Se64LauncherActivity lives in :launcher.
         if (!isChangingConfigurations()) {
+            requestCleanShutdown();
             Log.i(TAG, "exiting game process cleanly for fresh next launch");
             android.os.Process.killProcess(android.os.Process.myPid());
         }

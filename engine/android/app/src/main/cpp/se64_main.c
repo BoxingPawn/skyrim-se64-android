@@ -21,6 +21,7 @@
 #include <string.h>
 #include <sys/stat.h>
 #include <sys/wait.h>
+#include <sys/prctl.h>
 #include <signal.h>
 #include <time.h>
 #include <unistd.h>
@@ -894,14 +895,20 @@ static void *se64_driver_watchdog_thread(void *arg)
 {
     Se64DriverWatch *w = (Se64DriverWatch *)arg;
     char text[160];
-    int status = 0, killed = 0, reaped = 0;
+    int status = 0, killed = 0, hard_killed = 0, kill_polls = 0, reaped = 0;
     while (!reaped) {
         if (w->capture.pipe_fd >= 0)
             se64_driver_capture_drain(&w->capture);
-        if (w->kill_request && !killed && w->child > 0) {
-            LOGW("app quitting: sending SIGTERM to driver child pid=%d", (int)w->child);
-            kill(w->child, SIGTERM);
-            killed = 1;
+        if (w->kill_request && w->child > 0) {
+            if (!killed) {
+                LOGW("app quitting: sending SIGTERM to driver child pid=%d", (int)w->child);
+                kill(w->child, SIGTERM);
+                killed = 1;
+            } else if (!hard_killed && ++kill_polls >= 15) {
+                LOGW("driver child pid=%d did not exit after SIGTERM; escalating to SIGKILL", (int)w->child);
+                kill(w->child, SIGKILL);
+                hard_killed = 1;
+            }
         }
         {
             pid_t done = waitpid(w->child, &status, WNOHANG);
@@ -913,10 +920,10 @@ static void *se64_driver_watchdog_thread(void *arg)
                 usleep(100000);
         }
     }
-    /* Final drain: EOF follows child death promptly; bounded at ~3 s. */
+    /* Final drain: EOF follows child death promptly; bounded at ~3 s (~0.5 s on app quit). */
     {
-        int i;
-        for (i = 0; i < 30 && w->capture.pipe_fd >= 0; ++i) {
+        int i, max_drain = w->kill_request ? 5 : 30;
+        for (i = 0; i < max_drain && w->capture.pipe_fd >= 0; ++i) {
             se64_driver_capture_drain(&w->capture);
             if (w->capture.eof)
                 break;
@@ -950,6 +957,38 @@ static void *se64_driver_watchdog_thread(void *arg)
                            w->runtime_ms, (long long)w->last_frame);
     w->done = 1;
     return NULL;
+}
+
+/* Idempotent forced teardown callable from Se64DriverService.onTaskRemoved() or
+ * Se64Activity.onDestroy() when the user swipes the app away from Recents. */
+JNIEXPORT void JNICALL
+Java_com_plum_se64_Se64Activity_nativeRequestShutdown(JNIEnv *env, jclass cls)
+{
+    pid_t child;
+    int i;
+    (void)env; (void)cls;
+    se64_watch.kill_request = 1;
+    child = se64_watch.child;
+    if (child > 0 && !se64_watch.done) {
+        LOGW("nativeRequestShutdown: stopping driver child pid=%d", (int)child);
+        kill(child, SIGTERM);
+        for (i = 0; i < 10 && !se64_watch.done; ++i) {
+            if (kill(child, 0) != 0 && errno == ESRCH)
+                break;
+            usleep(50000);
+        }
+        if (!se64_watch.done && kill(child, 0) == 0) {
+            LOGW("nativeRequestShutdown: escalating driver child pid=%d to SIGKILL", (int)child);
+            kill(child, SIGKILL);
+        }
+    }
+    se64_present_ahb_stop();
+}
+#else
+JNIEXPORT void JNICALL
+Java_com_plum_se64_Se64Activity_nativeRequestShutdown(JNIEnv *env, jclass cls)
+{
+    (void)env; (void)cls;
 }
 #endif
 
@@ -1287,7 +1326,16 @@ static int se64_driver_run(void)
                 return 1;
             }
         }
-        child = fork();
+        {
+            pid_t parent_pid = getpid();
+            child = fork();
+            if (child == 0) {
+                /* Kernel-enforced orphan protection: if com.plum.se64 dies for any reason
+                 * (Recents swipe, Process.killProcess, LMK), the driver child dies immediately. */
+                (void)prctl(PR_SET_PDEATHSIG, SIGKILL);
+                if (getppid() != parent_pid) _exit(127);
+            }
+        }
         if (child < 0) {
             LOGE("fork driver failed: %s", strerror(errno));
             close(pipes[0]); close(pipes[1]);

@@ -600,9 +600,9 @@ public class SDLActivity extends Activity implements View.OnSystemUiVisibilityCh
             // Send Quit event to "SDLThread" thread
             SDLActivity.nativeSendQuit();
 
-            // Wait for "SDLThread" thread to end
+            // Wait for "SDLThread" thread to end (bounded so a paused/stuck thread cannot deadlock onDestroy)
             try {
-                SDLActivity.mSDLThread.join();
+                SDLActivity.mSDLThread.join(3000);
             } catch(Exception e) {
                 Log.v(TAG, "Problem stopping SDLThread: " + e);
             }
