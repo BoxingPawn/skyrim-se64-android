@@ -291,7 +291,7 @@ static void se64_diag_env(void)
         "SE64_DISPLAY_HZ", "SE64_PRESENT_FPS_CAP", "SE64_PRESENT_MIN_INTERVAL_MS",
         "SE64_PRESENT_AHB", "SE64_PRESENT_AHB_PREROT", "SE64_PRESENT_AHB_STRETCH", "SE64_PRESENT_AHB_ASYNC_FENCE",
         "SE64_PRESENT_AHB_FSR", "SE64_PRESENT_AHB_FSR_SHARP", "SE64_PRESENT_AHB_OUT_SIZE", "SE64_RENDER_RES",
-        "SE64_DXVK_FLUSH_US", "SE64_DXVK_CACHED_DYN", "SE64_ENGFIXES", "SE64_CTDFIXES", "SE64_BRLOCK_OFF",
+        "SE64_DXVK_FLUSH_US", "SE64_DXVK_CACHED_DYN", "SE64_ENGFIXES", "SE64_MNFIX", "SE64_CTDFIXES", "SE64_BRLOCK_OFF",
         "SE64_SYNC_FAST", "SE64_ROUTE_FAST", "SE64_JOB_BACKOFF_US",
         "SE64_D3D11_FAST_ADOPT", "SE64_NT_PRELOAD", "SE64_EARLY_BANDS_FIRST", "SE64_FAST_READFILE",
         "SE64_MODS_DIR", "SE64_COOP_IPC_SOCKET", "SE64_COOP_ACTIVE_ACTORS",
@@ -1098,6 +1098,10 @@ static int se64_driver_run(void)
     se64_driver_setenv_profile("SE64_SCRIPT_KEYS", "");
     se64_driver_setenv_profile("SE64_SCRIPT_EVENTS", "");
     se64_driver_setenv_profile("SE64_PREFS_PROFILE", "default");
+    /* Native hot-kernel & CTD-fix defaults (overridable via se64.env). */
+    se64_driver_setenv_profile("SE64_ENGFIXES", "1");
+    se64_driver_setenv_profile("SE64_MNFIX", "2");
+    se64_driver_setenv_profile("SE64_CTDFIXES", "1");
     se64_driver_apply_env_overrides();
     /* Control-file poller targets (docs/SE64-LIVECTL.md): the PRIMARY path is
      * the app-private files dir (app-owned, no FUSE ownership games); the

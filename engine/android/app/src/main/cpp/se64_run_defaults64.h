@@ -259,7 +259,10 @@ static const char se64_run_defaults_env[] =
     "SE64_DISPLAY_HZ=120\n"
     "SE64_DXVK_MAX_FRAME_LATENCY=1\n"
     "SE64_DXVK_FLUSH_US=8000\n"
-    "SE64_DXVK_COMPILER_THREADS=2\n";
+    "SE64_DXVK_COMPILER_THREADS=2\n"
+    "SE64_ENGFIXES=1\n"
+    "SE64_MNFIX=2\n"
+    "SE64_CTDFIXES=1\n";
 
 typedef struct { const char *name; const char *data; size_t size; } Se64RunDefaultFile;
 

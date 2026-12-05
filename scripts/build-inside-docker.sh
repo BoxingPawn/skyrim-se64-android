@@ -544,9 +544,18 @@ PY
   NTSRC="$WORK/ntsrc"
   NTARM="$WORK/ntarm"
   if [ -s "$WORK/jnilibs/arm64-v8a/libse64native.so" ] && [ -s "$NTSRC/report.json" ]; then
-    NT_SEEDS="$("$PY" -c 'import json,sys; print(int(json.load(open(sys.argv[1])).get("leaf_targets",{}).get("data_seeds",0)))' "$NTSRC/report.json" 2>/dev/null || echo 0)"
-    if [ "${NT_SEEDS:-0}" -eq 0 ]; then
-      echo "NOTE: Upgrading Stage 7c Native Tier to include --data-code-pointers and --lea-code-pointers..."
+    NT_UPGRADE="$("$PY" - "$NTSRC/report.json" <<'PY'
+import json, sys
+r = json.load(open(sys.argv[1]))
+seeds = int(r.get("leaf_targets", {}).get("data_seeds", 0))
+redist_rows = len(r.get("redist_nt", {}).get("rows", []))
+mnfix = bool(r.get("mnfixes_main"))
+merged = bool(r.get("merge_fragments"))
+print("ok" if (seeds > 0 and redist_rows > 0 and mnfix and merged) else f"upgrade(seeds={seeds},redist_rows={redist_rows},mnfix={mnfix},merged={merged})")
+PY
+    )"
+    if [ "$NT_UPGRADE" != "ok" ]; then
+      echo "NOTE: Upgrading Stage 7c Native Tier ($NT_UPGRADE -> --extra-image d3dx9_42/x3daudio1_7 --redist-nt --redist-guard --redist-subset --merge-fragments --mnfixes)..."
       rm -rf "$NTSRC" "$NTARM" "$WORK/jnilibs/arm64-v8a/libse64native.so"
     fi
   fi
@@ -563,7 +572,11 @@ PY
       --flags-passthrough --test-mem-flags --rep-string-flags \
       --switch-heuristic --switch-lea-base --itail-fast --call-check-split \
       --inline-leaves 12 --abi-v2-pub --abi-v2 --bridge-direct \
-      --engfixes --ctdfixes \
+      --merge-fragments \
+      --extra-image "d3dx9_42:$REDIST_DIR/d3dx9_42.dll:0x180000000" \
+      --extra-image "x3daudio1_7:$REDIST_DIR/X3DAudio1_7.dll:0x400000" \
+      --redist-nt --redist-guard --redist-subset \
+      --engfixes --mnfixes --ctdfixes \
       --jobs "$JOBS"
 
     NT_CDIR="$NTSRC/src"

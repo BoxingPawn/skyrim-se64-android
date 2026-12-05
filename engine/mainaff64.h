@@ -83,6 +83,34 @@ static int se64_mainaff_prime64(const char *sysfs, const uint64_t *full, uint64_
     return !all;
 }
 
+/* non-little set of `online` (CPUs strictly faster than the minimum cpuinfo_max_freq).
+ * Used as a fallback when Samsung GOS/thermal hotplugs the prime core offline so main
+ * stays on performance cores instead of getting scheduled on efficiency cores. */
+static int se64_mainaff_fast_online64(const char *sysfs, uint64_t online, uint64_t *out) {
+    unsigned long long f[64] = {0}, mn = ~UINT64_C(0), mx = 0;
+    int n = 0;
+    for (int i = 0; i < 64; ++i) {
+        if (!(online >> i & 1)) continue;
+        char p[512];
+        snprintf(p, sizeof p, "%s/cpu%d/cpufreq/cpuinfo_max_freq", sysfs ? sysfs : "/sys/devices/system/cpu", i);
+        FILE *fp = fopen(p, "r");
+        if (!fp) continue;
+        unsigned long long v = 0;
+        if (fscanf(fp, "%llu", &v) == 1 && v) {
+            f[i] = v;
+            if (v < mn) mn = v;
+            if (v > mx) mx = v;
+            ++n;
+        }
+        fclose(fp);
+    }
+    if (!n || !mx || mn == mx) return 0;
+    *out = 0;
+    for (int i = 0; i < 64; ++i)
+        if ((online >> i & 1) && f[i] > mn) *out |= UINT64_C(1) << i;
+    return *out != 0 && *out != online;
+}
+
 /* parse switch content. 1 = pin to *out, 0 = "nothing to pin" (homogeneous prime / mask == full), -1 = garbage */
 static int se64_mainaff_parse64(const char *buf, const char *sysfs, const uint64_t *full, uint64_t *out) {
     while (*buf == ' ' || *buf == '\t') ++buf;
@@ -207,8 +235,19 @@ static int se64_mainaff_apply_path64(SeMainAff64 *s, const char *path, int start
         uint64_t cur = 0;
         if (!pin || se64_mainaff_get64(s->main_tid, &cur) || cur == want) { pthread_mutex_unlock(&s->lock); return 0; }
         int rr = se64_mainaff_set64(s->main_tid, &want);
+        uint64_t applied = want;
+        if (rr == EINVAL && (cur & want) == 0) {
+            /* Prime core was hotplugged offline (e.g. Samsung GOS thermal): keep main on online
+             * performance cores instead of letting it drop onto little efficiency cores. */
+            uint64_t fb = 0;
+            if (se64_mainaff_fast_online64(s->sysfs, cur, &fb) && fb != cur &&
+                se64_mainaff_set64(s->main_tid, &fb) == 0) {
+                applied = fb;
+                rr = 0;
+            }
+        }
         long tid = s->main_tid; pthread_mutex_unlock(&s->lock);
-        fprintf(stderr, "nt64 control mainaff reapplied=%llx was=%llx tid=%ld rc=%d\n", (unsigned long long)want, (unsigned long long)cur, tid, rr);
+        fprintf(stderr, "nt64 control mainaff reapplied=%llx was=%llx tid=%ld rc=%d\n", (unsigned long long)applied, (unsigned long long)cur, tid, rr);
         return !rr;
     }
     const uint64_t *m = pin ? &want : &s->full;

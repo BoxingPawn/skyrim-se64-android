@@ -480,8 +480,15 @@ unsafe fn nt_lookup_direct(target: u64) -> Option<SeNtFn64> {
 /// (4) turn-wrapped `c->dispatch` fallback.
 #[inline]
 unsafe fn nt_dispatch_one(c: *mut SeCpu, target: u64, _resume: u64, rsp_after_push: u64) -> i32 {
-    // 1. Hot path: Direct JIT-to-JIT / Clang -O2 hot-kernel call (zero dispatcher, zero turn!)
-    if target < 0x7000_000000 {
+    // 1. Hot path: Direct JIT-to-JIT / Clang -O2 hot-kernel call (zero dispatcher, zero turn!).
+    // Only take this fast path when libse64jit.so IS the armed NT library (NT_TURN_ENTER bound)
+    // or in standalone unit tests (c->dispatch is None). In Expert AOT mode libse64native.so owns
+    // NT and libse64jit.so is only a safety-net fallback for rare unharvested targets; falling
+    // through to c->dispatch immediately bounces callees back into Clang -O2 libse64native.so
+    // instead of recursively JIT-compiling thousands of duplicate functions.
+    if target < 0x7000_000000
+        && (!NT_TURN_ENTER.load(Ordering::Acquire).is_null() || (*c).dispatch.is_none())
+    {
         if let Some(func) = crate::nt_fast_lookup_global(target) {
             return func(c);
         }

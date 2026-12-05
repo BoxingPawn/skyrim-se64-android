@@ -108,18 +108,19 @@ body_done:
     driver=once(driver,'static int dispatch(SeCpu*,uint64_t);',helper+'\nstatic int dispatch(SeCpu*,uint64_t);')
     anchor='default:if(child_dispatch_armed)fprintf(stderr,"unresolved_original_dispatch '
     hook='''default:{
- if(!main_continuation_active){int jit_rc=0;if(child_try_jit64(c,target,&jit_rc))return jit_rc;}
  int bundle_enabled=0;
 #if defined(__ANDROID__)
- /* Android always resolves the packaged bundle and stops on unknown bodies
-  * unless libse64jit.so is active (Lazy APK). */
+ /* Android always resolves the packaged AOT bundle first (when present) and falls
+  * back to libse64jit.so only when the bundle is absent (Lazy APK) or misses a rare
+  * unharvested target (Expert AOT safety net). */
  bundle_enabled=1;
 #else
  const char*strict_bundle=getenv("SE64_BODY_BUNDLE_STRICT");
  int bundle_strict=strict_bundle&&!strcmp(strict_bundle,"1");
 bundle_enabled=getenv("SE64_BODY_BUNDLE")!=NULL||bundle_strict;
 #endif
- if(bundle_enabled){static SeBodyBundleHandle64 bundle;int body_status=0;int found=se_body_bundle_call64(&bundle,c,target,"RUNTIME",&body_status);se64_perf_body64(found);if(found==1)return body_status;if(found<=0){
+ static int bundle_absent;
+ if(bundle_enabled&&!__atomic_load_n(&bundle_absent,__ATOMIC_ACQUIRE)){static SeBodyBundleHandle64 bundle;int body_status=0;int found=se_body_bundle_call64(&bundle,c,target,"RUNTIME",&body_status);se64_perf_body64(found);if(found==1)return body_status;if(found<0&&!__atomic_load_n(&bundle.module,__ATOMIC_ACQUIRE))__atomic_store_n(&bundle_absent,1,__ATOMIC_RELEASE);if(found<=0){
   int jit_rc=0;if(child_try_jit64(c,target,&jit_rc))return jit_rc;
 #if defined(__ANDROID__)
 return se_body_bundle_unknown_detail64(&bundle,c,target);

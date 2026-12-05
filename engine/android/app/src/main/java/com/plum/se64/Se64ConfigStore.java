@@ -1226,6 +1226,7 @@ public final class Se64ConfigStore {
         managed.put("SE64_PERF_ADPF", cfg.perfBoost ? "1" : "0");
         managed.put("SE64_PERF_AFFINITY", cfg.perfBoost ? "1" : "0");
         managed.put("SE64_ENGFIXES", cfg.engFixes ? "1" : "0");
+        managed.put("SE64_MNFIX", cfg.engFixes ? "2" : "0");
         managed.put("SE64_CTDFIXES", cfg.ctdFixes ? "1" : "0");
         managed.put("SE64_SKSE", cfg.skse ? "1" : "0");
         if (coOpActiveActorsOverride != null) {
@@ -1644,6 +1645,7 @@ public final class Se64ConfigStore {
                     + "SE64_DXVK_FLUSH_US=8000\n"
                     + "SE64_DXVK_COMPILER_THREADS=2\n"
                     + "SE64_ENGFIXES=1\n"
+                    + "SE64_MNFIX=2\n"
                     + "SE64_CTDFIXES=1\n"
                     + "SE64_SKSE=1\n";
 }

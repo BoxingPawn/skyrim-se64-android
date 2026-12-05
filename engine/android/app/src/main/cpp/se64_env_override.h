@@ -280,6 +280,8 @@ static inline int se64_env_override_valid(const char *key, const char *value)
     if (!strcmp(key, "SE64_AUDIO_OUTPUT")) return !strcmp(value, "null");
     /* engfixes: opt-in provably-exact native hot-function kernels (0|1, default OFF). */
     if (!strcmp(key, "SE64_ENGFIXES")) return !strcmp(value, "0") || !strcmp(value, "1");
+    /* mnfix: exact native kernels for d3dx9_42 + world 3x4 upload (0=off, 1=ordered, 2=fenced). */
+    if (!strcmp(key, "SE64_MNFIX")) return value[0] >= '0' && value[0] <= '2' && value[1] == '\0';
     /* brlock: asymmetric owner-thread Dekker fast lock for bridge_lock (default ON; 1 disables). */
     if (!strcmp(key, "SE64_BRLOCK_OFF")) return !strcmp(value, "0") || !strcmp(value, "1");
     /* syncfast: lock-free atomic + Linux futex fast path for SeSemaphore & SeEvent (default ON; 0 disables). */
@@ -348,7 +350,7 @@ static inline unsigned se64_env_override_file(const char *path,
         "SE64_LIMSLEEP",
         "SE64_AUDIO_NULL_MIXER", "SE64_REVERB_BYPASS", "SE64_AUDIO_CPUS", "SE64_AUDIO_OUTPUT",
         "SE64_DXVK_CACHED_DYN", "SE64_DXVK_FLUSH_US",
-        "SE64_ENGFIXES", "SE64_CTDFIXES", "SE64_NT_LIB", "SE64_PHYSICAL_PAD",
+        "SE64_ENGFIXES", "SE64_MNFIX", "SE64_CTDFIXES", "SE64_NT_LIB", "SE64_PHYSICAL_PAD",
         "SE64_BRLOCK_OFF",
         "SE64_SYNC_FAST", "SE64_SYNC_FAST_SPIN_US",
         "SE64_ROUTE_FAST",
