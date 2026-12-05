@@ -811,6 +811,9 @@ typedef struct Se64CoopPuppetAnimState64 {
     uint8_t  last_weapon_drawn;
     uint8_t  last_sneaking;
     uint8_t  last_sprinting;
+    uint8_t  last_blocking;
+    uint8_t  last_jumping;
+    uint8_t  last_bleeding_out;
     int32_t  last_rhand_type;
     int32_t  last_lhand_type;
     uint16_t last_event_seq;
@@ -897,9 +900,12 @@ static inline int se64_coop_pvis_apply_puppet_anim64(
     memcpy(st->prev_pos, rp->pos, sizeof(st->prev_pos));
     st->prev_ns = now_ns;
 
-    uint8_t want_sneak  = ((rp->flags & (1u << 1)) || (has_bmask && (bmask & SE64_COOP_ABOOL_SNEAKING))) ? 1u : 0u;
-    uint8_t want_sprint = ((rp->flags & (1u << 2)) || (has_bmask && (bmask & SE64_COOP_ABOOL_SPRINTING))) ? 1u : 0u;
-    uint8_t want_drawn  = ((rp->flags & (1u << 3)) || (has_bmask && (bmask & SE64_COOP_ABOOL_WEAPON_DRAWN))) ? 1u : 0u;
+    uint8_t want_sneak    = ((rp->flags & (1u << 1)) || (has_bmask && (bmask & SE64_COOP_ABOOL_SNEAKING))) ? 1u : 0u;
+    uint8_t want_sprint   = ((rp->flags & (1u << 2)) || (has_bmask && (bmask & SE64_COOP_ABOOL_SPRINTING))) ? 1u : 0u;
+    uint8_t want_drawn    = ((rp->flags & (1u << 3)) || (has_bmask && (bmask & SE64_COOP_ABOOL_WEAPON_DRAWN))) ? 1u : 0u;
+    uint8_t want_block    = (has_bmask && (bmask & SE64_COOP_ABOOL_BLOCKING)) ? 1u : 0u;
+    uint8_t want_jump     = (has_bmask && (bmask & SE64_COOP_ABOOL_IN_JUMP)) ? 1u : 0u;
+    uint8_t want_bleedout = (has_bmask && (bmask & SE64_COOP_ABOOL_BLEEDING_OUT)) ? 1u : 0u;
 
     /* Drive continuous Havok graph variables (Speed + SpeedSampled + Direction + states). */
     uint8_t ok = 0u;
@@ -908,6 +914,10 @@ static inline int se64_coop_pvis_apply_puppet_anim64(
     (void)se64_coop_call_set_graph_var_float(c, puppet_va, "Direction", st->smooth_dir_deg, &ok);
     (void)se64_coop_call_set_graph_var_bool(c, puppet_va, "IsSneaking", want_sneak, &ok);
     (void)se64_coop_call_set_graph_var_bool(c, puppet_va, "bIsSprinting", want_sprint, &ok);
+    if (has_bmask) {
+        (void)se64_coop_call_set_graph_var_bool(c, puppet_va, "IsBlocking", want_block, &ok);
+        (void)se64_coop_call_set_graph_var_bool(c, puppet_va, "bInJumpState", want_jump, &ok);
+    }
     if (has_rh && rh_type != st->last_rhand_type) {
         (void)se64_coop_call_set_graph_var_int(c, puppet_va, "iRightHandType", rh_type, &ok);
         st->last_rhand_type = rh_type;
@@ -945,6 +955,23 @@ static inline int se64_coop_pvis_apply_puppet_anim64(
         (void)se64_coop_call_notify_anim_graph(c, puppet_va, want_sprint ? "SprintStart" : "SprintStop", &ok);
         st->last_sprinting = want_sprint;
         ++st->events_fired;
+    }
+    if (has_bmask) {
+        if (want_block != st->last_blocking) {
+            (void)se64_coop_call_notify_anim_graph(c, puppet_va, want_block ? "blockStart" : "blockStop", &ok);
+            st->last_blocking = want_block;
+            ++st->events_fired;
+        }
+        if (want_jump && !st->last_jumping) {
+            (void)se64_coop_call_notify_anim_graph(c, puppet_va, "JumpStandingStart", &ok);
+            ++st->events_fired;
+        }
+        st->last_jumping = want_jump;
+        if (want_bleedout != st->last_bleeding_out) {
+            (void)se64_coop_call_notify_anim_graph(c, puppet_va, want_bleedout ? "BleedoutStart" : "BleedoutStop", &ok);
+            st->last_bleeding_out = want_bleedout;
+            ++st->events_fired;
+        }
     }
 
     /* Discrete AnimEvent firing on monotonic sequence advance. */
@@ -1087,15 +1114,36 @@ static inline int se64_coop_pvis_eq_equal64(
     return 1;
 }
 
-/* Safely obtain an actor's BipedAnim* via Actor::vt+0x3f8 (requires guest turn) or read NULL if unavailable. */
+/* Safely obtain an actor's 3rd-person full-body BipedAnim* via Actor::vt+0x3f0(actor, false).
+ * Crucial for PlayerCharacter (0x14) in first-person view: vt+0x3f8 returns the 1st-person arms
+ * biped (missing body/boots/helmet!), whereas vt+0x3f0(false) ALWAYS returns the full 3rd-person biped! */
 static inline int se64_coop_call_get_biped(SeCpu *c, uint64_t actor_va, uint64_t *biped_out) {
     if (!biped_out) return SE64_WH_ERR_ARG;
     *biped_out = 0u;
     int vrc = se64_coop_validate_actor64(c, actor_va);
     if (vrc != SE64_WH_OK) return vrc;
     uint64_t vt_va = 0u, fn_va = 0u;
-    if (!se64_wh_try_load_u64(c, actor_va, &vt_va) || !vt_va ||
-        !se64_wh_try_load_u64(c, vt_va + SE64_PVIS_VT_ACTOR_GET_BIPED, &fn_va) || !fn_va) {
+    if (!se64_wh_try_load_u64(c, actor_va, &vt_va) || !vt_va) {
+        return SE64_WH_ERR_MEMORY;
+    }
+    if (se64_wh_try_load_u64(c, vt_va + SE64_PVIS_VT_ACTOR_GET_BIPED_1P, &fn_va) && fn_va) {
+        Se64CoopWin64Call64 call;
+        memset(&call, 0, sizeof(call));
+        call.va        = fn_va;
+        call.arg_count = 2u;
+        call.iargs[0]  = actor_va;
+        call.iargs[1]  = 0u; /* firstPerson = false -> full 3rd-person BipedAnim */
+        uint64_t rax = 0u;
+        int rc = se64_coop_guest_call64(c, &call, &rax);
+        if (rc == SE64_WH_OK && rax) {
+            uint64_t bip = 0u;
+            if (se64_wh_try_load_u64(c, rax, &bip) && bip) {
+                *biped_out = bip;
+                return SE64_WH_OK;
+            }
+        }
+    }
+    if (!se64_wh_try_load_u64(c, vt_va + SE64_PVIS_VT_ACTOR_GET_BIPED, &fn_va) || !fn_va) {
         return SE64_WH_ERR_MEMORY;
     }
     Se64CoopWin64Call64 call;
@@ -1439,6 +1487,22 @@ static inline int se64_coop_call_unequip_shout(SeCpu *c, uint64_t actor_va, uint
     return se64_coop_guest_call64(c, &call, NULL);
 }
 
+static inline int se64_coop_call_unequip_all(SeCpu *c, uint64_t actor_va) {
+    int vrc = se64_coop_validate_actor64(c, actor_va);
+    if (vrc != SE64_WH_OK) return vrc;
+    uint64_t mgr_va = 0u;
+    if (!se64_wh_try_load_u64(c, SE64_COOP_VA_ACTOR_EQUIP_MGR, &mgr_va))
+        return SE64_WH_ERR_MEMORY;
+    if (!mgr_va) return SE64_WH_ERR_NULL_SINGLETON;
+    Se64CoopWin64Call64 call;
+    memset(&call, 0, sizeof(call));
+    call.va        = SE64_COOP_VA(SE64_PVIS_RVA_FN_UNEQUIP_ALL);
+    call.arg_count = 2u;
+    call.iargs[0]  = mgr_va;
+    call.iargs[1]  = actor_va;
+    return se64_coop_guest_call64(c, &call, NULL);
+}
+
 static inline int se64_pvis_equip_hand_item_(
     SeCpu *c, uint64_t puppet_va, uint32_t old_fid, uint32_t new_fid,
     uint32_t hand /* 0=Left, 1=Right */, Se64CoopPvisStats64 *stats
@@ -1456,7 +1520,7 @@ static inline int se64_pvis_equip_hand_item_(
             if (oft == SE64_PVIS_FT_SPEL) {
                 (void)se64_coop_call_unequip_spell(c, puppet_va, old_va, hand);
             } else {
-                (void)se64_coop_call_unequip_object_ex(c, puppet_va, old_va, 1u, slot_va, 0, 1, 0, 1);
+                (void)se64_coop_call_unequip_object_ex(c, puppet_va, old_va, 1u, slot_va, 0, 1, 0, 0);
             }
             if (stats) ++stats->unequip_calls;
         }
@@ -1480,9 +1544,9 @@ static inline int se64_pvis_equip_hand_item_(
                         if (stats) ++stats->item_adds;
                     }
                 }
-                /* Shields/armor use NULL slot so ActorEquipManager picks the shield/body slot automatically. */
+                /* Shields/armor use NULL slot; match STR Equip(..., queue=false, force=true, sound=false, applyNow=false). */
                 uint64_t use_slot = (nft == SE64_PVIS_FT_WEAP) ? slot_va : 0u;
-                if (se64_coop_call_equip_object_ex(c, puppet_va, new_va, 1u, use_slot, 0, 1, 0, 1) == SE64_WH_OK) {
+                if (se64_coop_call_equip_object_ex(c, puppet_va, new_va, 1u, use_slot, 0, 1, 0, 0) == SE64_WH_OK) {
                     if (stats) ++stats->equip_calls;
                 } else if (stats) {
                     ++stats->call_errors;
@@ -1493,7 +1557,9 @@ static inline int se64_pvis_equip_hand_item_(
     return SE64_WH_OK;
 }
 
-/* Diff-apply target Equipment onto a live puppet without leaking items or crashing on spells. */
+/* Diff-apply target Equipment onto a live puppet without leaking items or crashing on spells.
+ * When `applied` is empty (initial equip after spawn or 3D rebuild), invokes UnequipAll first so
+ * no stale ExtraWorn flags or default outfit pieces block ActorEquipManager::EquipObject! */
 static inline int se64_coop_pvis_apply_equipment64(
     SeCpu *c,
     uint64_t puppet_va,
@@ -1504,6 +1570,13 @@ static inline int se64_coop_pvis_apply_equipment64(
     if (!c || !puppet_va || !applied || !target) return SE64_WH_ERR_ARG;
     int vrc = se64_coop_validate_actor64(c, puppet_va);
     if (vrc != SE64_WH_OK) return vrc;
+
+    int is_initial = (applied->revision == 0u && applied->armor_count == 0u &&
+                      applied->right_form_id == 0u && applied->left_form_id == 0u &&
+                      applied->ammo_form_id == 0u && applied->shout_form_id == 0u);
+    if (is_initial) {
+        (void)se64_coop_call_unequip_all(c, puppet_va);
+    }
 
     /* 1. Unequip armor pieces removed since last applied snapshot. */
     for (uint32_t i = 0u; i < applied->armor_count && i < SE64_COOP_MAX_EQUIP_ARMOR; ++i) {
@@ -1516,13 +1589,13 @@ static inline int se64_coop_pvis_apply_equipment64(
         if (!still) {
             uint64_t ava = 0u;
             if (se64_wh_lookup_form64(c, old_a, &ava) == SE64_WH_OK && ava) {
-                (void)se64_coop_call_unequip_object_ex(c, puppet_va, ava, 1u, 0u, 0, 1, 0, 1);
+                (void)se64_coop_call_unequip_object_ex(c, puppet_va, ava, 1u, 0u, 0, 1, 0, 0);
                 if (stats) ++stats->unequip_calls;
             }
         }
     }
 
-    /* 2. Equip newly added armor pieces. */
+    /* 2. Equip newly added armor pieces (match STR flags: queue=0, force=1, sound=0, applyNow=0). */
     for (uint32_t j = 0u; j < target->armor_count && j < SE64_COOP_MAX_EQUIP_ARMOR; ++j) {
         uint32_t new_a = target->armor_form_ids[j];
         if (!new_a) continue;
@@ -1540,7 +1613,7 @@ static inline int se64_coop_pvis_apply_equipment64(
                         ++stats->item_adds;
                     }
                 }
-                if (se64_coop_call_equip_object_ex(c, puppet_va, ava, 1u, 0u, 0, 1, 0, 1) == SE64_WH_OK) {
+                if (se64_coop_call_equip_object_ex(c, puppet_va, ava, 1u, 0u, 0, 1, 0, 0) == SE64_WH_OK) {
                     if (stats) ++stats->equip_calls;
                 } else if (stats) {
                     ++stats->call_errors;
@@ -1558,7 +1631,7 @@ static inline int se64_coop_pvis_apply_equipment64(
         if (applied->ammo_form_id) {
             uint64_t ova = 0u;
             if (se64_wh_lookup_form64(c, applied->ammo_form_id, &ova) == SE64_WH_OK && ova) {
-                (void)se64_coop_call_unequip_object_ex(c, puppet_va, ova, 1u, 0u, 0, 1, 0, 1);
+                (void)se64_coop_call_unequip_object_ex(c, puppet_va, ova, 1u, 0u, 0, 1, 0, 0);
                 if (stats) ++stats->unequip_calls;
             }
         }
@@ -1572,7 +1645,7 @@ static inline int se64_coop_pvis_apply_equipment64(
                         ++stats->item_adds;
                     }
                 }
-                if (se64_coop_call_equip_object_ex(c, puppet_va, nva, 1u, 0u, 0, 1, 0, 1) == SE64_WH_OK && stats) {
+                if (se64_coop_call_equip_object_ex(c, puppet_va, nva, 1u, 0u, 0, 1, 0, 0) == SE64_WH_OK && stats) {
                     ++stats->equip_calls;
                 }
             }
@@ -1814,6 +1887,32 @@ static inline int se64_coop_call_npc_copy_appearance(SeCpu *c, uint64_t dst_npc_
     return se64_coop_guest_call64(c, &call, NULL);
 }
 
+static inline int se64_coop_call_npc_clear_headparts(SeCpu *c, uint64_t npc_va) {
+    if (!c || !npc_va) return SE64_WH_ERR_ARG;
+    Se64CoopWin64Call64 call;
+    memset(&call, 0, sizeof(call));
+    call.va        = SE64_COOP_VA(SE64_PVIS_RVA_FN_NPC_CLEAR_HEADPARTS);
+    call.arg_count = 1u;
+    call.iargs[0]  = npc_va;
+    return se64_coop_guest_call64(c, &call, NULL);
+}
+
+static inline int se64_coop_call_npc_set_default_outfit(
+    SeCpu *c, uint64_t npc_va, uint64_t outfit_va
+) {
+    if (!c || !npc_va) return SE64_WH_ERR_ARG;
+    Se64CoopWin64Call64 call;
+    memset(&call, 0, sizeof(call));
+    call.va        = SE64_COOP_VA(SE64_PVIS_RVA_FN_NPC_SET_DEFAULT_OUTFIT);
+    call.arg_count = 2u;
+    call.iargs[0]  = npc_va;
+    call.iargs[1]  = outfit_va;
+    return se64_coop_guest_call64(c, &call, NULL);
+}
+
+/* Disassembly of 0x1403b8870 (TESNPC::ChangeHeadPart):
+ *   arg2 (r8b) = removeSameType   (1 = remove existing part of same BGSHeadPart::type before adding!)
+ *   arg3 (r9b) = skipIfRaceDefault (0 = ALWAYS add the part; 1 = omit if it matches race default!) */
 static inline int se64_coop_call_npc_change_headpart(
     SeCpu *c, uint64_t npc_va, uint64_t headpart_va
 ) {
@@ -1824,8 +1923,8 @@ static inline int se64_coop_call_npc_change_headpart(
     call.arg_count = 4u;
     call.iargs[0]  = npc_va;
     call.iargs[1]  = headpart_va;
-    call.iargs[2]  = 0u; /* removeExtraParts */
-    call.iargs[3]  = 1u; /* markChanged */
+    call.iargs[2]  = 1u; /* removeSameType = true */
+    call.iargs[3]  = 0u; /* skipIfRaceDefault = false */
     return se64_coop_guest_call64(c, &call, NULL);
 }
 
@@ -1949,26 +2048,41 @@ static inline int se64_coop_call_queue_ninode_update_nodarkface(
     return rc;
 }
 
-/* Apply a complete Se64CoopAppearanceSnapshot64 onto a dedicated per-slot TESNPC
- * (SE64CoopPuppet_Slot0..3) and rebuild the live puppet's 3D head/body with ZERO dark-face bug! */
-static inline int se64_coop_pvis_apply_appearance64(
-    SeCpu *c,
-    uint64_t puppet_va,
-    uint64_t slot_npc_va,
-    const Se64CoopAppearanceSnapshot64 *app,
-    Se64CoopPvisStats64 *stats
-) {
-    if (!c || !puppet_va || !slot_npc_va || !app) return SE64_WH_ERR_ARG;
-    int vrc = se64_coop_validate_actor64(c, puppet_va);
-    if (vrc != SE64_WH_OK) return vrc;
+/* Vanilla Skyrim.esm Type-1 (Face) BGSHeadPart FormIDs per race/sex.
+ * Used as a safety guarantee if a player's TESNPC::headParts omits the default race Face headpart. */
+static inline uint32_t se64_pvis_default_face_hdpt_(uint32_t race_fid, uint8_t is_female) {
+    switch (race_fid) {
+        case UINT32_C(0x00013746): return is_female ? UINT32_C(0x00051624) : UINT32_C(0x00051623); /* Nord */
+        case UINT32_C(0x00013744): return is_female ? UINT32_C(0x00051622) : UINT32_C(0x00051621); /* Imperial */
+        case UINT32_C(0x00013741): return is_female ? UINT32_C(0x00051618) : UINT32_C(0x00051617); /* Breton */
+        case UINT32_C(0x00013748): return is_female ? UINT32_C(0x00051628) : UINT32_C(0x00051627); /* Redguard */
+        case UINT32_C(0x00013742): return is_female ? UINT32_C(0x0005161c) : UINT32_C(0x0005161b); /* DarkElf */
+        case UINT32_C(0x00013743): return is_female ? UINT32_C(0x00051620) : UINT32_C(0x0005161f); /* HighElf */
+        case UINT32_C(0x00013749): return is_female ? UINT32_C(0x0005162a) : UINT32_C(0x00051629); /* WoodElf */
+        case UINT32_C(0x00013747): return is_female ? UINT32_C(0x00051626) : UINT32_C(0x00051625); /* Orc */
+        case UINT32_C(0x00013745): return is_female ? UINT32_C(0x00051636) : UINT32_C(0x00051635); /* Khajiit */
+        case UINT32_C(0x00013740): return is_female ? UINT32_C(0x00051615) : UINT32_C(0x00051614); /* Argonian */
+        default:                   return is_female ? UINT32_C(0x00051624) : UINT32_C(0x00051623); /* Nord */
+    }
+}
 
+/* Pre-spawn / base-form TESNPC configuration (matching Skyrim Together Reborn & SkyMP):
+ * Writes sex, race, height, weight, skin RGB, hair color, clean Face+HeadParts, FaceData morphs,
+ * display name, and clears defaultOutfit (so FarmClothes01 never fights with synced player armor).
+ * Safe to invoke BEFORE CreateRefAtLocation so the very first Load3D constructs the exact face & body! */
+static inline int se64_coop_pvis_configure_slot_npc64(
+    SeCpu *c,
+    uint64_t slot_npc_va,
+    const Se64CoopAppearanceSnapshot64 *app
+) {
+    if (!c || !slot_npc_va || !app) return SE64_WH_ERR_ARG;
     uint8_t ftype = 0u;
     if (!se64_wh_try_load_u8(c, slot_npc_va + SE64_WH_OFF_FORM_TYPE, &ftype) ||
         ftype != SE64_PVIS_FT_NPC) {
         return SE64_WH_ERR_BAD_TYPE;
     }
 
-    /* 1. Ensure IsCharGenFacePreset (bit 2) and Female (bit 0) on slot TESNPC via TESActorBaseData::SetFlag. */
+    /* 1. Female (bit 0) and IsCharGenFacePreset (bit 2 = forces dynamic FaceGen, no dark face). */
     Se64CoopWin64Call64 flag_call;
     memset(&flag_call, 0, sizeof(flag_call));
     flag_call.va        = SE64_COOP_VA(SE64_COOP_RVA_FN_ACTORBASE_SET_FLAG);
@@ -1983,22 +2097,20 @@ static inline int se64_coop_pvis_apply_appearance64(
     flag_call.iargs[2]  = 1u;
     (void)se64_coop_guest_call64(c, &flag_call, NULL);
 
-    /* 2. Race (both TESNPC+0x158 and live Actor::SetRace_Impl if race changed). */
-    if (app->race_form_id != 0u) {
-        uint64_t race_va = 0u;
-        uint8_t rft = 0u;
-        if (se64_wh_lookup_form64(c, app->race_form_id, &race_va) == SE64_WH_OK && race_va &&
-            se64_wh_try_load_u8(c, race_va + SE64_WH_OFF_FORM_TYPE, &rft) && rft == SE64_PVIS_FT_RACE) {
-            uint64_t cur_race = 0u;
-            (void)se64_wh_try_load_u64(c, slot_npc_va + SE64_PVIS_OFF_NPC_RACE, &cur_race);
-            (void)se64_coop_try_store_u64(c, slot_npc_va + SE64_PVIS_OFF_NPC_RACE, race_va);
-            if (cur_race != race_va) {
-                (void)se64_coop_call_actor_set_race(c, puppet_va, race_va);
-            }
-        }
+    /* 2. Clear defaultOutfit & sleepOutfit so puppet spawns nude & cleanly wears remote player's armor. */
+    (void)se64_coop_call_npc_set_default_outfit(c, slot_npc_va, 0u);
+    (void)se64_coop_try_store_u64(c, slot_npc_va + SE64_PVIS_OFF_NPC_SLEEP_OUTFIT, 0u);
+
+    /* 3. Race (TESNPC+0x158). */
+    uint32_t eff_race_fid = app->race_form_id ? app->race_form_id : UINT32_C(0x00013746);
+    uint64_t race_va = 0u;
+    uint8_t rft = 0u;
+    if (se64_wh_lookup_form64(c, eff_race_fid, &race_va) == SE64_WH_OK && race_va &&
+        se64_wh_try_load_u8(c, race_va + SE64_WH_OFF_FORM_TYPE, &rft) && rft == SE64_PVIS_FT_RACE) {
+        (void)se64_coop_try_store_u64(c, slot_npc_va + SE64_PVIS_OFF_NPC_RACE, race_va);
     }
 
-    /* 3. Height (+0x1f8) & Weight (+0x1fc). */
+    /* 4. Height (+0x1f8) & Weight (+0x1fc). */
     float wt = isfinite(app->weight) ? app->weight : 50.0f;
     if (wt < 0.0f) wt = 0.0f;
     if (wt > 100.0f) wt = 100.0f;
@@ -2006,14 +2118,14 @@ static inline int se64_coop_pvis_apply_appearance64(
     (void)se64_coop_try_store_f32(c, slot_npc_va + SE64_PVIS_OFF_NPC_HEIGHT, ht);
     (void)se64_coop_try_store_f32(c, slot_npc_va + SE64_PVIS_OFF_NPC_WEIGHT, wt);
 
-    /* 4. Skin tone RGB (+0x246..+0x248). */
+    /* 5. Skin tone RGB (+0x246..+0x248). */
     if (app->skin_rgb[0] || app->skin_rgb[1] || app->skin_rgb[2]) {
         (void)se64_coop_try_store_u8(c, slot_npc_va + SE64_PVIS_OFF_NPC_BODY_TINT_R, app->skin_rgb[0]);
         (void)se64_coop_try_store_u8(c, slot_npc_va + SE64_PVIS_OFF_NPC_BODY_TINT_G, app->skin_rgb[1]);
         (void)se64_coop_try_store_u8(c, slot_npc_va + SE64_PVIS_OFF_NPC_BODY_TINT_B, app->skin_rgb[2]);
     }
 
-    /* 5. Hair Color (BGSColorForm*). */
+    /* 6. Hair Color (BGSColorForm*). */
     if (app->hair_color_form_id != 0u) {
         uint64_t hc_va = 0u;
         uint8_t cft = 0u;
@@ -2023,9 +2135,13 @@ static inline int se64_coop_pvis_apply_appearance64(
         }
     }
 
-    /* 6. HeadParts via TESNPC::ChangeHeadPart (replaces matching part type cleanly via game allocator). */
+    /* 7. HeadParts: clear stale slot parts, guarantee a valid Type-1 Face headpart for this race/sex,
+     * then apply every valid remote HeadPart with (replaceSameType=1, skipIfRaceDefault=0)! */
     uint8_t nhp = app->num_head_parts <= SE64_COOP_MAX_HEAD_PARTS
                       ? app->num_head_parts : (uint8_t)SE64_COOP_MAX_HEAD_PARTS;
+    uint64_t resolved_hps[SE64_COOP_MAX_HEAD_PARTS];
+    uint8_t  resolved_cnt = 0u;
+    int      has_face_part = 0;
     for (uint8_t i = 0u; i < nhp; ++i) {
         uint32_t hfid = app->head_part_fids[i];
         if (!hfid) continue;
@@ -2033,11 +2149,28 @@ static inline int se64_coop_pvis_apply_appearance64(
         uint8_t hft = 0u;
         if (se64_wh_lookup_form64(c, hfid, &hp_va) == SE64_WH_OK && hp_va &&
             se64_wh_try_load_u8(c, hp_va + SE64_WH_OFF_FORM_TYPE, &hft) && hft == SE64_PVIS_FT_HDPT) {
-            (void)se64_coop_call_npc_change_headpart(c, slot_npc_va, hp_va);
+            uint32_t htype = 0u;
+            if (se64_wh_try_load_u32(c, hp_va + SE64_PVIS_OFF_HDPT_TYPE, &htype) && htype == 1u) {
+                has_face_part = 1;
+            }
+            resolved_hps[resolved_cnt++] = hp_va;
         }
     }
+    (void)se64_coop_call_npc_clear_headparts(c, slot_npc_va);
+    if (!has_face_part) {
+        uint32_t def_face_fid = se64_pvis_default_face_hdpt_(eff_race_fid, app->is_female);
+        uint64_t def_face_va = 0u;
+        uint8_t hft = 0u;
+        if (se64_wh_lookup_form64(c, def_face_fid, &def_face_va) == SE64_WH_OK && def_face_va &&
+            se64_wh_try_load_u8(c, def_face_va + SE64_WH_OFF_FORM_TYPE, &hft) && hft == SE64_PVIS_FT_HDPT) {
+            (void)se64_coop_call_npc_change_headpart(c, slot_npc_va, def_face_va);
+        }
+    }
+    for (uint8_t i = 0u; i < resolved_cnt; ++i) {
+        (void)se64_coop_call_npc_change_headpart(c, slot_npc_va, resolved_hps[i]);
+    }
 
-    /* 7. FaceData morphs[19] & parts[4] (slot NPCs have pre-allocated non-sentinel FaceData from NAM9/NAMA!). */
+    /* 8. FaceData morphs[19] & parts[4] (slot NPCs have pre-allocated non-sentinel FaceData from NAM9/NAMA). */
     if (app->has_face_data) {
         uint64_t fd_ptr = 0u;
         if (se64_wh_try_load_u64(c, slot_npc_va + SE64_PVIS_OFF_NPC_FACEDATA, &fd_ptr) &&
@@ -2052,20 +2185,19 @@ static inline int se64_coop_pvis_apply_appearance64(
         }
     }
 
-    /* 8. Display Name via TESFullName::SetFullName (+0xe0). */
+    /* 9. Display Name via TESFullName::SetFullName (+0xe0). */
     if (app->full_name[0] != '\0') {
         (void)se64_coop_call_set_full_name(c, slot_npc_va, app->full_name);
     }
+    return SE64_WH_OK;
+}
 
-    /* 9. Rebuild 3D NiNode & dynamic FaceGen head with bUseFaceGenPreprocessedHeads=0! */
-    int qrc = se64_coop_call_queue_ninode_update_nodarkface(c, puppet_va, 1);
-    if (qrc == SE64_WH_OK) {
-        if (stats) ++stats->ninode_updates;
-    } else if (stats) {
-        ++stats->call_errors;
-    }
-
-    /* 10. Push live skin & hair shader tint vectors onto the rebuilt 3D NiNode! */
+static inline void se64_coop_pvis_apply_tint_colors64(
+    SeCpu *c,
+    uint64_t puppet_va,
+    const Se64CoopAppearanceSnapshot64 *app
+) {
+    if (!c || !puppet_va || !app) return;
     if (app->skin_rgb[0] || app->skin_rgb[1] || app->skin_rgb[2]) {
         float srgb[3] = {
             (float)app->skin_rgb[0] / 255.0f,
@@ -2082,6 +2214,33 @@ static inline int se64_coop_pvis_apply_appearance64(
         };
         (void)se64_coop_call_actor_update_hair_color(c, puppet_va, hrgb);
     }
+}
+
+/* Apply a complete Se64CoopAppearanceSnapshot64 onto a dedicated per-slot TESNPC
+ * (SE64CoopPuppet_Slot0..3) and rebuild the live puppet's 3D head/body with ZERO dark-face bug! */
+static inline int se64_coop_pvis_apply_appearance64(
+    SeCpu *c,
+    uint64_t puppet_va,
+    uint64_t slot_npc_va,
+    const Se64CoopAppearanceSnapshot64 *app,
+    Se64CoopPvisStats64 *stats
+) {
+    if (!c || !puppet_va || !slot_npc_va || !app) return SE64_WH_ERR_ARG;
+    int vrc = se64_coop_validate_actor64(c, puppet_va);
+    if (vrc != SE64_WH_OK) return vrc;
+
+    int crc = se64_coop_pvis_configure_slot_npc64(c, slot_npc_va, app);
+    if (crc != SE64_WH_OK) return crc;
+
+    /* Rebuild 3D NiNode & dynamic FaceGen head with bUseFaceGenPreprocessedHeads=0! */
+    int qrc = se64_coop_call_queue_ninode_update_nodarkface(c, puppet_va, 1);
+    if (qrc == SE64_WH_OK) {
+        if (stats) ++stats->ninode_updates;
+    } else if (stats) {
+        ++stats->call_errors;
+    }
+
+    se64_coop_pvis_apply_tint_colors64(c, puppet_va, app);
 
     if (stats) ++stats->appearance_applies;
     return qrc;

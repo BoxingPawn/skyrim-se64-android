@@ -83,7 +83,7 @@ enum Se64CoopU0Flags64 {
     SE64_COOP_U0_FLAG_IN_DIALOGUE  = (1u << 7)
 };
 
-/* Client -> Sidecar frame kinds (0x01..0x12). */
+/* Client -> Sidecar frame kinds (0x01..0x17). */
 enum Se64CoopCipcC2sKind64 {
     SE64_COOP_CIPC_C2S_HELLO             = 0x01u,
     SE64_COOP_CIPC_C2S_PLAYER_STATE      = 0x02u,
@@ -102,10 +102,15 @@ enum Se64CoopCipcC2sKind64 {
     SE64_COOP_CIPC_C2S_EQUIPMENT         = 0x0Fu,
     SE64_COOP_CIPC_C2S_APPEARANCE        = 0x10u,
     SE64_COOP_CIPC_C2S_ANIM_EVENT        = 0x11u,
-    SE64_COOP_CIPC_C2S_SPELL_CAST        = 0x12u
+    SE64_COOP_CIPC_C2S_SPELL_CAST        = 0x12u,
+    SE64_COOP_CIPC_C2S_NPC_STATE_BATCH   = 0x13u,
+    SE64_COOP_CIPC_C2S_HIT_REQUEST       = 0x14u,
+    SE64_COOP_CIPC_C2S_HEALTH_UPDATE     = 0x15u,
+    SE64_COOP_CIPC_C2S_DEATH             = 0x16u,
+    SE64_COOP_CIPC_C2S_WORLD_TIME        = 0x17u
 };
 
-/* Sidecar -> Client frame kinds (0x81..0x94). */
+/* Sidecar -> Client frame kinds (0x81..0x97). */
 enum Se64CoopCipcS2cKind64 {
     SE64_COOP_CIPC_S2C_WELCOME             = 0x81u,
     SE64_COOP_CIPC_S2C_REMOTE_PLAYER_STATE = 0x82u,
@@ -126,7 +131,10 @@ enum Se64CoopCipcS2cKind64 {
     SE64_COOP_CIPC_S2C_EQUIPMENT           = 0x91u,
     SE64_COOP_CIPC_S2C_APPEARANCE          = 0x92u,
     SE64_COOP_CIPC_S2C_ANIM_EVENT          = 0x93u,
-    SE64_COOP_CIPC_S2C_SPELL_CAST          = 0x94u
+    SE64_COOP_CIPC_S2C_SPELL_CAST          = 0x94u,
+    SE64_COOP_CIPC_S2C_HIT_REQUEST         = 0x95u,
+    SE64_COOP_CIPC_S2C_HEALTH_UPDATE       = 0x96u,
+    SE64_COOP_CIPC_S2C_DEATH               = 0x97u
 };
 
 enum Se64CoopReviveAction64 {
@@ -424,6 +432,26 @@ typedef struct Se64CoopClientEvent64 {
             uint32_t target_id;
             uint32_t tick;
         } spell_cast;
+        struct {
+            uint32_t attacker_player_id;
+            uint32_t target_net_id;
+            uint32_t weapon_fid;
+            uint32_t weapon_plugin_index;
+            float    damage;
+            uint32_t flags;
+            uint32_t tick;
+        } hit_request;
+        struct {
+            uint32_t target_net_id;
+            float    health;
+            float    health_max;
+            uint32_t tick;
+        } health_update;
+        struct {
+            uint32_t target_net_id;
+            uint32_t killer_id;
+            uint32_t tick;
+        } death;
     } u;
 } Se64CoopClientEvent64;
 
@@ -744,6 +772,36 @@ static inline int se64_coop_u0_decode_player_dgram64(const uint8_t *raw, size_t 
     return SE64_COOP_CIPC_OK;
 }
 
+/* Encode complete packed U0 NpcState datagram (tag=2, 1..=12 entries, <= 1100 B). */
+static inline int se64_coop_u0_encode_npc_dgram64(uint8_t *out, size_t cap,
+                                                  const Se64CoopU0NpcBatch64 *batch,
+                                                  size_t *out_len) {
+    if (!out || !batch || !out_len || cap < 9u) return SE64_COOP_CIPC_ERR_ARG;
+    if (batch->count == 0u || batch->count > SE64_COOP_CIPC_MAX_NPCS_PER_DG) {
+        return SE64_COOP_CIPC_ERR_BAD_COUNT;
+    }
+    out[0u] = (uint8_t)SE64_COOP_U0_TAG_NPC_STATE;
+    out[1u] = batch->proto_minor;
+    se64_cipc_put_le16_(out + 2u, batch->sender_slot);
+    se64_cipc_put_le32_(out + 4u, batch->tick);
+    out[8u] = batch->count;
+    size_t pos = 9u;
+    for (uint8_t i = 0u; i < batch->count; ++i) {
+        if (pos + 4u > cap || pos + 4u > SE64_COOP_CIPC_MAX_DATAGRAM) {
+            return SE64_COOP_CIPC_ERR_TOO_LARGE;
+        }
+        se64_cipc_put_le32_(out + pos, batch->entries[i].net_id);
+        pos += 4u;
+        size_t blen = 0u;
+        int rc = se64_coop_u0_encode_ps_body64(out + pos, cap - pos, &batch->entries[i].state, &blen);
+        if (rc != 0) return rc;
+        pos += blen;
+        if (pos > SE64_COOP_CIPC_MAX_DATAGRAM) return SE64_COOP_CIPC_ERR_TOO_LARGE;
+    }
+    *out_len = pos;
+    return SE64_COOP_CIPC_OK;
+}
+
 /* Strictly decode complete packed U0 NpcState datagram (tag=2, 1..=12 entries). */
 static inline int se64_coop_u0_decode_npc_dgram64(const uint8_t *raw, size_t raw_len,
                                                   Se64CoopU0NpcBatch64 *out) {
@@ -807,12 +865,12 @@ static inline void se64_coop_u0_to_interp_sample64(const Se64CoopU0PlayerState64
 
 static inline int se64_coop_cipc_is_s2c_kind64(uint8_t k) {
     return k >= (uint8_t)SE64_COOP_CIPC_S2C_WELCOME &&
-           k <= (uint8_t)SE64_COOP_CIPC_S2C_SPELL_CAST;
+           k <= (uint8_t)SE64_COOP_CIPC_S2C_DEATH;
 }
 
 static inline int se64_coop_cipc_is_c2s_kind64(uint8_t k) {
     return k >= (uint8_t)SE64_COOP_CIPC_C2S_HELLO &&
-           k <= (uint8_t)SE64_COOP_CIPC_C2S_SPELL_CAST;
+           k <= (uint8_t)SE64_COOP_CIPC_C2S_WORLD_TIME;
 }
 
 static inline int se64_coop_cipc_encode_hdr64(uint8_t hdr[SE64_COOP_CIPC_HDR_LEN],
@@ -1163,6 +1221,37 @@ static inline int se64_coop_cipc_decode_s2c_payload64(uint8_t kind,
         }
         if ((rc = se64_cipc_rd_u32_(&r, &ev->u.spell_cast.target_id)) != 0) return rc;
         if ((rc = se64_cipc_rd_u32_(&r, &ev->u.spell_cast.tick)) != 0) return rc;
+        break;
+
+    case SE64_COOP_CIPC_S2C_HIT_REQUEST:
+        if ((rc = se64_cipc_rd_u32_(&r, &ev->u.hit_request.attacker_player_id)) != 0) return rc;
+        if ((rc = se64_cipc_rd_u32_(&r, &ev->u.hit_request.target_net_id)) != 0) return rc;
+        if ((rc = se64_cipc_rd_u32_(&r, &ev->u.hit_request.weapon_fid)) != 0) return rc;
+        if ((rc = se64_cipc_rd_u32_(&r, &ev->u.hit_request.weapon_plugin_index)) != 0) return rc;
+        if ((rc = se64_cipc_rd_f32_(&r, &ev->u.hit_request.damage)) != 0) return rc;
+        if (!isfinite(ev->u.hit_request.damage) || ev->u.hit_request.damage < 0.0f ||
+            ev->u.hit_request.damage > 100000.0f) {
+            return SE64_COOP_CIPC_ERR_BAD_FLOAT;
+        }
+        if ((rc = se64_cipc_rd_u32_(&r, &ev->u.hit_request.flags)) != 0) return rc;
+        if ((rc = se64_cipc_rd_u32_(&r, &ev->u.hit_request.tick)) != 0) return rc;
+        break;
+
+    case SE64_COOP_CIPC_S2C_HEALTH_UPDATE:
+        if ((rc = se64_cipc_rd_u32_(&r, &ev->u.health_update.target_net_id)) != 0) return rc;
+        if ((rc = se64_cipc_rd_f32_(&r, &ev->u.health_update.health)) != 0) return rc;
+        if ((rc = se64_cipc_rd_f32_(&r, &ev->u.health_update.health_max)) != 0) return rc;
+        if (!isfinite(ev->u.health_update.health) || ev->u.health_update.health < 0.0f ||
+            !isfinite(ev->u.health_update.health_max) || ev->u.health_update.health_max <= 0.0f) {
+            return SE64_COOP_CIPC_ERR_BAD_FLOAT;
+        }
+        if ((rc = se64_cipc_rd_u32_(&r, &ev->u.health_update.tick)) != 0) return rc;
+        break;
+
+    case SE64_COOP_CIPC_S2C_DEATH:
+        if ((rc = se64_cipc_rd_u32_(&r, &ev->u.death.target_net_id)) != 0) return rc;
+        if ((rc = se64_cipc_rd_u32_(&r, &ev->u.death.killer_id)) != 0) return rc;
+        if ((rc = se64_cipc_rd_u32_(&r, &ev->u.death.tick)) != 0) return rc;
         break;
 
     default:
@@ -2028,6 +2117,104 @@ static inline int se64_coop_cipc_send_spell_cast64(Se64CoopClientIpc64 *c,
     se64_cipc_put_le32_(p + 28u, target_id);
     se64_cipc_put_le32_(p + 32u, tick);
     se64_coop_cipc_encode_hdr64(buf, 36u, (uint8_t)SE64_COOP_CIPC_C2S_SPELL_CAST);
+    return se64_cipc_queue_frame_(c, buf, sizeof(buf), 1);
+}
+
+/* ------------------------------------------------------------------------- C2S NPC / Combat / Time (0x13..0x17) */
+
+/* 0x13 NpcStateBatch (unreliable U0 datagram, 9..=1100 B, drops cleanly on TX pressure). */
+static inline int se64_coop_cipc_send_npc_batch64(Se64CoopClientIpc64 *c,
+                                                  const Se64CoopU0NpcBatch64 *batch) {
+    if (!c || !batch) return SE64_COOP_CIPC_ERR_ARG;
+    if (!c->enabled) return SE64_COOP_CIPC_OK;
+    uint8_t buf[SE64_COOP_CIPC_HDR_LEN + SE64_COOP_CIPC_MAX_DATAGRAM];
+    size_t dlen = 0u;
+    int rc = se64_coop_u0_encode_npc_dgram64(buf + SE64_COOP_CIPC_HDR_LEN,
+                                             SE64_COOP_CIPC_MAX_DATAGRAM, batch, &dlen);
+    if (rc != 0) return rc;
+    se64_coop_cipc_encode_hdr64(buf, (uint32_t)dlen, (uint8_t)SE64_COOP_CIPC_C2S_NPC_STATE_BATCH);
+    return se64_cipc_queue_frame_(c, buf, SE64_COOP_CIPC_HDR_LEN + dlen, 0);
+}
+
+/* 0x14 HitRequest (24 B fixed, guest -> authority combat damage report). */
+static inline int se64_coop_cipc_send_hit_request64(Se64CoopClientIpc64 *c,
+                                                    uint32_t target_net_id,
+                                                    uint32_t weapon_fid,
+                                                    uint32_t weapon_plugin_index,
+                                                    float damage,
+                                                    uint32_t flags,
+                                                    uint32_t tick) {
+    if (!c || target_net_id == 0u) return SE64_COOP_CIPC_ERR_ARG;
+    if (!isfinite(damage) || damage < 0.0f || damage > 100000.0f) return SE64_COOP_CIPC_ERR_BAD_FLOAT;
+    if (!c->enabled) return SE64_COOP_CIPC_OK;
+    uint8_t buf[SE64_COOP_CIPC_HDR_LEN + 24u];
+    uint8_t *p = buf + SE64_COOP_CIPC_HDR_LEN;
+    se64_cipc_put_le32_(p +  0u, target_net_id);
+    se64_cipc_put_le32_(p +  4u, weapon_fid);
+    se64_cipc_put_le32_(p +  8u, weapon_plugin_index);
+    se64_cipc_put_f32_(p + 12u, damage);
+    se64_cipc_put_le32_(p + 16u, flags);
+    se64_cipc_put_le32_(p + 20u, tick);
+    se64_coop_cipc_encode_hdr64(buf, 24u, (uint8_t)SE64_COOP_CIPC_C2S_HIT_REQUEST);
+    return se64_cipc_queue_frame_(c, buf, sizeof(buf), 1);
+}
+
+/* 0x15 HealthUpdate (16 B fixed, authority -> broadcast NPC/player health sync). */
+static inline int se64_coop_cipc_send_health_update64(Se64CoopClientIpc64 *c,
+                                                      uint32_t target_net_id,
+                                                      float health,
+                                                      float health_max,
+                                                      uint32_t tick) {
+    if (!c || target_net_id == 0u) return SE64_COOP_CIPC_ERR_ARG;
+    if (!isfinite(health) || health < 0.0f || !isfinite(health_max) || health_max <= 0.0f) {
+        return SE64_COOP_CIPC_ERR_BAD_FLOAT;
+    }
+    if (!c->enabled) return SE64_COOP_CIPC_OK;
+    uint8_t buf[SE64_COOP_CIPC_HDR_LEN + 16u];
+    uint8_t *p = buf + SE64_COOP_CIPC_HDR_LEN;
+    se64_cipc_put_le32_(p +  0u, target_net_id);
+    se64_cipc_put_f32_(p +  4u, health);
+    se64_cipc_put_f32_(p +  8u, health_max);
+    se64_cipc_put_le32_(p + 12u, tick);
+    se64_coop_cipc_encode_hdr64(buf, 16u, (uint8_t)SE64_COOP_CIPC_C2S_HEALTH_UPDATE);
+    return se64_cipc_queue_frame_(c, buf, sizeof(buf), 1);
+}
+
+/* 0x16 Death (12 B fixed, authority -> broadcast NPC death). */
+static inline int se64_coop_cipc_send_death64(Se64CoopClientIpc64 *c,
+                                              uint32_t target_net_id,
+                                              uint32_t killer_id,
+                                              uint32_t tick) {
+    if (!c || target_net_id == 0u) return SE64_COOP_CIPC_ERR_ARG;
+    if (!c->enabled) return SE64_COOP_CIPC_OK;
+    uint8_t buf[SE64_COOP_CIPC_HDR_LEN + 12u];
+    uint8_t *p = buf + SE64_COOP_CIPC_HDR_LEN;
+    se64_cipc_put_le32_(p + 0u, target_net_id);
+    se64_cipc_put_le32_(p + 4u, killer_id);
+    se64_cipc_put_le32_(p + 8u, tick);
+    se64_coop_cipc_encode_hdr64(buf, 12u, (uint8_t)SE64_COOP_CIPC_C2S_DEATH);
+    return se64_cipc_queue_frame_(c, buf, sizeof(buf), 1);
+}
+
+/* 0x17 WorldTime (16 B fixed, authority -> delta broadcast time/weather). */
+static inline int se64_coop_cipc_send_world_time64(Se64CoopClientIpc64 *c,
+                                                   float game_hour,
+                                                   uint32_t days_passed,
+                                                   float timescale,
+                                                   uint32_t weather_form_id) {
+    if (!c) return SE64_COOP_CIPC_ERR_ARG;
+    if (!isfinite(game_hour) || game_hour < 0.0f || game_hour > 24.0f ||
+        !isfinite(timescale) || timescale < 0.0f || timescale > 1000.0f) {
+        return SE64_COOP_CIPC_ERR_BAD_FLOAT;
+    }
+    if (!c->enabled) return SE64_COOP_CIPC_OK;
+    uint8_t buf[SE64_COOP_CIPC_HDR_LEN + 16u];
+    uint8_t *p = buf + SE64_COOP_CIPC_HDR_LEN;
+    se64_cipc_put_f32_(p +  0u, game_hour);
+    se64_cipc_put_le32_(p +  4u, days_passed);
+    se64_cipc_put_f32_(p +  8u, timescale);
+    se64_cipc_put_le32_(p + 12u, weather_form_id);
+    se64_coop_cipc_encode_hdr64(buf, 16u, (uint8_t)SE64_COOP_CIPC_C2S_WORLD_TIME);
     return se64_cipc_queue_frame_(c, buf, sizeof(buf), 1);
 }
 

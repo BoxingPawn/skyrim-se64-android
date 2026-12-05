@@ -805,7 +805,6 @@ async fn two_client_sidecars_bg3_dialogue_live_relay() {
     h.shutdown().await;
     let _ = std::fs::remove_dir_all(&dir);
 }
-
 /// Late-joiner catch-up & live companion sync test over real QUIC + Unix IPC:
 /// Peer A sends CharacterAppearance (0x10) + Equipment (0x0F) BEFORE Peer B connects.
 /// Peer B then joins and immediately receives Peer A's cached CharacterAppearance (0x92) +
@@ -1044,6 +1043,209 @@ async fn late_joiner_receives_cached_appearance_equipment_plus_live_anim_spell_a
     assert_eq!(ps.anim_state_id, 0x0042);
     assert_eq!(ps.anim_vars.len(), 3);
     assert_eq!(ps.anim_vars[1], AnimVar { index: 1, value: 500 });
+
+    let _ = sh1_tx.send(true);
+    let _ = sh2_tx.send(true);
+    tokio::time::timeout(Duration::from_secs(5), sc1).await.unwrap().unwrap().unwrap();
+    tokio::time::timeout(Duration::from_secs(5), sc2).await.unwrap().unwrap().unwrap();
+    h.shutdown().await;
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Live 2-sidecar end-to-end NPC streaming, shared combat (HitRequest -> HealthUpdate -> Death),
+/// and WorldTime delta relay over real QUIC + Unix IPC.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn two_client_sidecars_npc_combat_and_world_time_live_relay() {
+    use coop_proto::datagram::{flags, NpcEntry};
+
+    let dir = tmpdir("npc-combat-wt-2sc");
+    let h = start(srv_cfg(&dir)).await.unwrap();
+    let inv1_uri = h.invite_uri("default", 1, 3600);
+    let inv2_uri = h.invite_uri("default", 1, 3600);
+
+    let sock1 = dir.join("c1.sock");
+    let sock2 = dir.join("c2.sock");
+    let (sh1_tx, sh1_rx) = watch::channel(false);
+    let (sh2_tx, sh2_rx) = watch::channel(false);
+
+    let sc1 = tokio::spawn(run_client_sidecar(
+        ClientSidecarConfig {
+            socket: sock1.clone(),
+            invite: Some(parse_invite_uri(&inv1_uri).unwrap()),
+            server_override: None,
+            world_override: None,
+            name_override: None,
+            compat_hash_override: None,
+            can_be_authority_override: Some(true),
+            state_dir: dir.join("state1"),
+            health_file: None,
+            voice_dir: None,
+        },
+        sh1_rx,
+    ));
+    let sc2 = tokio::spawn(run_client_sidecar(
+        ClientSidecarConfig {
+            socket: sock2.clone(),
+            invite: Some(parse_invite_uri(&inv2_uri).unwrap()),
+            server_override: None,
+            world_override: None,
+            name_override: None,
+            compat_hash_override: None,
+            can_be_authority_override: Some(false),
+            state_dir: dir.join("state2"),
+            health_file: None,
+            voice_dir: None,
+        },
+        sh2_rx,
+    ));
+
+    let (mut rd1, mut wr1) = connect_ipc(&sock1).await.into_split();
+    let (mut rd2, mut wr2) = connect_ipc(&sock2).await.into_split();
+
+    write_client_msg(&mut wr1, &hello_msg("AuthHost", "")).await.unwrap();
+    let SidecarMsg::Welcome { player_id: pid1, slot: slot1, .. } =
+        wait_s2c(&mut rd1, |m| matches!(m, SidecarMsg::Welcome { .. }), 5).await
+    else {
+        unreachable!()
+    };
+    write_client_msg(&mut wr1, &ClientMsg::JoinReady { loaded_snapshot_rev: 0 }).await.unwrap();
+    // Wait for Peer 1 to be promoted from JOINING -> AUTHORITY.
+    let _ = wait_s2c(
+        &mut rd1,
+        |m| matches!(m, SidecarMsg::MemberUpdate { player_id, role: coop_client_sidecar::ipc::MemberRole::Authority, .. } if *player_id == pid1),
+        5,
+    )
+    .await;
+
+    write_client_msg(&mut wr2, &hello_msg("GuestHero", "")).await.unwrap();
+    let SidecarMsg::Welcome { player_id: pid2, authority_id: auth2, .. } =
+        wait_s2c(&mut rd2, |m| matches!(m, SidecarMsg::Welcome { .. }), 5).await
+    else {
+        unreachable!()
+    };
+    assert_eq!(auth2, pid1);
+    write_client_msg(&mut wr2, &ClientMsg::JoinReady { loaded_snapshot_rev: 0 }).await.unwrap();
+    tokio::time::sleep(Duration::from_millis(100)).await;
+
+    // 1. Authority streams NpcStateBatch -> Guest receives S2C NpcStateBatch.
+    let npc_dg = Datagram {
+        header: Header { tag: Tag::NpcState, proto_minor: 0, sender_slot: slot1, tick: 77 },
+        body: Body::NpcState(vec![NpcEntry {
+            net_id: 0x0001_a695,
+            state: PlayerState {
+                sample_time_us: 999_000,
+                cell: 0x0000_96a0,
+                flags: flags::WEAPON_DRAWN,
+                pos: [120.0, -45.0, 10.0],
+                rot_z: 0.75,
+                rot_x: 0.0,
+                vel: [80, 0, 0],
+                move_dir: 0,
+                speed: 55,
+                anim_state_id: 0,
+                anim_vars: vec![],
+                health_pct: 10000,
+                magicka_pct: 10000,
+                stamina_pct: 10000,
+            },
+        }]),
+    }
+    .encode();
+    write_client_msg(&mut wr1, &ClientMsg::NpcStateBatchDatagram { raw_datagram: npc_dg })
+        .await
+        .unwrap();
+    let SidecarMsg::NpcStateBatch { raw_datagram } =
+        wait_s2c(&mut rd2, |m| matches!(m, SidecarMsg::NpcStateBatch { .. }), 5).await
+    else {
+        unreachable!()
+    };
+    let Body::NpcState(npcs) = Datagram::decode(&raw_datagram).unwrap().body else { unreachable!() };
+    assert_eq!(npcs.len(), 1);
+    assert_eq!(npcs[0].net_id, 0x0001_a695);
+
+    // 2. Guest reports HitRequest -> Authority receives S2C HitRequest with stamped attacker pid2.
+    write_client_msg(
+        &mut wr2,
+        &ClientMsg::HitRequest {
+            target_net_id: 0x0001_a695,
+            weapon_fid: 0x0001_2eb7,
+            weapon_plugin_index: 0,
+            damage: 25.0,
+            flags: 0,
+            tick: 78,
+        },
+    )
+    .await
+    .unwrap();
+    let hit = wait_s2c(&mut rd1, |m| matches!(m, SidecarMsg::HitRequest { .. }), 5).await;
+    assert!(matches!(
+        hit,
+        SidecarMsg::HitRequest { attacker_player_id, target_net_id: 0x0001_a695, weapon_fid: 0x0001_2eb7, damage, .. }
+            if attacker_player_id == pid2 && (damage - 25.0).abs() < 1e-4
+    ));
+
+    // 3. Authority broadcasts HealthUpdate, Death, and WorldTime -> Guest receives all three!
+    write_client_msg(
+        &mut wr1,
+        &ClientMsg::HealthUpdate {
+            target_net_id: 0x0001_a695,
+            health: 75.0,
+            health_max: 100.0,
+            tick: 79,
+        },
+    )
+    .await
+    .unwrap();
+    write_client_msg(
+        &mut wr1,
+        &ClientMsg::Death {
+            target_net_id: 0x0001_a695,
+            killer_id: pid2,
+            tick: 80,
+        },
+    )
+    .await
+    .unwrap();
+    write_client_msg(
+        &mut wr1,
+        &ClientMsg::WorldTime {
+            game_hour: 15.75,
+            days_passed: 4,
+            timescale: 20.0,
+            weather_form_id: 0x0000_081a,
+        },
+    )
+    .await
+    .unwrap();
+
+    let mut got_hp = false;
+    let mut got_death = false;
+    let mut got_wt = false;
+    let dl = tokio::time::Instant::now() + Duration::from_secs(5);
+    while !(got_hp && got_death && got_wt) {
+        match tokio::time::timeout_at(dl, read_sidecar_msg(&mut rd2)).await {
+            Ok(Ok(Some(SidecarMsg::HealthUpdate { target_net_id: 0x0001_a695, health, health_max, .. }))) => {
+                assert!((health - 75.0).abs() < 1e-4 && (health_max - 100.0).abs() < 1e-4);
+                got_hp = true;
+            }
+            Ok(Ok(Some(SidecarMsg::Death { target_net_id: 0x0001_a695, killer_id, .. }))) => {
+                assert_eq!(killer_id, pid2);
+                got_death = true;
+            }
+            Ok(Ok(Some(SidecarMsg::WorldDelta {
+                payload: coop_client_sidecar::ipc::WorldDeltaPayload::WorldTime { game_hour, days_passed, timescale, weather_form_id },
+                ..
+            }))) => {
+                assert!((game_hour - 15.75).abs() < 1e-4);
+                assert_eq!(days_passed, 4);
+                assert!((timescale - 20.0).abs() < 1e-4);
+                assert_eq!(weather_form_id, 0x0000_081a);
+                got_wt = true;
+            }
+            Ok(Ok(Some(_))) => continue,
+            other => panic!("missing guest combat/wt relay: hp={got_hp} death={got_death} wt={got_wt} got={other:?}"),
+        }
+    }
 
     let _ = sh1_tx.send(true);
     let _ = sh2_tx.send(true);

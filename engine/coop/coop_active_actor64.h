@@ -43,7 +43,7 @@ extern "C" {
  * 1. Constants & Error Codes
  * ============================================================================================== */
 
-#define SE64_COOP_ACTIVE_MAX_ESL_SLOTS       256u
+#define SE64_COOP_ACTIVE_MAX_ESL_SLOTS       4096u
 #define SE64_COOP_ACTIVE_PUPPET_BASE_COUNT   20u
 #define SE64_COOP_ACTIVE_QUEST_DEDUP_CAP     64u
 #define SE64_COOP_ACTIVE_PENDING_EVT_CAP     8u
@@ -55,6 +55,7 @@ extern "C" {
 #define SE64_COOP_ACTIVE_DEFAULT_UPDATE_NS   UINT64_C(10000000)   /* 10 ms (100 Hz cap) */
 #define SE64_COOP_ACTIVE_NPC_STALE_NS        UINT64_C(5000000000) /* 5 s before restoring AI */
 #define SE64_COOP_ACTIVE_SPAWN_RETRY_NS      UINT64_C(1000000000) /* 1 s backoff on failed spawn */
+#define SE64_COOP_ACTIVE_APP_WAIT_NS         UINT64_C(800000000)  /* 800 ms grace wait for CharacterAppearance before spawn */
 
 typedef struct Se64CoopPendingAnimEvt64 {
     uint16_t event_id;
@@ -111,6 +112,8 @@ typedef struct Se64CoopActivePuppet64 {
     uint8_t  safety_set;
     uint8_t  is_female;
     uint8_t  appearance_applied;
+    uint8_t  pre_spawn_app_applied;
+    uint8_t  tints_applied;
     uint8_t  has_applied_eq;
     uint16_t slot;
     uint32_t player_id;
@@ -128,6 +131,7 @@ typedef struct Se64CoopActivePuppet64 {
     uint64_t last_update_ns;
     uint64_t last_anim_ns;
     uint64_t last_spawn_fail_ns;
+    uint64_t app_wait_start_ns;
     uint64_t move_calls;
     uint64_t rot_calls;
     Se64CoopPuppetAnimState64    anim;
@@ -137,15 +141,25 @@ typedef struct Se64CoopActivePuppet64 {
 typedef struct Se64CoopActiveMirroredNpc64 {
     uint8_t  occupied;
     uint8_t  ai_disabled;
+    uint8_t  dead_applied;
+    uint8_t  dmg_initialized;
     uint32_t net_id;
     uint64_t actor_va;
     float    last_applied_pos[3];
     float    last_applied_rot[3];
+    float    last_synced_dmg;
     uint64_t last_update_ns;
+    uint64_t last_anim_ns;
     uint64_t last_seen_ns;
     uint64_t move_calls;
     uint64_t rot_calls;
+    Se64CoopPuppetAnimState64 anim;
 } Se64CoopActiveMirroredNpc64;
+
+typedef struct Se64CoopDetectedHit64 {
+    uint32_t target_net_id;
+    float    damage;
+} Se64CoopDetectedHit64;
 
 typedef struct Se64CoopQuestDedupEntry64 {
     uint8_t  used;
@@ -184,6 +198,12 @@ typedef struct Se64CoopActiveStats64 {
     uint64_t npcs_ai_restored;
     uint64_t npc_pos_calls;
     uint64_t npc_rot_calls;
+    uint64_t npc_anim_updates;
+    uint64_t npc_hits_detected;
+    uint64_t npc_hits_applied;
+    uint64_t npc_health_updates_applied;
+    uint64_t npc_deaths_applied;
+    uint64_t world_time_applies;
     uint64_t quest_stages_applied;
     uint64_t quest_stages_deduped;
     uint64_t call_errors;
@@ -712,6 +732,21 @@ static inline int se64_coop_active_spawn_puppet_(Se64CoopActiveWorld64 *act,
         return SE64_COOP_ACT_ERR_NO_ESP;
     }
 
+    /* STR/SkyMP pattern: configure the dedicated per-slot TESNPC (sex, race, weight, height,
+     * skin/hair color, clean Face+HeadParts, FaceData morphs, name, defaultOutfit=NULL) BEFORE
+     * CreateRefAtLocation, and spawn with bUseFaceGenPreprocessedHeads=0 so Load3D constructs
+     * the exact dynamic FaceGen head & skeleton on frame 0 without destructive post-spawn SetRace! */
+    int pre_configured = 0;
+    if (act->pvis_pins_ok && act->slot_has_app[slot]) {
+        if (se64_coop_pvis_configure_slot_npc64(c, base_va, &act->slot_target_app[slot]) == SE64_WH_OK) {
+            pre_configured = 1;
+            race_id        = act->slot_target_app[slot].race_form_id
+                                 ? act->slot_target_app[slot].race_form_id : race_id;
+            is_female      = act->slot_target_app[slot].is_female ? 1 : 0;
+            ++act->pvis_stats.appearance_applies;
+        }
+    }
+
     uint64_t cell_va = local_pose->parent_cell_va;
     if (!cell_va) return SE64_COOP_ACT_ERR_BAD_STATE;
     uint64_t ws_va = 0u;
@@ -719,11 +754,25 @@ static inline int se64_coop_active_spawn_puppet_(Se64CoopActiveWorld64 *act,
         (void)se64_wh_try_load_u64(c, cell_va + SE64_WH_OFF_CELL_WORLDSPACE, &ws_va);
     }
 
+    /* Temporarily disable prebaked FaceGen head lookup during CreateRefAtLocation (same as STR). */
+    uint8_t prev_preproc = 1u;
+    int have_preproc = act->pvis_pins_ok
+                           ? se64_wh_try_load_u8(c, SE64_PVIS_VA_USE_FACEGEN_PREPROC, &prev_preproc)
+                           : 0;
+    if (have_preproc) {
+        (void)se64_coop_try_store_u8(c, SE64_PVIS_VA_USE_FACEGEN_PREPROC, 0u);
+    }
+
     float rot[3] = { rpose->rot_x, 0.0f, se64_coop_wrap_pi64(rpose->rot_z) };
     uint32_t out_handle = 0u;
     int rc = se64_coop_call_place_at_location(
         c, base_va, rpose->pos, rot, cell_va, ws_va, 0, &out_handle
     );
+
+    if (have_preproc) {
+        (void)se64_coop_try_store_u8(c, SE64_PVIS_VA_USE_FACEGEN_PREPROC, prev_preproc);
+    }
+
     if (rc != SE64_WH_OK || out_handle == 0u) {
         ++act->stats.puppets_spawn_failed;
         ++act->stats.call_errors;
@@ -753,21 +802,25 @@ static inline int se64_coop_active_spawn_puppet_(Se64CoopActiveWorld64 *act,
     uint8_t safety_ok = (se64_coop_actor_set_essential_bit(c, refr_va, 1) == SE64_WH_OK) ? 1u : 0u;
 
     memset(p, 0, sizeof(*p));
-    p->active         = 1u;
-    p->ai_disabled    = 0u;
-    p->restrained_set = restr_ok;
-    p->dont_move_set  = dmove_ok;
-    p->safety_set     = safety_ok;
-    p->is_female      = (uint8_t)is_female;
-    p->slot           = slot;
-    p->player_id      = rpose->entity_id;
-    p->race_form_id   = race_id;
-    p->base_form_id   = base_fid;
-    p->base_npc_va    = base_va;
-    p->ref_handle     = out_handle;
-    p->refr_form_id   = refr_fid;
-    p->refr_va        = refr_va;
-    p->cell_form_id   = rpose->cell_form_id;
+    p->active                = 1u;
+    p->ai_disabled           = 0u;
+    p->restrained_set        = restr_ok;
+    p->dont_move_set         = dmove_ok;
+    p->safety_set            = safety_ok;
+    p->is_female             = (uint8_t)is_female;
+    p->appearance_applied    = pre_configured ? 1u : 0u;
+    p->pre_spawn_app_applied = pre_configured ? 1u : 0u;
+    p->tints_applied         = 0u;
+    p->last_applied_app_ver  = pre_configured ? act->slot_app_ver[slot] : 0u;
+    p->slot                  = slot;
+    p->player_id             = rpose->entity_id;
+    p->race_form_id          = race_id;
+    p->base_form_id          = base_fid;
+    p->base_npc_va           = base_va;
+    p->ref_handle            = out_handle;
+    p->refr_form_id          = refr_fid;
+    p->refr_va               = refr_va;
+    p->cell_form_id          = rpose->cell_form_id;
     memcpy(p->last_applied_pos, rpose->pos, sizeof(p->last_applied_pos));
     memcpy(p->last_applied_rot, rot, sizeof(p->last_applied_rot));
     p->last_update_ns = now_ns;
@@ -812,9 +865,32 @@ static inline int se64_coop_active_sync_puppets64(
         }
         if (!want_active) continue;
 
-        /* Spawn if not yet active (requires SE64Coop.esp). */
+        /* Spawn if not yet active (requires SE64Coop.esp). Wait briefly (<=800 ms) for
+         * CharacterAppearance so the puppet spawns with the real face/sex/race from frame 0! */
         if (!p->active) {
             if (!act->esp.found) continue;
+            if (pvis_ok && !act->slot_has_app[s] && now_ns > 0u) {
+                if (p->app_wait_start_ns == 0u) {
+                    p->app_wait_start_ns = now_ns;
+                    continue;
+                }
+                if (now_ns >= p->app_wait_start_ns &&
+                    (now_ns - p->app_wait_start_ns) < SE64_COOP_ACTIVE_APP_WAIT_NS) {
+                    continue;
+                }
+            }
+            (void)se64_coop_active_spawn_puppet_(act, c, s, local_pose, rp, now_ns);
+            continue;
+        }
+
+        /* If real appearance arrived AFTER fallback spawn OR race/sex changed, cleanly respawn
+         * the puppet from its updated slot TESNPC (avoids destructive mid-life Actor::SetRace!). */
+        if (pvis_ok && act->slot_has_app[s] &&
+            (!p->pre_spawn_app_applied ||
+             (act->slot_target_app[s].race_form_id != 0u &&
+              act->slot_target_app[s].race_form_id != p->race_form_id) ||
+             act->slot_target_app[s].is_female != p->is_female)) {
+            (void)se64_coop_active_despawn_puppet64(act, c, s);
             (void)se64_coop_active_spawn_puppet_(act, c, s, local_pose, rp, now_ns);
             continue;
         }
@@ -849,7 +925,7 @@ static inline int se64_coop_active_sync_puppets64(
                 int updated = 0;
                 float pos_dsq = se64_coop_dist3_sq64(p->last_applied_pos, rp->pos);
                 if (pos_dsq > pos_eps_sq) {
-                    if (se64_coop_call_set_position(c, p->refr_va, rp->pos) == SE64_WH_OK) {
+                    if (se64_coop_call_actor_force_position(c, p->refr_va, rp->pos) == SE64_WH_OK) {
                         memcpy(p->last_applied_pos, rp->pos, sizeof(p->last_applied_pos));
                         ++p->move_calls;
                         ++act->stats.puppet_pos_calls;
@@ -879,7 +955,7 @@ static inline int se64_coop_active_sync_puppets64(
             }
         }
 
-        /* Apply real Appearance, Equipment, Animation Graph & Spell Casts once 3D NiNode is loaded. */
+        /* Apply live Appearance tweaks, Skin/Hair tints, Equipment, AnimGraph & Spell Casts once 3D is loaded. */
         if (pvis_ok && se64_coop_pvis_get_current_3d64(c, p->refr_va) != 0u) {
             if (act->slot_has_app[s] &&
                 (!p->appearance_applied || p->last_applied_app_ver != act->slot_app_ver[s])) {
@@ -888,12 +964,23 @@ static inline int se64_coop_active_sync_puppets64(
                 );
                 if (arc == SE64_WH_OK) {
                     p->appearance_applied   = 1u;
+                    p->tints_applied        = 1u;
                     p->last_applied_app_ver = act->slot_app_ver[s];
                     p->race_form_id         = act->slot_target_app[s].race_form_id;
                     p->is_female            = act->slot_target_app[s].is_female;
                     p->has_applied_eq       = 0u; /* Re-attach gear cleanly on rebuilt 3D NiNode */
                     memset(&p->applied_eq, 0, sizeof(p->applied_eq));
                 }
+            } else if (act->slot_has_app[s] && p->pre_spawn_app_applied && !p->tints_applied) {
+                /* Synchronous main-thread FaceGen rebuild with bUseFaceGenPreprocessedHeads=0
+                 * guarantees zero dark-face even if initial Load3D ran after CreateRefAtLocation. */
+                if (se64_coop_call_queue_ninode_update_nodarkface(c, p->refr_va, 1) == SE64_WH_OK) {
+                    ++act->pvis_stats.ninode_updates;
+                }
+                se64_coop_pvis_apply_tint_colors64(c, p->refr_va, &act->slot_target_app[s]);
+                p->tints_applied  = 1u;
+                p->has_applied_eq = 0u; /* Attach all armor/weapons cleanly right after rebuild */
+                memset(&p->applied_eq, 0, sizeof(p->applied_eq));
             }
 
             if (act->slot_has_eq[s] &&
@@ -957,7 +1044,10 @@ static inline int se64_coop_active_restore_npc_slot_(Se64CoopActiveWorld64 *act,
     int rc = SE64_COOP_ACT_OK;
     if (e->ai_disabled && c && c->dispatch && act->pins_ok && e->actor_va != 0u) {
         if (se64_coop_validate_actor64(c, e->actor_va) == SE64_WH_OK) {
-            if (se64_coop_call_enable_ai(c, e->actor_va, 1) == SE64_WH_OK) {
+            int r1 = se64_coop_call_set_restrained(c, e->actor_va, 0);
+            int r2 = se64_coop_call_set_dont_move(c, e->actor_va, 0);
+            int r3 = se64_coop_call_enable_ai(c, e->actor_va, 1);
+            if (r1 == SE64_WH_OK && r2 == SE64_WH_OK && r3 == SE64_WH_OK) {
                 ++act->stats.npcs_ai_restored;
             } else {
                 ++act->stats.call_errors;
@@ -1069,9 +1159,46 @@ static inline int se64_coop_active_sync_npcs64(
         e->actor_va     = actor_va;
         e->last_seen_ns = now_ns;
 
-        /* Disable local AI ONCE on transition! */
+        /* Read current lifeState so dead/dying NPCs ragdoll cleanly instead of sliding upright. */
+        uint32_t cur_as1 = 0u;
+        uint8_t cur_life = SE64_COOP_LIFE_ALIVE;
+        if (se64_wh_try_load_u32(c, actor_va + SE64_WH_OFF_ACTOR_STATE1, &cur_as1)) {
+            cur_life = (uint8_t)((cur_as1 & SE64_WH_AS1_LIFESTATE_MASK) >> 21);
+        }
+        int remote_dead = ((np->flags & (1u << 6)) != 0u); /* SE64_COOP_U0_FLAG_DEAD */
+        int local_dead  = (cur_life == SE64_COOP_LIFE_DYING || cur_life == SE64_COOP_LIFE_DEAD);
+        if (remote_dead) {
+            if (!local_dead && !e->dead_applied) {
+                if (e->ai_disabled) {
+                    (void)se64_coop_call_set_restrained(c, actor_va, 0);
+                    (void)se64_coop_call_set_dont_move(c, actor_va, 0);
+                    (void)se64_coop_call_enable_ai(c, actor_va, 1);
+                    e->ai_disabled = 0u;
+                    ++act->stats.npcs_ai_restored;
+                }
+                if (se64_coop_call_kill_impl(c, actor_va, 0u, 0.0f, 0, 0) == SE64_WH_OK) {
+                    e->dead_applied = 1u;
+                    ++act->stats.npc_deaths_applied;
+                } else {
+                    ++act->stats.call_errors;
+                }
+            } else if (local_dead) {
+                e->dead_applied = 1u;
+            }
+            continue;
+        }
+        if (local_dead) {
+            /* Authority still reports alive; do not yank dead corpse around until reconciled. */
+            continue;
+        }
+
+        /* Keep AI enabled so Havok skeleton bones animate smoothly, while SetRestrained(1)+
+         * SetDontMove(1) locks autonomous pathing/combat packages (proven 0.0000u drift). */
         if (!e->ai_disabled) {
-            if (se64_coop_call_enable_ai(c, actor_va, 0) == SE64_WH_OK) {
+            int r1 = se64_coop_call_enable_ai(c, actor_va, 1);
+            int r2 = se64_coop_call_set_restrained(c, actor_va, 1);
+            int r3 = se64_coop_call_set_dont_move(c, actor_va, 1);
+            if (r1 == SE64_WH_OK && r2 == SE64_WH_OK && r3 == SE64_WH_OK) {
                 e->ai_disabled = 1u;
                 ++act->stats.npcs_ai_disabled;
             } else {
@@ -1080,7 +1207,17 @@ static inline int se64_coop_active_sync_npcs64(
             }
         }
 
-        /* Rate-bound smooth SetPosition + SetAngle. */
+        /* Seed local health damage baseline once so guest hit detection only reports new hits. */
+        if (!e->dmg_initialized) {
+            float cur_dmg = 0.0f;
+            if (se64_wh_try_load_f32(c, actor_va + SE64_WH_OFF_ACTOR_AVMOD_HEALTH + 8u, &cur_dmg) &&
+                isfinite(cur_dmg)) {
+                e->last_synced_dmg = cur_dmg;
+                e->dmg_initialized = 1u;
+            }
+        }
+
+        /* Rate-bound smooth ForcePosition + SetAngle. */
         if (act->min_update_interval_ns > 0u && e->last_update_ns != 0u &&
             now_ns >= e->last_update_ns &&
             (now_ns - e->last_update_ns) < act->min_update_interval_ns) {
@@ -1095,7 +1232,7 @@ static inline int se64_coop_active_sync_npcs64(
         float mdy = e->last_applied_pos[1] - np->pos[1];
         float mdz = e->last_applied_pos[2] - np->pos[2];
         if ((mdx * mdx + mdy * mdy + mdz * mdz) > pos_eps_sq) {
-            if (se64_coop_call_set_position(c, actor_va, np->pos) == SE64_WH_OK) {
+            if (se64_coop_call_actor_force_position(c, actor_va, np->pos) == SE64_WH_OK) {
                 memcpy(e->last_applied_pos, np->pos, sizeof(e->last_applied_pos));
                 ++e->move_calls;
                 ++act->stats.npc_pos_calls;
@@ -1119,6 +1256,15 @@ static inline int se64_coop_active_sync_npcs64(
         if (updated) {
             e->last_update_ns = now_ns;
         }
+
+        /* Drive Havok locomotion & stance graph vars on living mirrored NPCs (30 Hz cap). */
+        if (e->last_anim_ns == 0u || now_ns < e->last_anim_ns ||
+            (now_ns - e->last_anim_ns) >= UINT64_C(33333333)) {
+            if (se64_coop_pvis_apply_puppet_anim64(c, actor_va, &e->anim, np, now_ns) == SE64_WH_OK) {
+                ++act->stats.npc_anim_updates;
+            }
+            e->last_anim_ns = now_ns;
+        }
     }
 
     /* Reclaim stale NPC entries (no updates for npc_stale_timeout_ns -> restore AI cleanly). */
@@ -1132,6 +1278,254 @@ static inline int se64_coop_active_sync_npcs64(
         }
     }
 
+    return SE64_COOP_ACT_OK;
+}
+
+/* ==============================================================================================
+ * 7b. Shared Combat: Guest Hit Detection + Authority Hit Application + Health/Death Reconciliation
+ * ============================================================================================== */
+
+/* Guest: scan tracked mirrored NPCs for local damage drops (AVMOD_HEALTH.dmg becoming more negative)
+ * so guest attacks are reported via C2S HitRequest without echoing authority updates. */
+static inline uint32_t se64_coop_active_poll_guest_npc_hits64(
+    Se64CoopActiveWorld64 *act,
+    SeCpu *c,
+    Se64CoopDetectedHit64 *out_hits,
+    uint32_t max_hits
+) {
+    if (!act || !act->enabled || !c || !out_hits || max_hits == 0u) return 0u;
+    uint32_t found = 0u;
+    for (uint32_t k = 0u; k < SE64_COOP_MAX_MIRRORED_NPCS && found < max_hits; ++k) {
+        Se64CoopActiveMirroredNpc64 *e = &act->npcs[k];
+        if (!e->occupied || e->dead_applied || !e->actor_va || e->net_id == 0u) continue;
+        if (se64_coop_validate_actor64(c, e->actor_va) != SE64_WH_OK) continue;
+        float cur_dmg = 0.0f;
+        if (!se64_wh_try_load_f32(c, e->actor_va + SE64_WH_OFF_ACTOR_AVMOD_HEALTH + 8u, &cur_dmg) ||
+            !isfinite(cur_dmg)) {
+            continue;
+        }
+        if (!e->dmg_initialized) {
+            e->last_synced_dmg = cur_dmg;
+            e->dmg_initialized = 1u;
+            continue;
+        }
+        if (cur_dmg < e->last_synced_dmg - 0.5f) {
+            float delta = e->last_synced_dmg - cur_dmg;
+            if (delta > 50000.0f) delta = 50000.0f;
+            out_hits[found].target_net_id = e->net_id;
+            out_hits[found].damage        = delta;
+            ++found;
+            ++act->stats.npc_hits_detected;
+            e->last_synced_dmg = cur_dmg;
+        } else if (cur_dmg > e->last_synced_dmg + 0.5f) {
+            /* Track natural regeneration so future hits still register cleanly. */
+            e->last_synced_dmg = cur_dmg;
+        }
+    }
+    return found;
+}
+
+/* Helper: read live actor health (cur, max) & dead bit from AVMOD_HEALTH + ActorState1. */
+static inline int se64_coop_active_read_npc_health64(
+    SeCpu *c, uint64_t actor_va, float *cur_hp_out, float *max_hp_out, uint8_t *dead_out
+) {
+    if (!c || !actor_va || !cur_hp_out || !max_hp_out) return SE64_WH_ERR_ARG;
+    float perm = 0.0f, temp = 0.0f, dmg = 0.0f;
+    uint32_t as1 = 0u;
+    if (!se64_wh_try_load_f32(c, actor_va + SE64_WH_OFF_ACTOR_AVMOD_HEALTH + 0u, &perm) ||
+        !se64_wh_try_load_f32(c, actor_va + SE64_WH_OFF_ACTOR_AVMOD_HEALTH + 4u, &temp) ||
+        !se64_wh_try_load_f32(c, actor_va + SE64_WH_OFF_ACTOR_AVMOD_HEALTH + 8u, &dmg) ||
+        !se64_wh_try_load_u32(c, actor_va + SE64_WH_OFF_ACTOR_STATE1, &as1)) {
+        return SE64_WH_ERR_MEMORY;
+    }
+    if (!isfinite(perm)) perm = 0.0f;
+    if (!isfinite(temp)) temp = 0.0f;
+    if (!isfinite(dmg))  dmg  = 0.0f;
+    float max_hp = 100.0f + perm + temp;
+    if (max_hp < 1.0f) max_hp = 100.0f;
+    float cur_hp = (dmg < 0.0f) ? (max_hp + dmg) : max_hp;
+    if (cur_hp < 0.0f) cur_hp = 0.0f;
+    uint8_t ls = (uint8_t)((as1 & SE64_WH_AS1_LIFESTATE_MASK) >> 21);
+    uint8_t dead = (ls == SE64_COOP_LIFE_DYING || ls == SE64_COOP_LIFE_DEAD) ? 1u : 0u;
+    if (dead) cur_hp = 0.0f;
+    *cur_hp_out = cur_hp;
+    *max_hp_out = max_hp;
+    if (dead_out) *dead_out = dead;
+    return SE64_WH_OK;
+}
+
+/* Authority: apply a guest HitRequest against a live non-player NPC via RestoreActorValue. */
+static inline int se64_coop_active_apply_hit_request64(
+    Se64CoopActiveWorld64 *act,
+    SeCpu *c,
+    const Se64WhPlayerPose64 *local_pose,
+    uint32_t target_net_id,
+    float damage,
+    float *cur_hp_out,
+    float *max_hp_out,
+    uint8_t *killed_out
+) {
+    if (killed_out) *killed_out = 0u;
+    if (!act || !c || !target_net_id || !isfinite(damage) || damage <= 0.0f) return SE64_COOP_ACT_ERR_ARG;
+    if (!act->enabled) return SE64_COOP_ACT_ERR_DISABLED;
+    if (!c->dispatch) return SE64_COOP_ACT_ERR_NO_DISPATCH;
+    int prc = se64_coop_active_verify_pins64(act, c);
+    if (prc != SE64_COOP_ACT_OK) return prc;
+    if (target_net_id == UINT32_C(0x00000014)) return SE64_COOP_ACT_ERR_ARG;
+
+    uint64_t actor_va = 0u;
+    if (se64_wh_lookup_form64(c, target_net_id, &actor_va) != SE64_WH_OK || !actor_va) {
+        return SE64_COOP_ACT_ERR_BAD_STATE;
+    }
+    if (local_pose && actor_va == local_pose->player_va) return SE64_COOP_ACT_ERR_ARG;
+    if (se64_act_is_own_puppet_(act, actor_va, target_net_id)) return SE64_COOP_ACT_ERR_ARG;
+    if (se64_coop_validate_actor64(c, actor_va) != SE64_WH_OK) return SE64_COOP_ACT_ERR_BAD_STATE;
+
+    float cur_hp = 100.0f, max_hp = 100.0f;
+    uint8_t was_dead = 0u;
+    if (se64_coop_active_read_npc_health64(c, actor_va, &cur_hp, &max_hp, &was_dead) != SE64_WH_OK) {
+        return SE64_COOP_ACT_ERR_BAD_STATE;
+    }
+    if (was_dead) {
+        if (cur_hp_out) *cur_hp_out = 0.0f;
+        if (max_hp_out) *max_hp_out = max_hp;
+        return SE64_COOP_ACT_OK;
+    }
+
+    float clamped_dmg = damage > 50000.0f ? 50000.0f : damage;
+    if (se64_coop_call_restore_actor_value(c, actor_va, 2u, SE64_WH_AV_HEALTH, -clamped_dmg) != SE64_WH_OK) {
+        ++act->stats.call_errors;
+        return SE64_COOP_ACT_ERR_ENGINE_CALL;
+    }
+    ++act->stats.npc_hits_applied;
+
+    uint8_t now_dead = 0u;
+    (void)se64_coop_active_read_npc_health64(c, actor_va, &cur_hp, &max_hp, &now_dead);
+    if (!now_dead && cur_hp <= 0.01f) {
+        uint64_t killer_va = local_pose ? local_pose->player_va : 0u;
+        if (se64_coop_call_kill_impl(c, actor_va, killer_va, clamped_dmg, 1, 0) == SE64_WH_OK) {
+            now_dead = 1u;
+            cur_hp   = 0.0f;
+        }
+    }
+    if (cur_hp_out) *cur_hp_out = cur_hp;
+    if (max_hp_out) *max_hp_out = max_hp;
+    if (killed_out) *killed_out = now_dead;
+    return SE64_COOP_ACT_OK;
+}
+
+/* Guest: apply authoritative HealthUpdate to a mirrored NPC without triggering a hit-report echo. */
+static inline int se64_coop_active_apply_health_update64(
+    Se64CoopActiveWorld64 *act,
+    SeCpu *c,
+    const Se64WhPlayerPose64 *local_pose,
+    uint32_t target_net_id,
+    float health,
+    float health_max
+) {
+    if (!act || !c || !target_net_id || !isfinite(health) || !isfinite(health_max) || health_max <= 0.0f) {
+        return SE64_COOP_ACT_ERR_ARG;
+    }
+    if (!act->enabled) return SE64_COOP_ACT_ERR_DISABLED;
+    if (!c->dispatch) return SE64_COOP_ACT_ERR_NO_DISPATCH;
+    int prc = se64_coop_active_verify_pins64(act, c);
+    if (prc != SE64_COOP_ACT_OK) return prc;
+    if (target_net_id == UINT32_C(0x00000014)) return SE64_COOP_ACT_ERR_ARG;
+
+    uint64_t actor_va = 0u;
+    if (se64_wh_lookup_form64(c, target_net_id, &actor_va) != SE64_WH_OK || !actor_va) {
+        return SE64_COOP_ACT_ERR_BAD_STATE;
+    }
+    if (local_pose && actor_va == local_pose->player_va) return SE64_COOP_ACT_ERR_ARG;
+    if (se64_act_is_own_puppet_(act, actor_va, target_net_id)) return SE64_COOP_ACT_ERR_ARG;
+    if (se64_coop_validate_actor64(c, actor_va) != SE64_WH_OK) return SE64_COOP_ACT_ERR_BAD_STATE;
+
+    float perm = 0.0f, temp = 0.0f, cur_dmg = 0.0f;
+    if (!se64_wh_try_load_f32(c, actor_va + SE64_WH_OFF_ACTOR_AVMOD_HEALTH + 0u, &perm) ||
+        !se64_wh_try_load_f32(c, actor_va + SE64_WH_OFF_ACTOR_AVMOD_HEALTH + 4u, &temp) ||
+        !se64_wh_try_load_f32(c, actor_va + SE64_WH_OFF_ACTOR_AVMOD_HEALTH + 8u, &cur_dmg)) {
+        return SE64_COOP_ACT_ERR_BAD_STATE;
+    }
+    float local_max = 100.0f + (isfinite(perm) ? perm : 0.0f) + (isfinite(temp) ? temp : 0.0f);
+    if (local_max < 1.0f) local_max = health_max;
+    float ratio = health / health_max;
+    if (ratio < 0.0f) ratio = 0.0f;
+    if (ratio > 1.0f) ratio = 1.0f;
+    float desired_dmg = -local_max * (1.0f - ratio);
+    if (desired_dmg > -0.001f) desired_dmg = 0.0f;
+
+    /* Update tracked baseline BEFORE mutating AVMOD_HEALTH so guest hit detection never echoes! */
+    for (uint32_t k = 0u; k < SE64_COOP_MAX_MIRRORED_NPCS; ++k) {
+        if (act->npcs[k].occupied && act->npcs[k].net_id == target_net_id) {
+            act->npcs[k].last_synced_dmg = desired_dmg;
+            act->npcs[k].dmg_initialized = 1u;
+            break;
+        }
+    }
+
+    float delta = desired_dmg - (isfinite(cur_dmg) ? cur_dmg : 0.0f);
+    if (fabsf(delta) > 0.5f) {
+        if (se64_coop_call_restore_actor_value(c, actor_va, 2u, SE64_WH_AV_HEALTH, delta) != SE64_WH_OK) {
+            (void)se64_coop_try_store_f32(c, actor_va + SE64_WH_OFF_ACTOR_AVMOD_HEALTH + 8u, desired_dmg);
+        }
+        ++act->stats.npc_health_updates_applied;
+    }
+    return SE64_COOP_ACT_OK;
+}
+
+/* Guest: apply authoritative Death to a mirrored NPC (release restrain + KillImpl). */
+static inline int se64_coop_active_apply_death64(
+    Se64CoopActiveWorld64 *act,
+    SeCpu *c,
+    const Se64WhPlayerPose64 *local_pose,
+    uint32_t target_net_id
+) {
+    if (!act || !c || !target_net_id) return SE64_COOP_ACT_ERR_ARG;
+    if (!act->enabled) return SE64_COOP_ACT_ERR_DISABLED;
+    if (!c->dispatch) return SE64_COOP_ACT_ERR_NO_DISPATCH;
+    int prc = se64_coop_active_verify_pins64(act, c);
+    if (prc != SE64_COOP_ACT_OK) return prc;
+    if (target_net_id == UINT32_C(0x00000014)) return SE64_COOP_ACT_ERR_ARG;
+
+    uint64_t actor_va = 0u;
+    if (se64_wh_lookup_form64(c, target_net_id, &actor_va) != SE64_WH_OK || !actor_va) {
+        return SE64_COOP_ACT_ERR_BAD_STATE;
+    }
+    if (local_pose && actor_va == local_pose->player_va) return SE64_COOP_ACT_ERR_ARG;
+    if (se64_act_is_own_puppet_(act, actor_va, target_net_id)) return SE64_COOP_ACT_ERR_ARG;
+    if (se64_coop_validate_actor64(c, actor_va) != SE64_WH_OK) return SE64_COOP_ACT_ERR_BAD_STATE;
+
+    Se64CoopActiveMirroredNpc64 *tracked = NULL;
+    for (uint32_t k = 0u; k < SE64_COOP_MAX_MIRRORED_NPCS; ++k) {
+        if (act->npcs[k].occupied && act->npcs[k].net_id == target_net_id) {
+            tracked = &act->npcs[k];
+            break;
+        }
+    }
+
+    uint32_t as1 = 0u;
+    uint8_t ls = SE64_COOP_LIFE_ALIVE;
+    if (se64_wh_try_load_u32(c, actor_va + SE64_WH_OFF_ACTOR_STATE1, &as1)) {
+        ls = (uint8_t)((as1 & SE64_WH_AS1_LIFESTATE_MASK) >> 21);
+    }
+    if (ls == SE64_COOP_LIFE_DYING || ls == SE64_COOP_LIFE_DEAD) {
+        if (tracked) tracked->dead_applied = 1u;
+        return SE64_COOP_ACT_OK;
+    }
+
+    if (tracked && tracked->ai_disabled) {
+        (void)se64_coop_call_set_restrained(c, actor_va, 0);
+        (void)se64_coop_call_set_dont_move(c, actor_va, 0);
+        (void)se64_coop_call_enable_ai(c, actor_va, 1);
+        tracked->ai_disabled = 0u;
+        ++act->stats.npcs_ai_restored;
+    }
+    if (se64_coop_call_kill_impl(c, actor_va, 0u, 0.0f, 0, 0) != SE64_WH_OK) {
+        ++act->stats.call_errors;
+        return SE64_COOP_ACT_ERR_ENGINE_CALL;
+    }
+    if (tracked) tracked->dead_applied = 1u;
+    ++act->stats.npc_deaths_applied;
     return SE64_COOP_ACT_OK;
 }
 

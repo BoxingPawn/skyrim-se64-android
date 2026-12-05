@@ -25,6 +25,12 @@ import sys
 INC_ANCHOR = '#include "nt_turnfree_block64.h" /* tf context + block protocol (par3 steps 2-3) */\n'
 
 COOP_CLIENT_BLOCK = r'''/* Co-op Phase C1a Client Present-tick loop + HUD snapshot (opt-in; default OFF = 0 overhead). */
+#ifdef __ANDROID__
+#include <android/log.h>
+#define SE64_COOP_ALOG(fmt, ...) __android_log_print(ANDROID_LOG_INFO, "se64-coop", fmt, ##__VA_ARGS__)
+#else
+#define SE64_COOP_ALOG(fmt, ...) ((void)0)
+#endif
 #include "coop/coop_client_loop64.h"
 static Se64CoopClientLoop64 se64_coop_client_loop64;
 static int se64_coop_client_inited64;
@@ -196,6 +202,35 @@ static void se64_coop_client_driver_on_present64(SeCpu*c,uint64_t now_ns){
    (unsigned long long)se64_coop_client_loop64.active.pvis_stats.item_adds,
    (unsigned long long)se64_coop_client_loop64.active.pvis_stats.call_errors);
   fflush(stderr);
+  SE64_COOP_ALOG("pvis app=%llu nino=%llu eq=%llu uneq=%llu adds=%llu errs=%llu loc_eq_arm=%u loc_app_hp=%u",
+   (unsigned long long)se64_coop_client_loop64.active.pvis_stats.appearance_applies,
+   (unsigned long long)se64_coop_client_loop64.active.pvis_stats.ninode_updates,
+   (unsigned long long)se64_coop_client_loop64.active.pvis_stats.equip_calls,
+   (unsigned long long)se64_coop_client_loop64.active.pvis_stats.unequip_calls,
+   (unsigned long long)se64_coop_client_loop64.active.pvis_stats.item_adds,
+   (unsigned long long)se64_coop_client_loop64.active.pvis_stats.call_errors,
+   (unsigned)se64_coop_client_loop64.local_eq.armor_count,
+   (unsigned)se64_coop_client_loop64.local_app.num_head_parts);
+  for(uint16_t si=0u;si<SE64_COOP_MAX_REMOTE_PLAYERS;++si){
+   const Se64CoopActivePuppet64*pp=&se64_coop_client_loop64.active.puppets[si];
+   if(!pp->active&&!se64_coop_client_loop64.active.slot_has_app[si]&&!se64_coop_client_loop64.active.slot_has_eq[si])continue;
+   const Se64CoopEquipmentSnapshot64*teq=&se64_coop_client_loop64.active.slot_target_eq[si];
+   const Se64CoopAppearanceSnapshot64*tapp=&se64_coop_client_loop64.active.slot_target_app[si];
+   SE64_COOP_ALOG("slot[%u] act=%u pre=%u race=0x%x fem=%u hp=%u[%x,%x,%x,%x] arm=%u[%x,%x,%x,%x] rh=0x%x lh=0x%x delay_ms=%llu",
+    (unsigned)si,(unsigned)pp->active,(unsigned)pp->pre_spawn_app_applied,
+    tapp->race_form_id,(unsigned)tapp->is_female,(unsigned)tapp->num_head_parts,
+    tapp->num_head_parts>0u?tapp->head_part_fids[0]:0u,
+    tapp->num_head_parts>1u?tapp->head_part_fids[1]:0u,
+    tapp->num_head_parts>2u?tapp->head_part_fids[2]:0u,
+    tapp->num_head_parts>3u?tapp->head_part_fids[3]:0u,
+    (unsigned)teq->armor_count,
+    teq->armor_count>0u?teq->armor_form_ids[0]:0u,
+    teq->armor_count>1u?teq->armor_form_ids[1]:0u,
+    teq->armor_count>2u?teq->armor_form_ids[2]:0u,
+    teq->armor_count>3u?teq->armor_form_ids[3]:0u,
+    teq->right_form_id,teq->left_form_id,
+    (unsigned long long)(se64_coop_client_loop64.interp.players[si].clock_target_delay_us/1000u));
+  }
  }
  if(!se64_coop_bg3_pins_logged64&&se64_coop_client_loop64.bg3.pins_checked){
   se64_coop_bg3_pins_logged64=1;

@@ -31,8 +31,15 @@ extern "C" {
 #define SE64_COOP_INTERP_RING_CAP         16u
 #define SE64_COOP_MAX_ANIM_VARS           8u
 
-#define SE64_COOP_INTERP_DEFAULT_DELAY_US UINT64_C(100000) /* 100 ms */
-#define SE64_COOP_INTERP_DEFAULT_EXTRAP_US UINT64_C(250000) /* 250 ms */
+#define SE64_COOP_INTERP_DEFAULT_DELAY_US UINT64_C(45000)  /* 45 ms LAN floor (adaptive PlaybackClock) */
+#define SE64_COOP_INTERP_DEFAULT_EXTRAP_US UINT64_C(150000) /* 150 ms (matches STR cMaxExtrapolation) */
+#define SE64_COOP_INTERP_CLK_MIN_DELAY_US UINT64_C(35000)  /* 35 ms min adaptive buffer */
+#define SE64_COOP_INTERP_CLK_MAX_DELAY_US UINT64_C(140000) /* 140 ms max adaptive buffer */
+#define SE64_COOP_INTERP_CLK_WINDOW_US    UINT64_C(2000000)/* 2 s sliding transit/jitter window */
+#define SE64_COOP_INTERP_CLK_SAFETY_US    UINT64_C(10000)  /* 10 ms safety margin */
+#define SE64_COOP_INTERP_CLK_SNAP_ERR_US  150000.0         /* 150 ms clock error snap threshold */
+#define SE64_COOP_INTERP_CLK_FULL_ERR_US  50000.0          /* 50 ms error -> full rate steering */
+#define SE64_COOP_INTERP_CLK_MAX_RATE_ADJ 0.05             /* +-5% smooth playback rate adjustment */
 #define SE64_COOP_INTERP_DEFAULT_SNAP_U   500.0f           /* ~5-7 m (Skyrim 1 m ~= 70 units) */
 #define SE64_COOP_INTERP_DEFAULT_LOD_U    1400.0f          /* 20 m (COOP-PLAN §6.10) */
 #define SE64_COOP_INTERP_MAX_COORD        1.0e6f           /* PROTOCOL.md §6 finite pos bound */
@@ -112,6 +119,20 @@ typedef struct Se64CoopInterpTrack64 {
     uint32_t               count; /* 0..SE64_COOP_INTERP_RING_CAP */
     uint64_t               last_push_time_us;
     Se64CoopEntitySample64 ring[SE64_COOP_INTERP_RING_CAP];
+
+    /* STR-style per-actor PlaybackClock: cancels sender/receiver wall-clock skew completely. */
+    uint8_t                clock_running;
+    uint32_t               clock_sample_count;
+    uint32_t               clock_next_sample;
+    int64_t                clock_transits_us[SE64_COOP_INTERP_RING_CAP];
+    uint64_t               clock_arrivals_us[SE64_COOP_INTERP_RING_CAP];
+    uint64_t               clock_captures_us[SE64_COOP_INTERP_RING_CAP];
+    int64_t                clock_min_transit_us;
+    uint64_t               clock_target_delay_us;
+    double                 clock_render_tick_us;
+    uint64_t               clock_last_adv_us;
+    double                 clock_playback_rate;
+    double                 clock_error_us;
 } Se64CoopInterpTrack64;
 
 typedef struct Se64CoopInterpStats64 {
@@ -207,11 +228,125 @@ static inline const Se64CoopEntitySample64 *se64_coop_track_at_(const Se64CoopIn
     return &tr->ring[idx];
 }
 
-static inline int se64_coop_track_push_(Se64CoopInterpWorld64 *w,
-                                        Se64CoopInterpTrack64 *tr,
-                                        uint32_t entity_id,
-                                        uint16_t slot,
-                                        const Se64CoopEntitySample64 *sample) {
+static inline void se64_coop_track_clock_add_(Se64CoopInterpTrack64 *tr,
+                                              uint64_t arrival_us,
+                                              uint64_t capture_us,
+                                              uint64_t default_delay_us) {
+    if (!tr || arrival_us == 0u) return;
+    /* Deduplicate identical capture timestamps. */
+    for (uint32_t i = 0u; i < tr->clock_sample_count; ++i) {
+        if (tr->clock_captures_us[i] == capture_us) return;
+    }
+    int is_first = !tr->clock_running;
+    uint32_t idx = tr->clock_next_sample;
+    tr->clock_arrivals_us[idx] = arrival_us;
+    tr->clock_captures_us[idx] = capture_us;
+    tr->clock_transits_us[idx] = (int64_t)arrival_us - (int64_t)capture_us;
+    tr->clock_next_sample = (idx + 1u) % SE64_COOP_INTERP_RING_CAP;
+    if (tr->clock_sample_count < SE64_COOP_INTERP_RING_CAP) {
+        ++tr->clock_sample_count;
+    }
+
+    int64_t transits[SE64_COOP_INTERP_RING_CAP];
+    uint32_t n = 0u;
+    uint64_t oldest_cap = UINT64_MAX;
+    uint64_t newest_cap = 0u;
+    int64_t min_tr = INT64_MAX;
+    for (uint32_t i = 0u; i < tr->clock_sample_count; ++i) {
+        if (arrival_us >= tr->clock_arrivals_us[i] &&
+            (arrival_us - tr->clock_arrivals_us[i]) > SE64_COOP_INTERP_CLK_WINDOW_US) {
+            continue;
+        }
+        int64_t tv = tr->clock_transits_us[i];
+        transits[n++] = tv;
+        if (tv < min_tr) min_tr = tv;
+        if (tr->clock_captures_us[i] < oldest_cap) oldest_cap = tr->clock_captures_us[i];
+        if (tr->clock_captures_us[i] > newest_cap) newest_cap = tr->clock_captures_us[i];
+    }
+    if (n == 0u) {
+        min_tr = (int64_t)arrival_us - (int64_t)capture_us;
+        transits[0] = min_tr;
+        n = 1u;
+    }
+    /* Simple insertion sort on <=16 entries to compute 85th-percentile jitter. */
+    for (uint32_t i = 1u; i < n; ++i) {
+        int64_t key = transits[i];
+        uint32_t j = i;
+        while (j > 0u && transits[j - 1u] > key) {
+            transits[j] = transits[j - 1u];
+            --j;
+        }
+        transits[j] = key;
+    }
+    uint32_t p85 = (uint32_t)(((uint64_t)(n - 1u) * 85u + 99u) / 100u);
+    if (p85 >= n) p85 = n - 1u;
+    int64_t jitter_i = transits[p85] - min_tr;
+    uint64_t jitter_us = (jitter_i > 0) ? (uint64_t)jitter_i : 0u;
+
+    uint64_t snap_iv_us = default_delay_us;
+    if (n >= 2u && newest_cap > oldest_cap) {
+        snap_iv_us = (newest_cap - oldest_cap) / (uint64_t)(n - 1u);
+    }
+    uint64_t target_us = snap_iv_us + jitter_us + SE64_COOP_INTERP_CLK_SAFETY_US;
+    uint64_t min_d = SE64_COOP_INTERP_CLK_MIN_DELAY_US;
+    if (default_delay_us > 0u && default_delay_us < min_d) min_d = default_delay_us;
+    if (target_us < min_d) target_us = min_d;
+    if (target_us > SE64_COOP_INTERP_CLK_MAX_DELAY_US) target_us = SE64_COOP_INTERP_CLK_MAX_DELAY_US;
+
+    tr->clock_min_transit_us  = min_tr;
+    tr->clock_target_delay_us = target_us;
+
+    if (is_first) {
+        tr->clock_running       = 1u;
+        tr->clock_last_adv_us   = arrival_us;
+        tr->clock_playback_rate = 1.0;
+        tr->clock_error_us      = 0.0;
+        double desired = (double)((int64_t)arrival_us - min_tr) - (double)target_us;
+        tr->clock_render_tick_us = desired > 0.0 ? desired : 0.0;
+    }
+}
+
+static inline uint64_t se64_coop_track_clock_advance_(Se64CoopInterpTrack64 *tr,
+                                                      uint64_t local_now_us) {
+    if (!tr || !tr->clock_running) return local_now_us;
+    double delta = (local_now_us > tr->clock_last_adv_us)
+                       ? (double)(local_now_us - tr->clock_last_adv_us)
+                       : 0.0;
+    if (delta > 500000.0) delta = 500000.0; /* cap single-frame hitch at 500 ms */
+    tr->clock_last_adv_us = local_now_us;
+
+    double corr = delta * (tr->clock_playback_rate - 1.0);
+    double lo = tr->clock_error_us < 0.0 ? tr->clock_error_us : 0.0;
+    double hi = tr->clock_error_us > 0.0 ? tr->clock_error_us : 0.0;
+    if (corr < lo) corr = lo;
+    if (corr > hi) corr = hi;
+    tr->clock_render_tick_us += delta + corr;
+
+    double desired = (double)((int64_t)local_now_us - tr->clock_min_transit_us)
+                   - (double)tr->clock_target_delay_us;
+    if (desired < 0.0) desired = 0.0;
+    tr->clock_error_us = desired - tr->clock_render_tick_us;
+
+    if (fabs(tr->clock_error_us) > SE64_COOP_INTERP_CLK_SNAP_ERR_US) {
+        tr->clock_render_tick_us = desired;
+        tr->clock_playback_rate  = 1.0;
+        tr->clock_error_us       = 0.0;
+    } else {
+        double adj = (tr->clock_error_us / SE64_COOP_INTERP_CLK_FULL_ERR_US) *
+                     SE64_COOP_INTERP_CLK_MAX_RATE_ADJ;
+        if (adj > SE64_COOP_INTERP_CLK_MAX_RATE_ADJ)  adj = SE64_COOP_INTERP_CLK_MAX_RATE_ADJ;
+        if (adj < -SE64_COOP_INTERP_CLK_MAX_RATE_ADJ) adj = -SE64_COOP_INTERP_CLK_MAX_RATE_ADJ;
+        tr->clock_playback_rate = 1.0 + adj;
+    }
+    return (tr->clock_render_tick_us > 0.0) ? (uint64_t)tr->clock_render_tick_us : 0u;
+}
+
+static inline int se64_coop_track_push_at_(Se64CoopInterpWorld64 *w,
+                                           Se64CoopInterpTrack64 *tr,
+                                           uint32_t entity_id,
+                                           uint16_t slot,
+                                           const Se64CoopEntitySample64 *sample,
+                                           uint64_t arrival_now_us) {
     int vrc = se64_coop_interp_sample_valid64(sample, w->cfg.max_coord_abs);
     if (vrc != SE64_COOP_INTERP_OK) {
         ++w->stats.samples_rejected;
@@ -245,19 +380,38 @@ static inline int se64_coop_track_push_(Se64CoopInterpWorld64 *w,
     }
     tr->ring[tr->head] = clean;
     tr->last_push_time_us = clean.sample_time_us;
+    if (arrival_now_us != 0u) {
+        se64_coop_track_clock_add_(tr, arrival_now_us, clean.sample_time_us, w->cfg.interp_delay_us);
+    }
     ++w->stats.samples_pushed;
     return SE64_COOP_INTERP_OK;
+}
+
+static inline int se64_coop_track_push_(Se64CoopInterpWorld64 *w,
+                                        Se64CoopInterpTrack64 *tr,
+                                        uint32_t entity_id,
+                                        uint16_t slot,
+                                        const Se64CoopEntitySample64 *sample) {
+    return se64_coop_track_push_at_(w, tr, entity_id, slot, sample, 0u);
+}
+
+static inline int se64_coop_interp_push_player_at64(Se64CoopInterpWorld64 *w,
+                                                    uint32_t player_id,
+                                                    uint16_t slot,
+                                                    const Se64CoopEntitySample64 *sample,
+                                                    uint64_t local_now_us) {
+    if (!w || !sample || slot >= SE64_COOP_MAX_REMOTE_PLAYERS) {
+        if (w) ++w->stats.samples_rejected;
+        return SE64_COOP_INTERP_ERR_ARG;
+    }
+    return se64_coop_track_push_at_(w, &w->players[slot], player_id, slot, sample, local_now_us);
 }
 
 static inline int se64_coop_interp_push_player64(Se64CoopInterpWorld64 *w,
                                                  uint32_t player_id,
                                                  uint16_t slot,
                                                  const Se64CoopEntitySample64 *sample) {
-    if (!w || !sample || slot >= SE64_COOP_MAX_REMOTE_PLAYERS) {
-        if (w) ++w->stats.samples_rejected;
-        return SE64_COOP_INTERP_ERR_ARG;
-    }
-    return se64_coop_track_push_(w, &w->players[slot], player_id, slot, sample);
+    return se64_coop_interp_push_player_at64(w, player_id, slot, sample, 0u);
 }
 
 static inline void se64_coop_interp_remove_player64(Se64CoopInterpWorld64 *w,
@@ -270,9 +424,10 @@ static inline void se64_coop_interp_remove_player64(Se64CoopInterpWorld64 *w,
     }
 }
 
-static inline int se64_coop_interp_push_npc64(Se64CoopInterpWorld64 *w,
-                                              uint32_t net_id,
-                                              const Se64CoopEntitySample64 *sample) {
+static inline int se64_coop_interp_push_npc_at64(Se64CoopInterpWorld64 *w,
+                                                 uint32_t net_id,
+                                                 const Se64CoopEntitySample64 *sample,
+                                                 uint64_t local_now_us) {
     if (!w || !sample || net_id == 0u) {
         if (w) ++w->stats.samples_rejected;
         return SE64_COOP_INTERP_ERR_ARG;
@@ -289,7 +444,7 @@ static inline int se64_coop_interp_push_npc64(Se64CoopInterpWorld64 *w,
     uint64_t lru_time = UINT64_MAX;
     for (uint32_t i = 0u; i < SE64_COOP_MAX_MIRRORED_NPCS; ++i) {
         if (w->npcs[i].occupied && w->npcs[i].entity_id == net_id) {
-            return se64_coop_track_push_(w, &w->npcs[i], net_id, (uint16_t)i, sample);
+            return se64_coop_track_push_at_(w, &w->npcs[i], net_id, (uint16_t)i, sample, local_now_us);
         }
         if (!w->npcs[i].occupied && free_idx < 0) {
             free_idx = (int)i;
@@ -305,7 +460,13 @@ static inline int se64_coop_interp_push_npc64(Se64CoopInterpWorld64 *w,
         target = lru_idx;
         ++w->stats.npc_evictions;
     }
-    return se64_coop_track_push_(w, &w->npcs[target], net_id, (uint16_t)target, sample);
+    return se64_coop_track_push_at_(w, &w->npcs[target], net_id, (uint16_t)target, sample, local_now_us);
+}
+
+static inline int se64_coop_interp_push_npc64(Se64CoopInterpWorld64 *w,
+                                              uint32_t net_id,
+                                              const Se64CoopEntitySample64 *sample) {
+    return se64_coop_interp_push_npc_at64(w, net_id, sample, 0u);
 }
 
 /* ------------------------------------------------------------------------- evaluation & LOD */
@@ -335,16 +496,18 @@ static inline void se64_coop_pose_copy_meta_(Se64CoopInterpPose64 *out,
 }
 
 static inline int se64_coop_interp_eval_track64(Se64CoopInterpWorld64 *w,
-                                                const Se64CoopInterpTrack64 *tr,
+                                                Se64CoopInterpTrack64 *tr,
                                                 uint64_t now_us,
                                                 Se64CoopInterpPose64 *out) {
     if (!out) return 0;
     memset(out, 0, sizeof(*out));
     if (!w || !tr || !tr->occupied || tr->count == 0u) return 0;
 
-    uint64_t render_us = (now_us > w->cfg.interp_delay_us)
-                             ? (now_us - w->cfg.interp_delay_us)
-                             : 0u;
+    uint64_t render_us = tr->clock_running
+                             ? se64_coop_track_clock_advance_(tr, now_us)
+                             : ((now_us > w->cfg.interp_delay_us)
+                                    ? (now_us - w->cfg.interp_delay_us)
+                                    : 0u);
 
     const Se64CoopEntitySample64 *oldest = se64_coop_track_at_(tr, 0u);
     const Se64CoopEntitySample64 *newest = se64_coop_track_at_(tr, tr->count - 1u);

@@ -69,9 +69,10 @@ extern "C" {
 #define SE64_COOP_ENV_BG3_TEST_TRIGGER  "SE64_COOP_BG3_TEST_TRIGGER"
 
 #define SE64_COOP_ADAPT_COMBAT_HZ       30u
-#define SE64_COOP_ADAPT_IDLE_HZ         5u
+#define SE64_COOP_ADAPT_MOVE_HZ         30u
+#define SE64_COOP_ADAPT_IDLE_HZ         10u
 #define SE64_COOP_ADAPT_FAST_SPEED_U    300.0f  /* Skyrim units/s (~4.3 m/s run/sprint) */
-#define SE64_COOP_ADAPT_MOVE_EPS_U      1.0f
+#define SE64_COOP_ADAPT_MOVE_EPS_U      0.5f
 #define SE64_COOP_ADAPT_ROT_EPS_RAD     0.01f
 #define SE64_COOP_ADAPT_MOVE_HOLD_NS    UINT64_C(500000000) /* 500 ms before dropping to idle */
 #define SE64_COOP_UNITS_TO_CMS          1.4285714f /* 100 cm / 70 Skyrim units */
@@ -329,6 +330,64 @@ typedef struct Se64CoopClientLoop64 {
     uint32_t                    quest_tail;
     uint32_t                    quest_count;
 
+    /* Shared combat & world-time pending rings (zero malloc). */
+    struct {
+        uint32_t attacker_player_id;
+        uint32_t target_net_id;
+        uint32_t weapon_fid;
+        float    damage;
+        uint32_t flags;
+        uint32_t tick;
+    } hit_req_ring[16];
+    uint32_t hit_req_head;
+    uint32_t hit_req_tail;
+    uint32_t hit_req_count;
+
+    struct {
+        uint32_t target_net_id;
+        float    health;
+        float    health_max;
+        uint32_t tick;
+    } health_upd_ring[32];
+    uint32_t health_upd_head;
+    uint32_t health_upd_tail;
+    uint32_t health_upd_count;
+
+    struct {
+        uint32_t target_net_id;
+        uint32_t killer_id;
+        uint32_t tick;
+    } death_ring[16];
+    uint32_t death_head;
+    uint32_t death_tail;
+    uint32_t death_count;
+
+    uint8_t  pending_world_time;
+    float    pending_wt_hour;
+    uint32_t pending_wt_days;
+    float    pending_wt_timescale;
+    uint32_t pending_wt_weather;
+
+    /* Authority nearby-NPC broadcast & combat diff cache (up to 48 high-process NPCs). */
+    struct {
+        uint8_t  used;
+        uint8_t  prev_dead;
+        uint32_t net_id;
+        float    prev_pos[3];
+        float    prev_hp;
+        float    prev_max_hp;
+        uint64_t prev_ns;
+        uint64_t last_seen_ns;
+    } auth_npc_cache[48];
+    uint64_t last_auth_npc_tx_ns;
+    uint64_t auth_npc_batches_tx;
+    uint64_t last_auth_wt_tx_ns;
+    uint8_t  has_auth_wt;
+    float    last_auth_wt_hour;
+    uint32_t last_auth_wt_days;
+    uint32_t last_auth_wt_weather;
+    uint64_t last_guest_hit_poll_ns;
+
     /* Pending player-to-player outgoing trades + inventory JSON export state. */
     Se64CoopPendingTrade64 trade_ring[SE64_COOP_PENDING_TRADES_CAP];
     uint32_t               trade_head;
@@ -551,7 +610,8 @@ static inline uint8_t se64_cloop_select_send_hz_(const Se64CoopClientLoop64 *loo
     if (moved_now ||
         (loop->last_move_ns != 0u && now_ns >= loop->last_move_ns &&
          (now_ns - loop->last_move_ns) <= SE64_COOP_ADAPT_MOVE_HOLD_NS)) {
-        return loop->cfg.guest_hz ? loop->cfg.guest_hz : (uint8_t)SE64_COOP_DEFAULT_GUEST_HZ;
+        uint8_t mv_hz = loop->cfg.guest_hz ? loop->cfg.guest_hz : (uint8_t)SE64_COOP_ADAPT_MOVE_HZ;
+        return (mv_hz < (uint8_t)SE64_COOP_ADAPT_MOVE_HZ) ? (uint8_t)SE64_COOP_ADAPT_MOVE_HZ : mv_hz;
     }
     return (uint8_t)SE64_COOP_ADAPT_IDLE_HZ;
 }
@@ -658,10 +718,11 @@ static inline void se64_cloop_handle_event_(Se64CoopClientLoop64 *loop,
     case SE64_COOP_CIPC_S2C_REMOTE_PLAYER_STATE: {
         Se64CoopEntitySample64 samp;
         se64_coop_u0_to_interp_sample64(&ev->u.remote_player.state, &samp);
-        if (se64_coop_interp_push_player64(&loop->interp,
-                                           ev->u.remote_player.player_id,
-                                           ev->u.remote_player.state.sender_slot,
-                                           &samp) == SE64_COOP_INTERP_OK) {
+        if (se64_coop_interp_push_player_at64(&loop->interp,
+                                              ev->u.remote_player.player_id,
+                                              ev->u.remote_player.state.sender_slot,
+                                              &samp,
+                                              now_us) == SE64_COOP_INTERP_OK) {
             ++loop->hud.state_rx;
         }
         break;
@@ -672,9 +733,10 @@ static inline void se64_cloop_handle_event_(Se64CoopClientLoop64 *loop,
         for (uint8_t i = 0u; i < ev->u.npc_batch.count; ++i) {
             Se64CoopEntitySample64 samp;
             se64_coop_u0_to_interp_sample64(&ev->u.npc_batch.entries[i].state, &samp);
-            (void)se64_coop_interp_push_npc64(&loop->interp,
-                                              ev->u.npc_batch.entries[i].net_id,
-                                              &samp);
+            (void)se64_coop_interp_push_npc_at64(&loop->interp,
+                                                 ev->u.npc_batch.entries[i].net_id,
+                                                 &samp,
+                                                 now_us);
         }
         break;
 
@@ -693,6 +755,11 @@ static inline void se64_cloop_handle_event_(Se64CoopClientLoop64 *loop,
         } else if (ev->u.world_delta.delta_kind == SE64_COOP_WDELTA_WORLD_TIME) {
             loop->hud.world_game_hour   = ev->u.world_delta.game_hour;
             loop->hud.world_days_passed = ev->u.world_delta.days_passed;
+            loop->pending_world_time    = 1u;
+            loop->pending_wt_hour       = ev->u.world_delta.game_hour;
+            loop->pending_wt_days       = ev->u.world_delta.days_passed;
+            loop->pending_wt_timescale  = ev->u.world_delta.timescale;
+            loop->pending_wt_weather    = ev->u.world_delta.weather_form_id;
         }
         break;
 
@@ -780,6 +847,12 @@ static inline void se64_cloop_handle_event_(Se64CoopClientLoop64 *loop,
                 }
             }
             se64_coop_interp_remove_player64(&loop->interp, ev->u.member.player_id);
+            if (ev->u.member.player_id != 0u && ev->u.member.player_id == loop->hud.authority_player_id) {
+                loop->hud.authority_player_id = 0u;
+                if (ev->u.member.player_id == loop->hud.local_player_id) {
+                    loop->hud.is_authority = 0u;
+                }
+            }
         } else if (ev->u.member.slot < SE64_COOP_MAX_REMOTE_PLAYERS) {
             Se64CoopHudMember64 *m = &loop->hud.roster[ev->u.member.slot];
             m->occupied  = 1u;
@@ -790,6 +863,15 @@ static inline void se64_cloop_handle_event_(Se64CoopClientLoop64 *loop,
             m->rtt_ms    = ev->u.member.rtt_ms;
             se64_cloop_copy_str_(m->name, sizeof(m->name), ev->u.member.name);
             se64_cloop_copy_str_(m->platform, sizeof(m->platform), ev->u.member.platform);
+            /* Track live authority election & lease handover (AuthorityChanged -> MemberUpdate). */
+            if (ev->u.member.role == SE64_COOP_CIPC_ROLE_AUTHORITY && ev->u.member.player_id != 0u) {
+                loop->hud.authority_player_id = ev->u.member.player_id;
+                loop->hud.is_authority = (loop->hud.local_player_id != 0u &&
+                                          ev->u.member.player_id == loop->hud.local_player_id) ? 1u : 0u;
+            } else if (ev->u.member.player_id != 0u &&
+                       ev->u.member.player_id == loop->hud.local_player_id) {
+                loop->hud.is_authority = 0u;
+            }
             /* Server confirmation that local player was revived (downed -> 0). */
             if (ev->u.member.player_id != 0u &&
                 ev->u.member.player_id == loop->hud.local_player_id &&
@@ -1107,6 +1189,40 @@ static inline void se64_cloop_handle_event_(Se64CoopClientLoop64 *loop,
         }
         break;
     }
+
+    case SE64_COOP_CIPC_S2C_HIT_REQUEST:
+        if (ev->u.hit_request.target_net_id != 0u && loop->hit_req_count < 16u) {
+            loop->hit_req_ring[loop->hit_req_tail].attacker_player_id = ev->u.hit_request.attacker_player_id;
+            loop->hit_req_ring[loop->hit_req_tail].target_net_id      = ev->u.hit_request.target_net_id;
+            loop->hit_req_ring[loop->hit_req_tail].weapon_fid         = ev->u.hit_request.weapon_fid;
+            loop->hit_req_ring[loop->hit_req_tail].damage             = ev->u.hit_request.damage;
+            loop->hit_req_ring[loop->hit_req_tail].flags              = ev->u.hit_request.flags;
+            loop->hit_req_ring[loop->hit_req_tail].tick               = ev->u.hit_request.tick;
+            loop->hit_req_tail = (loop->hit_req_tail + 1u) % 16u;
+            ++loop->hit_req_count;
+        }
+        break;
+
+    case SE64_COOP_CIPC_S2C_HEALTH_UPDATE:
+        if (ev->u.health_update.target_net_id != 0u && loop->health_upd_count < 32u) {
+            loop->health_upd_ring[loop->health_upd_tail].target_net_id = ev->u.health_update.target_net_id;
+            loop->health_upd_ring[loop->health_upd_tail].health        = ev->u.health_update.health;
+            loop->health_upd_ring[loop->health_upd_tail].health_max    = ev->u.health_update.health_max;
+            loop->health_upd_ring[loop->health_upd_tail].tick          = ev->u.health_update.tick;
+            loop->health_upd_tail = (loop->health_upd_tail + 1u) % 32u;
+            ++loop->health_upd_count;
+        }
+        break;
+
+    case SE64_COOP_CIPC_S2C_DEATH:
+        if (ev->u.death.target_net_id != 0u && loop->death_count < 16u) {
+            loop->death_ring[loop->death_tail].target_net_id = ev->u.death.target_net_id;
+            loop->death_ring[loop->death_tail].killer_id     = ev->u.death.killer_id;
+            loop->death_ring[loop->death_tail].tick          = ev->u.death.tick;
+            loop->death_tail = (loop->death_tail + 1u) % 16u;
+            ++loop->death_count;
+        }
+        break;
 
     default:
         return;
@@ -2748,6 +2864,231 @@ static inline void se64_cloop_trade_and_inv_tick_(Se64CoopClientLoop64 *loop,
     }
 }
 
+/* Authority: scan nearby high-process NPCs, broadcast U0 NpcStateBatch (10 Hz, up to 36 closest)
+ * and emit reliable HealthUpdate / Death whenever any nearby NPC takes damage or dies. */
+static inline void se64_cloop_auth_npc_and_combat_tick_(
+    Se64CoopClientLoop64 *loop,
+    SeCpu *c,
+    const Se64WhPlayerPose64 *local_pose,
+    uint64_t now_ns,
+    uint64_t now_us
+) {
+    if (!loop || !c || !local_pose || !loop->hud.is_authority) return;
+    if (!se64_coop_cipc_is_connected64(&loop->ipc)) return;
+    if (loop->last_auth_npc_tx_ns != 0u && now_ns >= loop->last_auth_npc_tx_ns &&
+        (now_ns - loop->last_auth_npc_tx_ns) < UINT64_C(100000000)) { /* 10 Hz */
+        return;
+    }
+    loop->last_auth_npc_tx_ns = now_ns;
+
+    Se64WhActorSnap64 snaps[48];
+    uint32_t n_snaps = 0u;
+    if (se64_wh_read_active_actors64(c, snaps, 48u, &n_snaps, 0) != SE64_WH_OK || n_snaps == 0u) {
+        return;
+    }
+
+    /* Filter candidates and compute squared distance to local player. */
+    typedef struct { uint32_t idx; float dist_sq; } Cand_;
+    Cand_ cands[48];
+    uint32_t n_cands = 0u;
+    const float max_dist_sq = 4500.0f * 4500.0f;
+
+    for (uint32_t i = 0u; i < n_snaps; ++i) {
+        const Se64WhActorSnap64 *s = &snaps[i];
+        if (!s->actor_va || s->form_id == 0u || s->form_id == UINT32_C(0x14)) continue;
+        if (s->actor_va == local_pose->player_va) continue;
+        if (se64_act_is_own_puppet_(&loop->active, s->actor_va, s->form_id)) continue;
+        if (local_pose->is_interior && s->cell_form_id != 0u &&
+            local_pose->cell_form_id != 0u && s->cell_form_id != local_pose->cell_form_id) {
+            continue;
+        }
+        if (!isfinite(s->pos[0]) || !isfinite(s->pos[1]) || !isfinite(s->pos[2]) ||
+            !isfinite(s->angle[0]) || !isfinite(s->angle[2])) {
+            continue;
+        }
+        uint32_t fflags = 0u;
+        if (!se64_wh_try_load_u32(c, s->actor_va + SE64_WH_OFF_FORM_FLAGS, &fflags) ||
+            (fflags & (SE64_COOP_FORMFLAG_DELETED | SE64_COOP_FORMFLAG_DISABLED)) != 0u) {
+            continue;
+        }
+        float dx = s->pos[0] - local_pose->pos[0];
+        float dy = s->pos[1] - local_pose->pos[1];
+        float dz = s->pos[2] - local_pose->pos[2];
+        float d2 = dx * dx + dy * dy + dz * dz;
+        if (d2 > max_dist_sq) continue;
+        cands[n_cands].idx     = i;
+        cands[n_cands].dist_sq = d2;
+        ++n_cands;
+    }
+    if (n_cands == 0u) return;
+
+    /* Partial selection sort: pick up to 36 closest NPCs (3 datagrams x 12 entries). */
+    uint32_t send_max = n_cands < 36u ? n_cands : 36u;
+    for (uint32_t i = 0u; i < send_max; ++i) {
+        uint32_t best = i;
+        for (uint32_t j = i + 1u; j < n_cands; ++j) {
+            if (cands[j].dist_sq < cands[best].dist_sq) best = j;
+        }
+        if (best != i) {
+            Cand_ tmp = cands[i];
+            cands[i] = cands[best];
+            cands[best] = tmp;
+        }
+    }
+
+    uint32_t out_idx = 0u;
+    while (out_idx < send_max) {
+        Se64CoopU0NpcBatch64 batch;
+        memset(&batch, 0, sizeof(batch));
+        batch.proto_minor = (uint8_t)SE64_COOP_CIPC_PROTO_MINOR;
+        batch.sender_slot = loop->hud.local_slot;
+        batch.tick        = loop->state_tick;
+
+        while (out_idx < send_max && batch.count < SE64_COOP_CIPC_MAX_NPCS_PER_DG) {
+            const Se64WhActorSnap64 *s = &snaps[cands[out_idx++].idx];
+            float cur_hp = 100.0f, max_hp = 100.0f;
+            uint8_t is_dead = 0u;
+            (void)se64_coop_active_read_npc_health64(c, s->actor_va, &cur_hp, &max_hp, &is_dead);
+            if (max_hp < 1.0f) max_hp = 100.0f;
+            uint16_t hp_pct = (uint16_t)((cur_hp / max_hp) * 10000.0f + 0.5f);
+            if (hp_pct > 10000u) hp_pct = 10000u;
+
+            /* Lookup/update authority cache for velocity + HP/death diff detection. */
+            int ci = -1, cfree = -1;
+            uint64_t oldest_ns = UINT64_MAX;
+            int colde = 0;
+            for (int k = 0; k < 48; ++k) {
+                if (loop->auth_npc_cache[k].used && loop->auth_npc_cache[k].net_id == s->form_id) {
+                    ci = k;
+                    break;
+                }
+                if (!loop->auth_npc_cache[k].used && cfree < 0) cfree = k;
+                if (loop->auth_npc_cache[k].used && loop->auth_npc_cache[k].last_seen_ns < oldest_ns) {
+                    oldest_ns = loop->auth_npc_cache[k].last_seen_ns;
+                    colde = k;
+                }
+            }
+            if (ci < 0) ci = (cfree >= 0) ? cfree : colde;
+
+            float vx = 0.0f, vy = 0.0f, vz = 0.0f, spd = 0.0f;
+            if (loop->auth_npc_cache[ci].used && loop->auth_npc_cache[ci].net_id == s->form_id) {
+                if (now_ns > loop->auth_npc_cache[ci].prev_ns) {
+                    float dt = (float)(now_ns - loop->auth_npc_cache[ci].prev_ns) * 1.0e-9f;
+                    if (dt > 0.01f && dt < 2.0f) {
+                        vx = (s->pos[0] - loop->auth_npc_cache[ci].prev_pos[0]) / dt;
+                        vy = (s->pos[1] - loop->auth_npc_cache[ci].prev_pos[1]) / dt;
+                        vz = (s->pos[2] - loop->auth_npc_cache[ci].prev_pos[2]) / dt;
+                        spd = sqrtf(vx * vx + vy * vy);
+                    }
+                }
+                /* Emit reliable HealthUpdate / Death on meaningful combat state transitions! */
+                if (is_dead && !loop->auth_npc_cache[ci].prev_dead) {
+                    (void)se64_coop_cipc_send_death64(&loop->ipc, s->form_id, 0u, loop->state_tick);
+                } else if (!is_dead && fabsf(cur_hp - loop->auth_npc_cache[ci].prev_hp) > 1.0f) {
+                    (void)se64_coop_cipc_send_health_update64(&loop->ipc, s->form_id, cur_hp, max_hp, loop->state_tick);
+                }
+            }
+            loop->auth_npc_cache[ci].used         = 1u;
+            loop->auth_npc_cache[ci].net_id       = s->form_id;
+            loop->auth_npc_cache[ci].prev_pos[0]  = s->pos[0];
+            loop->auth_npc_cache[ci].prev_pos[1]  = s->pos[1];
+            loop->auth_npc_cache[ci].prev_pos[2]  = s->pos[2];
+            loop->auth_npc_cache[ci].prev_hp      = cur_hp;
+            loop->auth_npc_cache[ci].prev_max_hp  = max_hp;
+            loop->auth_npc_cache[ci].prev_dead    = is_dead;
+            loop->auth_npc_cache[ci].prev_ns      = now_ns;
+            loop->auth_npc_cache[ci].last_seen_ns = now_ns;
+
+            Se64CoopU0NpcEntry64 *en = &batch.entries[batch.count++];
+            memset(en, 0, sizeof(*en));
+            en->net_id               = s->form_id;
+            en->state.proto_minor    = batch.proto_minor;
+            en->state.sender_slot    = batch.sender_slot;
+            en->state.tick           = batch.tick;
+            en->state.sample_time_us = now_us;
+            en->state.cell_form_id   = s->cell_form_id ? s->cell_form_id : local_pose->cell_form_id;
+            uint8_t flags = 0u;
+            if (local_pose->is_interior)                             flags |= SE64_COOP_U0_FLAG_IN_INTERIOR;
+            if ((s->decoded_flags & SE64_WH_AFLAG_SNEAKING) != 0u)   flags |= SE64_COOP_U0_FLAG_SNEAKING;
+            if ((s->decoded_flags & SE64_WH_AFLAG_SPRINTING) != 0u)  flags |= SE64_COOP_U0_FLAG_SPRINTING;
+            if ((s->decoded_flags & SE64_WH_AFLAG_WEAPON_DRAWN) != 0u) flags |= SE64_COOP_U0_FLAG_WEAPON_DRAWN;
+            if ((s->actor_state1 & UINT32_C(0x00000400)) != 0u)      flags |= SE64_COOP_U0_FLAG_SWIMMING;
+            if (is_dead)                                             flags |= SE64_COOP_U0_FLAG_DEAD;
+            en->state.flags   = flags;
+            en->state.pos[0]  = s->pos[0];
+            en->state.pos[1]  = s->pos[1];
+            en->state.pos[2]  = s->pos[2];
+            en->state.rot_z   = se64_coop_wrap_pi64(s->angle[2]);
+            en->state.rot_x   = s->angle[0];
+            float vxs = vx * 1.43f, vys = vy * 1.43f, vzs = vz * 1.43f;
+            if (vxs > 32000.0f) vxs = 32000.0f; else if (vxs < -32000.0f) vxs = -32000.0f;
+            if (vys > 32000.0f) vys = 32000.0f; else if (vys < -32000.0f) vys = -32000.0f;
+            if (vzs > 32000.0f) vzs = 32000.0f; else if (vzs < -32000.0f) vzs = -32000.0f;
+            en->state.vel_cms[0]  = (int16_t)vxs;
+            en->state.vel_cms[1]  = (int16_t)vys;
+            en->state.vel_cms[2]  = (int16_t)vzs;
+            float sp_byte = spd * 0.5f;
+            if (sp_byte < 0.0f) sp_byte = 0.0f;
+            if (sp_byte > 255.0f) sp_byte = 255.0f;
+            en->state.speed       = (uint8_t)(sp_byte + 0.5f);
+            en->state.health_pct  = hp_pct;
+            en->state.magicka_pct = 10000u;
+            en->state.stamina_pct = 10000u;
+        }
+
+        if (batch.count > 0u) {
+            if (se64_coop_cipc_send_npc_batch64(&loop->ipc, &batch) == SE64_COOP_CIPC_OK) {
+                ++loop->auth_npc_batches_tx;
+            }
+        }
+    }
+}
+
+/* Authority: broadcast WorldTime (GameHour, GameDaysPassed, TimeScale, Weather) every 5s or on jumps. */
+static inline void se64_cloop_auth_world_time_tick_(
+    Se64CoopClientLoop64 *loop, SeCpu *c, uint64_t now_ns
+) {
+    if (!loop || !c || !loop->hud.is_authority) return;
+    if (!se64_coop_cipc_is_connected64(&loop->ipc)) return;
+    if (loop->last_auth_wt_tx_ns != 0u && now_ns >= loop->last_auth_wt_tx_ns &&
+        (now_ns - loop->last_auth_wt_tx_ns) < UINT64_C(1000000000)) { /* poll at most 1 Hz */
+        return;
+    }
+
+    Se64WhCalendar64 cal;
+    if (se64_wh_read_calendar64(c, &cal) != SE64_WH_OK) return;
+    if (!isfinite(cal.game_hour) || cal.game_hour < 0.0f || cal.game_hour > 24.0f) return;
+    uint32_t days = (isfinite(cal.days_passed) && cal.days_passed >= 0.0f) ? (uint32_t)cal.days_passed : 0u;
+    float ts = (isfinite(cal.time_scale) && cal.time_scale >= 0.0f && cal.time_scale <= 1000.0f)
+                   ? cal.time_scale : 20.0f;
+
+    uint32_t weather_fid = 0u;
+    uint64_t sky_va = 0u, w_va = 0u;
+    if (se64_wh_try_load_u64(c, SE64_WH_VA_SKY, &sky_va) && sky_va &&
+        se64_wh_try_load_u64(c, sky_va + SE64_WH_OFF_SKY_CURRENT_WEATHER, &w_va) && w_va) {
+        (void)se64_wh_try_load_u32(c, w_va + SE64_WH_OFF_FORM_ID, &weather_fid);
+    }
+
+    int periodic = (!loop->has_auth_wt || loop->last_auth_wt_tx_ns == 0u ||
+                    (now_ns >= loop->last_auth_wt_tx_ns &&
+                     (now_ns - loop->last_auth_wt_tx_ns) >= UINT64_C(30000000000))); /* 30s periodic, immediate on jump/weather */
+    float dh = fabsf(cal.game_hour - loop->last_auth_wt_hour);
+    if (dh > 12.0f) dh = 24.0f - dh;
+    int jumped = (loop->has_auth_wt && (dh > 0.25f || days != loop->last_auth_wt_days ||
+                                        weather_fid != loop->last_auth_wt_weather));
+    if (!periodic && !jumped) return;
+
+    if (se64_coop_cipc_send_world_time64(&loop->ipc, cal.game_hour, days, ts, weather_fid) == SE64_COOP_CIPC_OK) {
+        loop->has_auth_wt          = 1u;
+        loop->last_auth_wt_hour    = cal.game_hour;
+        loop->last_auth_wt_days    = days;
+        loop->last_auth_wt_weather = weather_fid;
+        loop->last_auth_wt_tx_ns   = now_ns;
+        loop->hud.world_game_hour   = cal.game_hour;
+        loop->hud.world_days_passed = days;
+    }
+}
+
 /* Main Present-tick entry point (runs under main guest turn; 0 syscalls when disabled). */
 static inline int se64_coop_client_on_present64(Se64CoopClientLoop64 *loop,
                                                 SeCpu *c,
@@ -2857,21 +3198,23 @@ static inline int se64_coop_client_on_present64(Se64CoopClientLoop64 *loop,
             loop->last_magicka_pct  = mp;
             loop->last_stamina_pct  = sp;
 
+            uint8_t prev_hz = loop->hud.current_send_hz;
             uint8_t target_hz = se64_cloop_select_send_hz_(loop, pose.decoded_flags,
                                                            speed_u, moved_now, now_ns);
             loop->hud.current_send_hz = target_hz;
-            uint64_t interval_ns = UINT64_C(1000000000) / (uint64_t)(target_hz ? target_hz : 5u);
+            uint64_t interval_ns = UINT64_C(1000000000) / (uint64_t)(target_hz ? target_hz : 10u);
+            int motion_onset = (moved_now && prev_hz <= (uint8_t)SE64_COOP_ADAPT_IDLE_HZ);
 
             if (pose.cell_form_id != 0u &&
                 loop->ipc_initialized && se64_coop_cipc_is_connected64(&loop->ipc) &&
-                (loop->last_state_tx_ns == 0u ||
+                (loop->last_state_tx_ns == 0u || motion_onset ||
                  (now_ns >= loop->last_state_tx_ns && (now_ns - loop->last_state_tx_ns) >= interval_ns))) {
                 Se64CoopU0PlayerState64 ps;
                 memset(&ps, 0, sizeof(ps));
                 ps.proto_minor    = (uint8_t)SE64_COOP_CIPC_PROTO_MINOR;
                 ps.sender_slot    = loop->hud.local_slot;
                 ps.tick           = ++loop->state_tick;
-                ps.sample_time_us = se64_cloop_server_time_us_(loop, now_us);
+                ps.sample_time_us = now_us; /* Monotonic sender capture clock; receiver PlaybackClock cancels skew */
                 ps.cell_form_id   = pose.cell_form_id;
                 if (pose.is_interior)                                  ps.flags |= (uint8_t)SE64_COOP_U0_FLAG_IN_INTERIOR;
                 if (pose.decoded_flags & SE64_WH_AFLAG_SNEAKING)       ps.flags |= (uint8_t)SE64_COOP_U0_FLAG_SNEAKING;
@@ -2956,8 +3299,8 @@ static inline int se64_coop_client_on_present64(Se64CoopClientLoop64 *loop,
         }
     }
 
-    /* 5. Evaluate per-frame interpolated transforms for remote players & mirrored NPCs. */
-    uint64_t eval_time_us = se64_cloop_server_time_us_(loop, now_us);
+    /* 5. Evaluate per-frame interpolated transforms using local monotonic clock (PlaybackClock cancels skew). */
+    uint64_t eval_time_us = now_us;
     const float *viewer = loop->has_local_pose ? loop->last_pos : NULL;
     int apply_lod = loop->cfg.retroid_lod ? 1 : 0;
 
@@ -3001,6 +3344,86 @@ static inline int se64_coop_client_on_present64(Se64CoopClientLoop64 *loop,
                 if (!loop->hud.is_authority) {
                     (void)se64_coop_active_apply_quest_stage64(&loop->active, c,
                                                                pq.quest_form_id, pq.stage);
+                }
+            }
+
+            /* 5b2. Shared NPC Streaming, Shared Combat (HitRequest/HealthUpdate/Death) & WorldTime Sync. */
+            if (loop->hud.is_authority) {
+                /* Authority: apply queued guest HitRequests and immediately broadcast authoritative HP/Death. */
+                while (loop->hit_req_count > 0u) {
+                    uint32_t t_net = loop->hit_req_ring[loop->hit_req_head].target_net_id;
+                    uint32_t att_id = loop->hit_req_ring[loop->hit_req_head].attacker_player_id;
+                    float    dmg    = loop->hit_req_ring[loop->hit_req_head].damage;
+                    loop->hit_req_head = (loop->hit_req_head + 1u) % 16u;
+                    --loop->hit_req_count;
+
+                    float cur_hp = 0.0f, max_hp = 100.0f;
+                    uint8_t killed = 0u;
+                    if (se64_coop_active_apply_hit_request64(&loop->active, c, &loop->last_wh_pose,
+                                                             t_net, dmg, &cur_hp, &max_hp, &killed) == SE64_COOP_ACT_OK) {
+                        for (int k = 0; k < 48; ++k) {
+                            if (loop->auth_npc_cache[k].used && loop->auth_npc_cache[k].net_id == t_net) {
+                                loop->auth_npc_cache[k].prev_hp   = cur_hp;
+                                loop->auth_npc_cache[k].prev_dead = killed;
+                                break;
+                            }
+                        }
+                        if (killed) {
+                            (void)se64_coop_cipc_send_death64(&loop->ipc, t_net, att_id, loop->state_tick);
+                        } else {
+                            (void)se64_coop_cipc_send_health_update64(&loop->ipc, t_net, cur_hp, max_hp, loop->state_tick);
+                        }
+                    }
+                }
+                loop->health_upd_count = 0u;
+                loop->death_count      = 0u;
+                loop->pending_world_time = 0u;
+
+                se64_cloop_auth_npc_and_combat_tick_(loop, c, &loop->last_wh_pose, now_ns, now_us);
+                se64_cloop_auth_world_time_tick_(loop, c, now_ns);
+            } else {
+                loop->hit_req_count = 0u;
+                /* Guest: apply authoritative HealthUpdates & Deaths. */
+                while (loop->health_upd_count > 0u) {
+                    uint32_t t_net = loop->health_upd_ring[loop->health_upd_head].target_net_id;
+                    float    hp    = loop->health_upd_ring[loop->health_upd_head].health;
+                    float    hpmax = loop->health_upd_ring[loop->health_upd_head].health_max;
+                    loop->health_upd_head = (loop->health_upd_head + 1u) % 32u;
+                    --loop->health_upd_count;
+                    (void)se64_coop_active_apply_health_update64(&loop->active, c, &loop->last_wh_pose,
+                                                                 t_net, hp, hpmax);
+                }
+                while (loop->death_count > 0u) {
+                    uint32_t t_net = loop->death_ring[loop->death_head].target_net_id;
+                    loop->death_head = (loop->death_head + 1u) % 16u;
+                    --loop->death_count;
+                    (void)se64_coop_active_apply_death64(&loop->active, c, &loop->last_wh_pose, t_net);
+                }
+                /* Guest: apply authoritative WorldTime to Calendar globals (drift-gated). */
+                if (loop->pending_world_time) {
+                    int wt_changed = 0;
+                    if (se64_coop_calendar_apply_world_time(c, loop->pending_wt_hour,
+                                                            loop->pending_wt_days,
+                                                            loop->pending_wt_timescale,
+                                                            &wt_changed) == SE64_WH_OK && wt_changed) {
+                        ++loop->active.stats.world_time_applies;
+                    }
+                    loop->pending_world_time = 0u;
+                }
+                /* Guest: detect local damage dealt to mirrored NPCs (15 Hz) -> send HitRequest. */
+                if (se64_coop_cipc_is_connected64(&loop->ipc) &&
+                    (loop->last_guest_hit_poll_ns == 0u || now_ns < loop->last_guest_hit_poll_ns ||
+                     (now_ns - loop->last_guest_hit_poll_ns) >= UINT64_C(66666667))) {
+                    loop->last_guest_hit_poll_ns = now_ns;
+                    Se64CoopDetectedHit64 hits[8];
+                    uint32_t nh = se64_coop_active_poll_guest_npc_hits64(&loop->active, c, hits, 8u);
+                    for (uint32_t hi = 0u; hi < nh; ++hi) {
+                        (void)se64_coop_cipc_send_hit_request64(
+                            &loop->ipc, hits[hi].target_net_id,
+                            loop->local_eq.right_form_id, 0u,
+                            hits[hi].damage, 0u, loop->state_tick
+                        );
+                    }
                 }
             }
         }

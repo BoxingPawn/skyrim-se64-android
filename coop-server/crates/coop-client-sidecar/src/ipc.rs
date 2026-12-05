@@ -81,6 +81,11 @@ pub enum C2sKind {
     CharacterAppearance = 0x10,
     AnimEvent = 0x11,
     SpellCast = 0x12,
+    NpcStateBatch = 0x13,
+    HitRequest = 0x14,
+    HealthUpdate = 0x15,
+    Death = 0x16,
+    WorldTime = 0x17,
 }
 
 impl C2sKind {
@@ -104,6 +109,11 @@ impl C2sKind {
             0x10 => Self::CharacterAppearance,
             0x11 => Self::AnimEvent,
             0x12 => Self::SpellCast,
+            0x13 => Self::NpcStateBatch,
+            0x14 => Self::HitRequest,
+            0x15 => Self::HealthUpdate,
+            0x16 => Self::Death,
+            0x17 => Self::WorldTime,
             _ => return Err(IpcError::UnknownKind(v)),
         })
     }
@@ -132,6 +142,9 @@ pub enum S2cKind {
     CharacterAppearance = 0x92,
     AnimEvent = 0x93,
     SpellCast = 0x94,
+    HitRequest = 0x95,
+    HealthUpdate = 0x96,
+    Death = 0x97,
 }
 
 impl S2cKind {
@@ -157,6 +170,9 @@ impl S2cKind {
             0x92 => Self::CharacterAppearance,
             0x93 => Self::AnimEvent,
             0x94 => Self::SpellCast,
+            0x95 => Self::HitRequest,
+            0x96 => Self::HealthUpdate,
+            0x97 => Self::Death,
             _ => return Err(IpcError::UnknownKind(v)),
         })
     }
@@ -419,9 +435,37 @@ pub enum ClientMsg {
         target_id: u32,
         tick: u32,
     },
+    NpcStateBatchDatagram {
+        raw_datagram: Vec<u8>,
+    },
+    HitRequest {
+        target_net_id: u32,
+        weapon_fid: u32,
+        weapon_plugin_index: u32,
+        damage: f32,
+        flags: u32,
+        tick: u32,
+    },
+    HealthUpdate {
+        target_net_id: u32,
+        health: f32,
+        health_max: f32,
+        tick: u32,
+    },
+    Death {
+        target_net_id: u32,
+        killer_id: u32,
+        tick: u32,
+    },
+    WorldTime {
+        game_hour: f32,
+        days_passed: u32,
+        timescale: f32,
+        weather_form_id: u32,
+    },
 }
 
-/// Sidecar -> Client IPC frames (`0x81..=0x94`).
+/// Sidecar -> Client IPC frames (`0x81..=0x97`).
 #[derive(Clone, Debug, PartialEq)]
 pub enum SidecarMsg {
     Welcome {
@@ -580,6 +624,26 @@ pub enum SidecarMsg {
         target_id: u32,
         tick: u32,
     },
+    HitRequest {
+        attacker_player_id: u32,
+        target_net_id: u32,
+        weapon_fid: u32,
+        weapon_plugin_index: u32,
+        damage: f32,
+        flags: u32,
+        tick: u32,
+    },
+    HealthUpdate {
+        target_net_id: u32,
+        health: f32,
+        health_max: f32,
+        tick: u32,
+    },
+    Death {
+        target_net_id: u32,
+        killer_id: u32,
+        tick: u32,
+    },
 }
 
 // --------------------------------------------------------------------------- low-level helpers
@@ -708,6 +772,11 @@ impl ClientMsg {
             ClientMsg::CharacterAppearance { .. } => C2sKind::CharacterAppearance,
             ClientMsg::AnimEvent { .. } => C2sKind::AnimEvent,
             ClientMsg::SpellCast { .. } => C2sKind::SpellCast,
+            ClientMsg::NpcStateBatchDatagram { .. } => C2sKind::NpcStateBatch,
+            ClientMsg::HitRequest { .. } => C2sKind::HitRequest,
+            ClientMsg::HealthUpdate { .. } => C2sKind::HealthUpdate,
+            ClientMsg::Death { .. } => C2sKind::Death,
+            ClientMsg::WorldTime { .. } => C2sKind::WorldTime,
         }
     }
 
@@ -1046,6 +1115,73 @@ impl ClientMsg {
                 out.extend_from_slice(&target_id.to_le_bytes());
                 out.extend_from_slice(&tick.to_le_bytes());
             }
+            ClientMsg::NpcStateBatchDatagram { raw_datagram } => {
+                if raw_datagram.len() > CIPC_MAX_DATAGRAM {
+                    return Err(IpcError::TooLarge(raw_datagram.len()));
+                }
+                out.extend_from_slice(raw_datagram);
+            }
+            ClientMsg::HitRequest {
+                target_net_id,
+                weapon_fid,
+                weapon_plugin_index,
+                damage,
+                flags,
+                tick,
+            } => {
+                if !damage.is_finite() || *damage < 0.0 || *damage > 100_000.0 {
+                    return Err(IpcError::BadFloat);
+                }
+                out.extend_from_slice(&target_net_id.to_le_bytes());
+                out.extend_from_slice(&weapon_fid.to_le_bytes());
+                out.extend_from_slice(&weapon_plugin_index.to_le_bytes());
+                out.extend_from_slice(&damage.to_le_bytes());
+                out.extend_from_slice(&flags.to_le_bytes());
+                out.extend_from_slice(&tick.to_le_bytes());
+            }
+            ClientMsg::HealthUpdate {
+                target_net_id,
+                health,
+                health_max,
+                tick,
+            } => {
+                if !health.is_finite() || *health < 0.0 || !health_max.is_finite() || *health_max <= 0.0 {
+                    return Err(IpcError::BadFloat);
+                }
+                out.extend_from_slice(&target_net_id.to_le_bytes());
+                out.extend_from_slice(&health.to_le_bytes());
+                out.extend_from_slice(&health_max.to_le_bytes());
+                out.extend_from_slice(&tick.to_le_bytes());
+            }
+            ClientMsg::Death {
+                target_net_id,
+                killer_id,
+                tick,
+            } => {
+                out.extend_from_slice(&target_net_id.to_le_bytes());
+                out.extend_from_slice(&killer_id.to_le_bytes());
+                out.extend_from_slice(&tick.to_le_bytes());
+            }
+            ClientMsg::WorldTime {
+                game_hour,
+                days_passed,
+                timescale,
+                weather_form_id,
+            } => {
+                if !game_hour.is_finite()
+                    || *game_hour < 0.0
+                    || *game_hour > 24.0
+                    || !timescale.is_finite()
+                    || *timescale < 0.0
+                    || *timescale > 1000.0
+                {
+                    return Err(IpcError::BadFloat);
+                }
+                out.extend_from_slice(&game_hour.to_le_bytes());
+                out.extend_from_slice(&days_passed.to_le_bytes());
+                out.extend_from_slice(&timescale.to_le_bytes());
+                out.extend_from_slice(&weather_form_id.to_le_bytes());
+            }
         }
         if out.len() > CIPC_MAX_PAYLOAD {
             return Err(IpcError::TooLarge(out.len()));
@@ -1371,6 +1507,99 @@ impl ClientMsg {
                     tick,
                 }
             }
+            C2sKind::NpcStateBatch => {
+                if payload.len() > CIPC_MAX_DATAGRAM {
+                    return Err(IpcError::TooLarge(payload.len()));
+                }
+                let dg = Datagram::decode(payload).map_err(|e| IpcError::BadDatagram(e.to_string()))?;
+                match dg.body {
+                    Body::NpcState(list) => {
+                        if list.is_empty() || list.len() > 12 {
+                            return Err(IpcError::BadCount(list.len()));
+                        }
+                        for e in &list {
+                            let ps = &e.state;
+                            if !ps.pos.iter().all(|v| v.is_finite() && v.abs() <= CIPC_MAX_COORD)
+                                || !ps.rot_z.is_finite()
+                                || !ps.rot_x.is_finite()
+                            {
+                                return Err(IpcError::BadFloat);
+                            }
+                            if ps.health_pct > 10000 || ps.magicka_pct > 10000 || ps.stamina_pct > 10000 {
+                                return Err(IpcError::BadEnum(255));
+                            }
+                        }
+                    }
+                    _ => return Err(IpcError::BadDatagram("expected NpcState tag=2".into())),
+                }
+                r.p = payload.len();
+                ClientMsg::NpcStateBatchDatagram { raw_datagram: payload.to_vec() }
+            }
+            C2sKind::HitRequest => {
+                let target_net_id = r.u32()?;
+                let weapon_fid = r.u32()?;
+                let weapon_plugin_index = r.u32()?;
+                let damage = r.f32()?;
+                if !damage.is_finite() || damage < 0.0 || damage > 100_000.0 {
+                    return Err(IpcError::BadFloat);
+                }
+                let flags = r.u32()?;
+                let tick = r.u32()?;
+                ClientMsg::HitRequest {
+                    target_net_id,
+                    weapon_fid,
+                    weapon_plugin_index,
+                    damage,
+                    flags,
+                    tick,
+                }
+            }
+            C2sKind::HealthUpdate => {
+                let target_net_id = r.u32()?;
+                let health = r.f32()?;
+                let health_max = r.f32()?;
+                if !health.is_finite() || health < 0.0 || !health_max.is_finite() || health_max <= 0.0 {
+                    return Err(IpcError::BadFloat);
+                }
+                let tick = r.u32()?;
+                ClientMsg::HealthUpdate {
+                    target_net_id,
+                    health,
+                    health_max,
+                    tick,
+                }
+            }
+            C2sKind::Death => {
+                let target_net_id = r.u32()?;
+                let killer_id = r.u32()?;
+                let tick = r.u32()?;
+                ClientMsg::Death {
+                    target_net_id,
+                    killer_id,
+                    tick,
+                }
+            }
+            C2sKind::WorldTime => {
+                let game_hour = r.f32()?;
+                let days_passed = r.u32()?;
+                let timescale = r.f32()?;
+                let weather_form_id = r.u32()?;
+                if !game_hour.is_finite()
+                    || game_hour < 0.0
+                    || game_hour > 24.0
+                    || !timescale.is_finite()
+                    || timescale < 0.0
+                    || timescale > 1000.0
+                {
+                    return Err(IpcError::BadFloat);
+                }
+                ClientMsg::WorldTime {
+                    game_hour,
+                    days_passed,
+                    timescale,
+                    weather_form_id,
+                }
+            }
         };
         r.finish()?;
         Ok(msg)
@@ -1402,6 +1631,9 @@ impl SidecarMsg {
             SidecarMsg::CharacterAppearance { .. } => S2cKind::CharacterAppearance,
             SidecarMsg::AnimEvent { .. } => S2cKind::AnimEvent,
             SidecarMsg::SpellCast { .. } => S2cKind::SpellCast,
+            SidecarMsg::HitRequest { .. } => S2cKind::HitRequest,
+            SidecarMsg::HealthUpdate { .. } => S2cKind::HealthUpdate,
+            SidecarMsg::Death { .. } => S2cKind::Death,
         }
     }
 
@@ -1763,6 +1995,54 @@ impl SidecarMsg {
                     out.extend_from_slice(&clamp_coord(v).to_le_bytes());
                 }
                 out.extend_from_slice(&target_id.to_le_bytes());
+                out.extend_from_slice(&tick.to_le_bytes());
+            }
+            SidecarMsg::HitRequest {
+                attacker_player_id,
+                target_net_id,
+                weapon_fid,
+                weapon_plugin_index,
+                damage,
+                flags,
+                tick,
+            } => {
+                let dmg = if damage.is_finite() && *damage >= 0.0 {
+                    damage.min(100_000.0)
+                } else {
+                    0.0
+                };
+                out.extend_from_slice(&attacker_player_id.to_le_bytes());
+                out.extend_from_slice(&target_net_id.to_le_bytes());
+                out.extend_from_slice(&weapon_fid.to_le_bytes());
+                out.extend_from_slice(&weapon_plugin_index.to_le_bytes());
+                out.extend_from_slice(&dmg.to_le_bytes());
+                out.extend_from_slice(&flags.to_le_bytes());
+                out.extend_from_slice(&tick.to_le_bytes());
+            }
+            SidecarMsg::HealthUpdate {
+                target_net_id,
+                health,
+                health_max,
+                tick,
+            } => {
+                let hm = if health_max.is_finite() && *health_max > 0.0 {
+                    *health_max
+                } else {
+                    100.0
+                };
+                let h = if health.is_finite() && *health >= 0.0 { *health } else { 0.0 };
+                out.extend_from_slice(&target_net_id.to_le_bytes());
+                out.extend_from_slice(&h.to_le_bytes());
+                out.extend_from_slice(&hm.to_le_bytes());
+                out.extend_from_slice(&tick.to_le_bytes());
+            }
+            SidecarMsg::Death {
+                target_net_id,
+                killer_id,
+                tick,
+            } => {
+                out.extend_from_slice(&target_net_id.to_le_bytes());
+                out.extend_from_slice(&killer_id.to_le_bytes());
                 out.extend_from_slice(&tick.to_le_bytes());
             }
         }
@@ -2135,6 +2415,52 @@ impl SidecarMsg {
                     phase,
                     target_pos,
                     target_id,
+                    tick,
+                }
+            }
+            S2cKind::HitRequest => {
+                let attacker_player_id = r.u32()?;
+                let target_net_id = r.u32()?;
+                let weapon_fid = r.u32()?;
+                let weapon_plugin_index = r.u32()?;
+                let damage = r.f32()?;
+                if !damage.is_finite() || damage < 0.0 || damage > 100_000.0 {
+                    return Err(IpcError::BadFloat);
+                }
+                let flags = r.u32()?;
+                let tick = r.u32()?;
+                SidecarMsg::HitRequest {
+                    attacker_player_id,
+                    target_net_id,
+                    weapon_fid,
+                    weapon_plugin_index,
+                    damage,
+                    flags,
+                    tick,
+                }
+            }
+            S2cKind::HealthUpdate => {
+                let target_net_id = r.u32()?;
+                let health = r.f32()?;
+                let health_max = r.f32()?;
+                if !health.is_finite() || health < 0.0 || !health_max.is_finite() || health_max <= 0.0 {
+                    return Err(IpcError::BadFloat);
+                }
+                let tick = r.u32()?;
+                SidecarMsg::HealthUpdate {
+                    target_net_id,
+                    health,
+                    health_max,
+                    tick,
+                }
+            }
+            S2cKind::Death => {
+                let target_net_id = r.u32()?;
+                let killer_id = r.u32()?;
+                let tick = r.u32()?;
+                SidecarMsg::Death {
+                    target_net_id,
+                    killer_id,
                     tick,
                 }
             }

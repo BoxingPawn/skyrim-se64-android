@@ -85,7 +85,10 @@ enum Se64CoopLifeState64 {
 #define SE64_COOP_VT_OFF_REMOVE_ITEM       0x2b0u /* TESObjectREFR/Actor::RemoveItem(...) */
 #define SE64_COOP_VT_OFF_ADD_TO_CONTAINER  0x2d0u /* TESObjectREFR/Actor::AddObjectToContainer(...) */
 #define SE64_COOP_VT_OFF_DISABLE           0x448u /* TESObjectREFR/Actor::Disable(this) */
+#define SE64_COOP_VT_OFF_ACTOR_SET_POS     0x548u /* Actor::SetPosition(const NiPoint3&, bool updateCharController) */
 #define SE64_COOP_VT_OFF_UPDATE_ALPHA      0x700u /* Actor/PlayerCharacter::UpdateAlpha(this) */
+#define SE64_COOP_OFF_MHPROC_CHAR_CTRL     0x250u /* MiddleHighProcessData::charController (bhkCharacterController*) */
+#define SE64_COOP_OFF_CHARCTRL_STEP_DT     0x088u /* bhkCharacterController::stepInfo.deltaTime (float) */
 #define SE64_COOP_VT_OFF_ANIM_NOTIFY       0x008u /* IAnimationGraphManagerHolder(+0x38)::NotifyAnimationGraph */
 
 /* ==============================================================================================
@@ -124,6 +127,8 @@ enum Se64CoopLifeState64 {
 #define SE64_COOP_RVA_FN_ACTORBASE_SET_FLAG         UINT32_C(0x001d7a30) /* void (ActorBaseData*, u32, bool, bool) */
 #define SE64_COOP_RVA_PAP_ACTOR_KILL                UINT32_C(0x009eab90)
 #define SE64_COOP_RVA_PAP_ACTOR_KILL_SILENT         UINT32_C(0x009eab60)
+#define SE64_COOP_RVA_FN_ACTOR_KILL_IMPL            UINT32_C(0x006671b0) /* void (Actor*, Actor* killer, float dmg, bool sendEv, bool ragdoll) */
+#define SE64_COOP_RVA_FN_AVOWNER_RESTORE_AV         UINT32_C(0x006b49a0) /* void (AVOwner* actor+0xb8, u32 mod, u32 av, float val) [vt+0x30] */
 
 /* 3.2 Transform / Teleport / Load-Door Following */
 #define SE64_COOP_RVA_PAP_REFR_SET_POSITION         UINT32_C(0x00a32490)
@@ -214,6 +219,8 @@ static const Se64WhCodePin64 SE64_COOP_HOOK_PINS64[] = {
     { UINT64_C(0x1409ea740),  41u, "9bd82168f9d638e7805b97230e7afcd050c5dc889042bc31b640d27d012e5869", "Papyrus_Actor_IsBleedingOut" },
     { UINT64_C(0x1409eab90),  36u, "1e4a2a20e0c00b023b884c99a805572f2d55d2725614f1a92bb4c7cabaa04e6a", "Papyrus_Actor_Kill" },
     { UINT64_C(0x1409eab60),  36u, "dc2639590a7440319499a58dba9d2e7477dd13e7090fc3bee5d9dc18cecdebf8", "Papyrus_Actor_KillSilent" },
+    { UINT64_C(0x1406671b0),  32u, "985270006778c72fd6b67b4aec1f1fef2645700233f6fe66796eb6f4f2387ac6", "Actor_KillImpl_prolog" },
+    { UINT64_C(0x1406b49a0),  30u, "60d793a6996d8cdab390d48c4c468a36d84059adf77e960b2a67a0ba92f344d1", "Actor_AVOwner_RestoreAV_vt30" },
 
     /* 2. Transform / Teleport / Load-Door Following (10 pins) */
     { UINT64_C(0x140a32490), 128u, "299cf65a1d46872c8d653cc02c9ef270ebaa4998cb4e0c248c3a0b437518976f", "Papyrus_REFR_SetPosition_prolog" },
@@ -313,6 +320,8 @@ static const Se64CoopCallDesc64 SE64_COOP_CALL_DESCS64[] = {
     { SE64_COOP_VA(SE64_COOP_RVA_FN_SET_GOD_MODE),           1u, 0x0u, 0u, SE64_COOP_CAT_ACTOR_CONTROL, "Debug::SetGodMode_Impl",           "void(CL=bool godMode)" },
     { SE64_COOP_VA(SE64_COOP_RVA_FN_SET_IMMORTAL_MODE),      1u, 0x0u, 0u, SE64_COOP_CAT_ACTOR_CONTROL, "Debug::SetImmortalMode_Impl",      "void(CL=bool immortal)" },
     { SE64_COOP_VA(SE64_COOP_RVA_FN_ACTORBASE_SET_FLAG),     4u, 0x0u, 0u, SE64_COOP_CAT_ACTOR_CONTROL, "TESActorBaseData::SetFlag",        "void(RCX=Base+0x30, EDX=mask, R8B=set, R9B=mark)" },
+    { SE64_COOP_VA(SE64_COOP_RVA_FN_ACTOR_KILL_IMPL),        5u, 0x4u, 0u, SE64_COOP_CAT_ACTOR_CONTROL, "Actor::KillImpl",                  "void(RCX=Actor*, RDX=killer*, XMM2=float dmg, R9B=sendEv, +20=ragdoll)" },
+    { SE64_COOP_VA(SE64_COOP_RVA_FN_AVOWNER_RESTORE_AV),     4u, 0x8u, 0u, SE64_COOP_CAT_ACTOR_CONTROL, "Actor::AVOwner::RestoreAV",        "void(RCX=Actor+0xb8, EDX=mod, R8D=av, XMM3=float val)" },
     { SE64_COOP_VA(SE64_COOP_RVA_FN_REFR_SET_POSITION),      2u, 0x0u, 0u, SE64_COOP_CAT_TRANSFORM,     "TESObjectREFR::SetPosition",       "void(RCX=REFR*, RDX=const NiPoint3*)" },
     { SE64_COOP_VA(SE64_COOP_RVA_FN_REFR_SET_ANGLE),         2u, 0x0u, 0u, SE64_COOP_CAT_TRANSFORM,     "TESObjectREFR::SetAngle",          "void(RCX=REFR*, RDX=const NiPoint3*)" },
     { SE64_COOP_VA(SE64_COOP_RVA_FN_REFR_MOVETO_IMPL),       6u, 0x0u, 0u, SE64_COOP_CAT_TRANSFORM,     "TESObjectREFR::MoveTo_Impl",       "void(RCX=REFR*, RDX=const u32* tgtH, R8=CELL*, R9=WS*, [rsp+20]=pos*, [rsp+28]=rot*)" },
@@ -776,6 +785,123 @@ static inline int se64_coop_call_set_god_mode(SeCpu *c, int enable) {
     return se64_coop_guest_call64(c, &call, NULL);
 }
 
+/* Actor::ActorValueOwner::RestoreActorValue (vt+0x30, 0x1406b49a0):
+ * modifier: 0=kPermanent, 1=kTemporary, 2=kDamage. Negative val damages AV (and triggers native death check). */
+static inline int se64_coop_call_restore_actor_value(
+    SeCpu *c, uint64_t actor_va, uint32_t modifier, uint32_t av, float val
+) {
+    int vrc = se64_coop_validate_actor64(c, actor_va);
+    if (vrc != SE64_WH_OK) return vrc;
+    if (!(val == val) || modifier > 2u) return SE64_WH_ERR_ARG;
+    Se64CoopWin64Call64 call;
+    memset(&call, 0, sizeof(call));
+    call.va             = SE64_COOP_VA(SE64_COOP_RVA_FN_AVOWNER_RESTORE_AV);
+    call.arg_count      = 4u;
+    call.float_arg_mask = 0x8u; /* XMM3 = val */
+    call.iargs[0]       = actor_va + SE64_WH_OFF_ACTOR_AV_OWNER;
+    call.iargs[1]       = (uint64_t)modifier;
+    call.iargs[2]       = (uint64_t)av;
+    call.fargs[3]       = val;
+    return se64_coop_guest_call64(c, &call, NULL);
+}
+
+/* Actor::KillImpl (0x1406671b0): cleanly kills a non-player NPC with ragdoll & death state.
+ * Fails closed on PlayerCharacter (FormID 0x14). */
+static inline int se64_coop_call_kill_impl(
+    SeCpu *c, uint64_t actor_va, uint64_t killer_va, float dmg, int send_event, int ragdoll_instant
+) {
+    int vrc = se64_coop_validate_actor64(c, actor_va);
+    if (vrc != SE64_WH_OK) return vrc;
+    uint32_t fid = 0u;
+    if (!se64_wh_try_load_u32(c, actor_va + SE64_WH_OFF_FORM_ID, &fid)) return SE64_WH_ERR_MEMORY;
+    if (fid == UINT32_C(0x00000014)) return SE64_WH_ERR_ARG;
+    if (!(dmg == dmg)) dmg = 0.0f;
+
+    /* Match Papyrus Actor_Kill_helper (0x1409f7e9f): clear kEssentialDown lifeState before KillImpl. */
+    uint32_t s1 = 0u;
+    if (se64_wh_try_load_u32(c, actor_va + SE64_WH_OFF_ACTOR_STATE1, &s1)) {
+        if ((s1 & SE64_WH_AS1_LIFESTATE_MASK) == SE64_WH_AS1_LIFESTATE_ESSENTIAL) {
+            Se64CoopWin64Call64 lcall;
+            memset(&lcall, 0, sizeof(lcall));
+            lcall.va        = SE64_COOP_VA(SE64_COOP_RVA_FN_ACTOR_SET_LIFE_STATE);
+            lcall.arg_count = 2u;
+            lcall.iargs[0]  = actor_va;
+            lcall.iargs[1]  = (uint64_t)SE64_COOP_LIFE_ALIVE;
+            (void)se64_coop_guest_call64(c, &lcall, NULL);
+        }
+    }
+
+    Se64CoopWin64Call64 call;
+    memset(&call, 0, sizeof(call));
+    call.va             = SE64_COOP_VA(SE64_COOP_RVA_FN_ACTOR_KILL_IMPL);
+    call.arg_count      = 5u;
+    call.float_arg_mask = 0x4u; /* XMM2 = dmg */
+    call.iargs[0]       = actor_va;
+    call.iargs[1]       = killer_va;
+    call.fargs[2]       = dmg;
+    call.iargs[3]       = send_event ? 1u : 0u;
+    call.iargs[4]       = ragdoll_instant ? 1u : 0u;
+    return se64_coop_guest_call64(c, &call, NULL);
+}
+
+/* Safely write a TESGlobal* float value pointed to by glob_ptr_va (verifies FormType == 0x09). */
+static inline int se64_coop_write_global_f32(SeCpu *c, uint64_t glob_ptr_va, float val) {
+    if (!c || c->error != SE_OK || !(val == val)) return SE64_WH_ERR_ARG;
+    uint64_t glob = 0u;
+    if (!se64_wh_try_load_u64(c, glob_ptr_va, &glob)) return SE64_WH_ERR_MEMORY;
+    if (!glob) return SE64_WH_ERR_NULL_SINGLETON;
+    uint8_t ftype = 0u;
+    if (!se64_wh_try_load_u8(c, glob + SE64_WH_OFF_FORM_TYPE, &ftype)) return SE64_WH_ERR_MEMORY;
+    if (ftype != SE64_WH_FORMTYPE_GLOB) return SE64_WH_ERR_BAD_TYPE;
+    if (!se64_coop_try_store_f32(c, glob + SE64_WH_OFF_GLOBAL_VALUE, val)) return SE64_WH_ERR_MEMORY;
+    return SE64_WH_OK;
+}
+
+/* Apply authoritative WorldTime (GameHour, GameDaysPassed, TimeScale) to Calendar globals
+ * only when drift exceeds safe thresholds (avoids per-frame sky flicker). */
+static inline int se64_coop_calendar_apply_world_time(
+    SeCpu *c, float game_hour, uint32_t days_passed, float timescale, int *changed_out
+) {
+    if (changed_out) *changed_out = 0;
+    if (!c || c->error != SE_OK) return SE64_WH_ERR_ARG;
+    if (!(game_hour == game_hour) || game_hour < 0.0f || game_hour > 24.0f) return SE64_WH_ERR_ARG;
+
+    Se64WhCalendar64 cal;
+    int rc = se64_wh_read_calendar64(c, &cal);
+    if (rc != SE64_WH_OK || !cal.calendar_va) return rc != SE64_WH_OK ? rc : SE64_WH_ERR_NULL_SINGLETON;
+
+    int changed = 0;
+    float dh = game_hour - cal.game_hour;
+    if (dh < 0.0f) dh = -dh;
+    if (dh > 12.0f) dh = 24.0f - dh;
+    if (dh > 0.05f) { /* > 3 game minutes drift */
+        if (se64_coop_write_global_f32(c, cal.calendar_va + SE64_WH_OFF_CAL_GAME_HOUR, game_hour) == SE64_WH_OK) {
+            changed = 1;
+        }
+    }
+
+    float target_days = (float)days_passed + (game_hour / 24.0f);
+    float dd = target_days - cal.days_passed;
+    if (dd < 0.0f) dd = -dd;
+    if (dd > 0.05f) {
+        if (se64_coop_write_global_f32(c, cal.calendar_va + SE64_WH_OFF_CAL_DAYS_PASSED, target_days) == SE64_WH_OK) {
+            changed = 1;
+        }
+    }
+
+    if ((timescale == timescale) && timescale > 0.0f && timescale <= 1000.0f) {
+        float dt = timescale - cal.time_scale;
+        if (dt < 0.0f) dt = -dt;
+        if (dt > 0.5f) {
+            if (se64_coop_write_global_f32(c, cal.calendar_va + SE64_WH_OFF_CAL_TIME_SCALE, timescale) == SE64_WH_OK) {
+                changed = 1;
+            }
+        }
+    }
+    if (changed_out) *changed_out = changed;
+    return SE64_WH_OK;
+}
+
 static inline int se64_coop_call_set_position(SeCpu *c, uint64_t refr_va, const float pos[3]) {
     if (!c || !refr_va || !pos || c->r[4] < 0x1000u + SE64_COOP_SCRATCH_BYTES)
         return SE64_WH_ERR_ARG;
@@ -791,6 +917,50 @@ static inline int se64_coop_call_set_position(SeCpu *c, uint64_t refr_va, const 
     call.arg_count = 2u;
     call.iargs[0]  = refr_va;
     call.iargs[1]  = scratch;
+    return se64_coop_guest_call_with_scratch64(c, &call, SE64_COOP_SCRATCH_BYTES, NULL);
+}
+
+/* Real STR-style Actor::ForcePosition: invokes Actor::vt+0x548(pos, updateCharController)
+ * (0x1406668b0 on GOG 1.6.1179.0) which atomically updates TESObjectREFR::data.location,
+ * bhkCharacterController Havok physics capsule + velocity reset, AND NiAVObject::local.translate!
+ * Guards updateCharController on stepInfo.deltaTime > 0 (matching STR UpdateStepTiming safety). */
+static inline int se64_coop_call_actor_force_position(
+    SeCpu *c, uint64_t actor_va, const float pos[3]
+) {
+    if (!c || !actor_va || !pos || c->r[4] < 0x1000u + SE64_COOP_SCRATCH_BYTES)
+        return SE64_WH_ERR_ARG;
+    uint64_t vt_va = 0u, fn_va = 0u;
+    if (!se64_wh_try_load_u64(c, actor_va, &vt_va) || !vt_va ||
+        !se64_wh_try_load_u64(c, vt_va + SE64_COOP_VT_OFF_ACTOR_SET_POS, &fn_va) || !fn_va) {
+        return se64_coop_call_set_position(c, actor_va, pos);
+    }
+
+    /* Check whether bhkCharacterController has a valid physics step before touching Havok. */
+    uint64_t update_ctrl = 0u;
+    uint64_t proc_va = 0u, mh_va = 0u, ctrl_va = 0u;
+    if (se64_wh_try_load_u64(c, actor_va + SE64_WH_OFF_ACTOR_CURRENT_PROC, &proc_va) && proc_va &&
+        se64_wh_try_load_u64(c, proc_va + SE64_WH_OFF_AIPROC_MIDDLE_HIGH, &mh_va) && mh_va &&
+        se64_wh_try_load_u64(c, mh_va + SE64_COOP_OFF_MHPROC_CHAR_CTRL, &ctrl_va) && ctrl_va) {
+        float step_dt = 0.0f;
+        if (se64_wh_try_load_f32(c, ctrl_va + SE64_COOP_OFF_CHARCTRL_STEP_DT, &step_dt) &&
+            step_dt > 1.0e-5f && step_dt < 1.0f) {
+            update_ctrl = 1u;
+        }
+    }
+
+    uint64_t scratch = (c->r[4] - SE64_COOP_SCRATCH_BYTES) & ~UINT64_C(15);
+    if (!se64_coop_try_store_f32(c, scratch + 0u, pos[0]) ||
+        !se64_coop_try_store_f32(c, scratch + 4u, pos[1]) ||
+        !se64_coop_try_store_f32(c, scratch + 8u, pos[2])) {
+        return SE64_WH_ERR_MEMORY;
+    }
+    Se64CoopWin64Call64 call;
+    memset(&call, 0, sizeof(call));
+    call.va        = fn_va;
+    call.arg_count = 3u;
+    call.iargs[0]  = actor_va;
+    call.iargs[1]  = scratch;
+    call.iargs[2]  = update_ctrl;
     return se64_coop_guest_call_with_scratch64(c, &call, SE64_COOP_SCRATCH_BYTES, NULL);
 }
 

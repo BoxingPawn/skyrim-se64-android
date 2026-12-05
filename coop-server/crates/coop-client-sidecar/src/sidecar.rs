@@ -1067,6 +1067,97 @@ async fn handle_client_msg(
             .into();
             let _ = session.send_world(m, epoch).await;
         }
+        ClientMsg::NpcStateBatchDatagram { raw_datagram } => {
+            let is_auth = st.authority_id == st.local_player_id && st.local_player_id != 0;
+            if is_auth {
+                let _ = session.send_datagram_raw(raw_datagram);
+            }
+        }
+        ClientMsg::HitRequest {
+            target_net_id,
+            weapon_fid,
+            weapon_plugin_index,
+            damage,
+            flags,
+            tick,
+        } => {
+            let is_auth = st.authority_id == st.local_player_id && st.local_player_id != 0;
+            if !is_auth && target_net_id != 0 {
+                let m: Msg = pb::HitRequest {
+                    attacker: st.local_player_id,
+                    target: target_net_id,
+                    weapon_or_spell: if weapon_fid == 0 {
+                        None
+                    } else {
+                        Some(pb::FormRef { form_id: weapon_fid, plugin_index: weapon_plugin_index })
+                    },
+                    damage_local_estimate: damage,
+                    flags,
+                    tick,
+                }
+                .into();
+                let _ = session.send_world(m, 0).await;
+            }
+        }
+        ClientMsg::HealthUpdate {
+            target_net_id,
+            health,
+            health_max,
+            tick,
+        } => {
+            let is_auth = st.authority_id == st.local_player_id && st.local_player_id != 0;
+            if target_net_id != 0 && (is_auth || target_net_id == st.local_player_id) {
+                let epoch = if is_auth { st.lease_epoch } else { 0 };
+                let m: Msg = pb::HealthUpdate {
+                    target: target_net_id,
+                    health,
+                    health_max,
+                    tick,
+                }
+                .into();
+                let _ = session.send_world(m, epoch).await;
+            }
+        }
+        ClientMsg::Death {
+            target_net_id,
+            killer_id,
+            tick,
+        } => {
+            let is_auth = st.authority_id == st.local_player_id && st.local_player_id != 0;
+            if target_net_id != 0 && (is_auth || target_net_id == st.local_player_id) {
+                let epoch = if is_auth { st.lease_epoch } else { 0 };
+                let m: Msg = pb::Death {
+                    target: target_net_id,
+                    killer: killer_id,
+                    tick,
+                }
+                .into();
+                let _ = session.send_world(m, epoch).await;
+            }
+        }
+        ClientMsg::WorldTime {
+            game_hour,
+            days_passed,
+            timescale,
+            weather_form_id,
+        } => {
+            let is_auth = st.authority_id == st.local_player_id && st.local_player_id != 0;
+            if is_auth {
+                let m: Msg = pb::WorldTime {
+                    game_hour,
+                    days_passed,
+                    timescale,
+                    weather: if weather_form_id == 0 {
+                        None
+                    } else {
+                        Some(pb::FormRef { form_id: weather_form_id, plugin_index: 0 })
+                    },
+                    weather_override: None,
+                }
+                .into();
+                let _ = session.send_world(m, st.lease_epoch).await;
+            }
+        }
     }
     ClientAction::Continue
 }
@@ -1126,6 +1217,17 @@ async fn handle_server_msg(
                 platform: String::new(),
             });
             send_ipc(client_tx, member_update_msg(MemberEventKind::Leave, &mi));
+        }
+        Msg::AuthorityGrant(g) => {
+            st.authority_id = st.local_player_id;
+            st.lease_epoch = g.lease_epoch;
+            if let Some(m) = st.members.get_mut(&st.local_player_id) {
+                if m.role != MemberRole::Authority {
+                    m.role = MemberRole::Authority;
+                    let mc = m.clone();
+                    send_ipc(client_tx, member_update_msg(MemberEventKind::Update, &mc));
+                }
+            }
         }
         Msg::AuthorityChanged(c) => {
             st.authority_id = c.new_authority;
@@ -1469,6 +1571,43 @@ async fn handle_server_msg(
                     target_pos: [pos.x, pos.y, pos.z],
                     target_id: s.target,
                     tick: s.tick,
+                },
+            );
+        }
+        Msg::HitRequest(h) => {
+            let attacker_player_id = if h.attacker != 0 { h.attacker } else { env.sender_player_id };
+            let wf = h.weapon_or_spell.unwrap_or_default();
+            send_ipc(
+                client_tx,
+                SidecarMsg::HitRequest {
+                    attacker_player_id,
+                    target_net_id: h.target,
+                    weapon_fid: wf.form_id,
+                    weapon_plugin_index: wf.plugin_index,
+                    damage: h.damage_local_estimate,
+                    flags: h.flags,
+                    tick: h.tick,
+                },
+            );
+        }
+        Msg::HealthUpdate(h) => {
+            send_ipc(
+                client_tx,
+                SidecarMsg::HealthUpdate {
+                    target_net_id: h.target,
+                    health: h.health,
+                    health_max: h.health_max,
+                    tick: h.tick,
+                },
+            );
+        }
+        Msg::Death(d) => {
+            send_ipc(
+                client_tx,
+                SidecarMsg::Death {
+                    target_net_id: d.target,
+                    killer_id: d.killer,
+                    tick: d.tick,
                 },
             );
         }

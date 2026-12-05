@@ -403,7 +403,7 @@ static inline void se64_coop_config_defaults64(Se64CoopConfig64 *cfg) {
     memset(cfg, 0, sizeof(*cfg));
     cfg->enabled          = 0u;
     cfg->has_invite       = 0u;
-    cfg->can_be_authority = 0u;
+    cfg->can_be_authority = 1u;
     cfg->guest_hz         = (uint8_t)SE64_COOP_DEFAULT_GUEST_HZ;
     cfg->hud_enabled      = 1u;
     cfg->retroid_lod      = 0u;
