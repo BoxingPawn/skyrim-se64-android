@@ -90,6 +90,9 @@ pub enum C2sKind {
     RefState = 0x19,
     ActivateRequest = 0x1a,
     PickupRequest = 0x1b,
+    ContainerOpen = 0x1c,
+    ContainerDelta = 0x1d,
+    ContainerClose = 0x1e,
 }
 
 impl C2sKind {
@@ -122,6 +125,9 @@ impl C2sKind {
             0x19 => Self::RefState,
             0x1a => Self::ActivateRequest,
             0x1b => Self::PickupRequest,
+            0x1c => Self::ContainerOpen,
+            0x1d => Self::ContainerDelta,
+            0x1e => Self::ContainerClose,
             _ => return Err(IpcError::UnknownKind(v)),
         })
     }
@@ -156,6 +162,9 @@ pub enum S2cKind {
     RefState = 0x98,
     ActivateRequest = 0x99,
     PickupRequest = 0x9a,
+    ContainerDelta = 0x9b,
+    JoinGroupOffer = 0x9c,
+    ContainerLease = 0x9d,
 }
 
 impl S2cKind {
@@ -187,6 +196,9 @@ impl S2cKind {
             0x98 => Self::RefState,
             0x99 => Self::ActivateRequest,
             0x9a => Self::PickupRequest,
+            0x9b => Self::ContainerDelta,
+            0x9c => Self::JoinGroupOffer,
+            0x9d => Self::ContainerLease,
             _ => return Err(IpcError::UnknownKind(v)),
         })
     }
@@ -500,6 +512,27 @@ pub enum ClientMsg {
         ref_form_id: u32,
         ref_plugin_index: u32,
     },
+    ContainerOpen {
+        container_form_id: u32,
+        container_plugin_index: u32,
+    },
+    ContainerDelta {
+        container_form_id: u32,
+        container_plugin_index: u32,
+        by_player: u32,
+        items: Vec<ContainerItemDelta>,
+    },
+    ContainerClose {
+        container_form_id: u32,
+        container_plugin_index: u32,
+    },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ContainerItemDelta {
+    pub item_form_id: u32,
+    pub item_plugin_index: u32,
+    pub delta: i32,
 }
 
 /// Sidecar -> Client IPC frames (`0x81..=0x9A`).
@@ -701,6 +734,26 @@ pub enum SidecarMsg {
         ref_form_id: u32,
         ref_plugin_index: u32,
     },
+    ContainerDelta {
+        container_form_id: u32,
+        container_plugin_index: u32,
+        by_player: u32,
+        items: Vec<ContainerItemDelta>,
+    },
+    JoinGroupOffer {
+        lead_player_id: u32,
+        target_cell_form_id: u32,
+        target_cell_plugin_index: u32,
+        target_pos: [f32; 3],
+        door_ref_form_id: u32,
+        door_ref_plugin_index: u32,
+    },
+    ContainerLease {
+        container_form_id: u32,
+        container_plugin_index: u32,
+        holder_player_id: u32,
+        granted: bool,
+    },
 }
 
 // --------------------------------------------------------------------------- low-level helpers
@@ -838,6 +891,9 @@ impl ClientMsg {
             ClientMsg::RefState { .. } => C2sKind::RefState,
             ClientMsg::ActivateRequest { .. } => C2sKind::ActivateRequest,
             ClientMsg::PickupRequest { .. } => C2sKind::PickupRequest,
+            ClientMsg::ContainerOpen { .. } => C2sKind::ContainerOpen,
+            ClientMsg::ContainerDelta { .. } => C2sKind::ContainerDelta,
+            ClientMsg::ContainerClose { .. } => C2sKind::ContainerClose,
         }
     }
 
@@ -1289,6 +1345,39 @@ impl ClientMsg {
             } => {
                 out.extend_from_slice(&ref_form_id.to_le_bytes());
                 out.extend_from_slice(&ref_plugin_index.to_le_bytes());
+            }
+            ClientMsg::ContainerOpen {
+                container_form_id,
+                container_plugin_index,
+            } => {
+                out.extend_from_slice(&container_form_id.to_le_bytes());
+                out.extend_from_slice(&container_plugin_index.to_le_bytes());
+            }
+            ClientMsg::ContainerDelta {
+                container_form_id,
+                container_plugin_index,
+                by_player,
+                items,
+            } => {
+                if items.len() > 32 {
+                    return Err(IpcError::TooLarge(items.len()));
+                }
+                out.extend_from_slice(&container_form_id.to_le_bytes());
+                out.extend_from_slice(&container_plugin_index.to_le_bytes());
+                out.extend_from_slice(&by_player.to_le_bytes());
+                out.push(items.len() as u8);
+                for it in items {
+                    out.extend_from_slice(&it.item_form_id.to_le_bytes());
+                    out.extend_from_slice(&it.item_plugin_index.to_le_bytes());
+                    out.extend_from_slice(&it.delta.to_le_bytes());
+                }
+            }
+            ClientMsg::ContainerClose {
+                container_form_id,
+                container_plugin_index,
+            } => {
+                out.extend_from_slice(&container_form_id.to_le_bytes());
+                out.extend_from_slice(&container_plugin_index.to_le_bytes());
             }
         }
         if out.len() > CIPC_MAX_PAYLOAD {
@@ -1756,6 +1845,48 @@ impl ClientMsg {
                     ref_plugin_index,
                 }
             }
+            C2sKind::ContainerOpen => {
+                let container_form_id = r.u32()?;
+                let container_plugin_index = r.u32()?;
+                ClientMsg::ContainerOpen {
+                    container_form_id,
+                    container_plugin_index,
+                }
+            }
+            C2sKind::ContainerDelta => {
+                let container_form_id = r.u32()?;
+                let container_plugin_index = r.u32()?;
+                let by_player = r.u32()?;
+                let cnt = r.u8()? as usize;
+                if cnt > 32 {
+                    return Err(IpcError::TooLarge(cnt));
+                }
+                let mut items = Vec::with_capacity(cnt);
+                for _ in 0..cnt {
+                    let item_form_id = r.u32()?;
+                    let item_plugin_index = r.u32()?;
+                    let delta = r.i32()?;
+                    items.push(ContainerItemDelta {
+                        item_form_id,
+                        item_plugin_index,
+                        delta,
+                    });
+                }
+                ClientMsg::ContainerDelta {
+                    container_form_id,
+                    container_plugin_index,
+                    by_player,
+                    items,
+                }
+            }
+            C2sKind::ContainerClose => {
+                let container_form_id = r.u32()?;
+                let container_plugin_index = r.u32()?;
+                ClientMsg::ContainerClose {
+                    container_form_id,
+                    container_plugin_index,
+                }
+            }
         };
         r.finish()?;
         Ok(msg)
@@ -1793,6 +1924,9 @@ impl SidecarMsg {
             SidecarMsg::RefState { .. } => S2cKind::RefState,
             SidecarMsg::ActivateRequest { .. } => S2cKind::ActivateRequest,
             SidecarMsg::PickupRequest { .. } => S2cKind::PickupRequest,
+            SidecarMsg::ContainerDelta { .. } => S2cKind::ContainerDelta,
+            SidecarMsg::JoinGroupOffer { .. } => S2cKind::JoinGroupOffer,
+            SidecarMsg::ContainerLease { .. } => S2cKind::ContainerLease,
         }
     }
 
@@ -2242,6 +2376,54 @@ impl SidecarMsg {
                 out.extend_from_slice(&requester_player_id.to_le_bytes());
                 out.extend_from_slice(&ref_form_id.to_le_bytes());
                 out.extend_from_slice(&ref_plugin_index.to_le_bytes());
+            }
+            SidecarMsg::ContainerDelta {
+                container_form_id,
+                container_plugin_index,
+                by_player,
+                items,
+            } => {
+                let cnt = items.len().min(32);
+                out.extend_from_slice(&container_form_id.to_le_bytes());
+                out.extend_from_slice(&container_plugin_index.to_le_bytes());
+                out.extend_from_slice(&by_player.to_le_bytes());
+                out.push(cnt as u8);
+                for it in &items[..cnt] {
+                    out.extend_from_slice(&it.item_form_id.to_le_bytes());
+                    out.extend_from_slice(&it.item_plugin_index.to_le_bytes());
+                    out.extend_from_slice(&it.delta.to_le_bytes());
+                }
+            }
+            SidecarMsg::JoinGroupOffer {
+                lead_player_id,
+                target_cell_form_id,
+                target_cell_plugin_index,
+                target_pos,
+                door_ref_form_id,
+                door_ref_plugin_index,
+            } => {
+                out.extend_from_slice(&lead_player_id.to_le_bytes());
+                out.extend_from_slice(&target_cell_form_id.to_le_bytes());
+                out.extend_from_slice(&target_cell_plugin_index.to_le_bytes());
+                for f in target_pos {
+                    if !f.is_finite() {
+                        return Err(IpcError::BadFloat);
+                    }
+                    out.extend_from_slice(&f.to_le_bytes());
+                }
+                out.extend_from_slice(&door_ref_form_id.to_le_bytes());
+                out.extend_from_slice(&door_ref_plugin_index.to_le_bytes());
+            }
+            SidecarMsg::ContainerLease {
+                container_form_id,
+                container_plugin_index,
+                holder_player_id,
+                granted,
+            } => {
+                out.extend_from_slice(&container_form_id.to_le_bytes());
+                out.extend_from_slice(&container_plugin_index.to_le_bytes());
+                out.extend_from_slice(&holder_player_id.to_le_bytes());
+                out.push(if *granted { 1 } else { 0 });
             }
         }
         if out.len() > CIPC_MAX_PAYLOAD {
@@ -2702,6 +2884,60 @@ impl SidecarMsg {
                     requester_player_id,
                     ref_form_id,
                     ref_plugin_index,
+                }
+            }
+            S2cKind::ContainerDelta => {
+                let container_form_id = r.u32()?;
+                let container_plugin_index = r.u32()?;
+                let by_player = r.u32()?;
+                let cnt = r.u8()? as usize;
+                if cnt > 32 {
+                    return Err(IpcError::TooLarge(cnt));
+                }
+                let mut items = Vec::with_capacity(cnt);
+                for _ in 0..cnt {
+                    let item_form_id = r.u32()?;
+                    let item_plugin_index = r.u32()?;
+                    let delta = r.i32()?;
+                    items.push(ContainerItemDelta {
+                        item_form_id,
+                        item_plugin_index,
+                        delta,
+                    });
+                }
+                SidecarMsg::ContainerDelta {
+                    container_form_id,
+                    container_plugin_index,
+                    by_player,
+                    items,
+                }
+            }
+            S2cKind::JoinGroupOffer => {
+                let lead_player_id = r.u32()?;
+                let target_cell_form_id = r.u32()?;
+                let target_cell_plugin_index = r.u32()?;
+                let target_pos = [r.f32()?, r.f32()?, r.f32()?];
+                let door_ref_form_id = r.u32()?;
+                let door_ref_plugin_index = r.u32()?;
+                SidecarMsg::JoinGroupOffer {
+                    lead_player_id,
+                    target_cell_form_id,
+                    target_cell_plugin_index,
+                    target_pos,
+                    door_ref_form_id,
+                    door_ref_plugin_index,
+                }
+            }
+            S2cKind::ContainerLease => {
+                let container_form_id = r.u32()?;
+                let container_plugin_index = r.u32()?;
+                let holder_player_id = r.u32()?;
+                let granted = r.u8()? != 0;
+                SidecarMsg::ContainerLease {
+                    container_form_id,
+                    container_plugin_index,
+                    holder_player_id,
+                    granted,
                 }
             }
         };

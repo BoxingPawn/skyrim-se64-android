@@ -93,7 +93,8 @@ enum Se64CoopCmdKind {
     SE64_COOP_CMD_BG3_LISTEN_TOGGLE = 3u, /* arg0 = 0 (hide) | 1 (listen) */
     SE64_COOP_CMD_GIVE_UP           = 4u, /* bleedout give-up request */
     SE64_COOP_CMD_LEAVE_COOP        = 5u, /* clean disconnect from co-op session */
-    SE64_COOP_CMD_GIVE_ITEM         = 6u  /* arg0 = count (>0), arg1 = form_id, flags = target_player_id, text = item_name */
+    SE64_COOP_CMD_GIVE_ITEM         = 6u, /* arg0 = count (>0), arg1 = form_id, flags = target_player_id, text = item_name */
+    SE64_COOP_CMD_FOLLOW_GROUP      = 7u  /* follow party leader through load door / leash cell */
 };
 
 /* ------------------------------------------------------------------------- POD structs */
@@ -536,6 +537,13 @@ static inline Se64CoopCmdEntry se64_coop_cmd_make_give_item(
     e.arg1  = form_id;
     e.flags = target_player_id;
     se64_coop_shm_copy_utf8(e.text, sizeof(e.text), item_name ? item_name : "");
+    return e;
+}
+
+static inline Se64CoopCmdEntry se64_coop_cmd_make_follow_group(void) {
+    Se64CoopCmdEntry e;
+    memset(&e, 0, sizeof(e));
+    e.kind = SE64_COOP_CMD_FOLLOW_GROUP;
     return e;
 }
 

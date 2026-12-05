@@ -111,10 +111,13 @@ enum Se64CoopCipcC2sKind64 {
     SE64_COOP_CIPC_C2S_QUEST_STAGE       = 0x18u,
     SE64_COOP_CIPC_C2S_REF_STATE         = 0x19u,
     SE64_COOP_CIPC_C2S_ACTIVATE_REQUEST  = 0x1Au,
-    SE64_COOP_CIPC_C2S_PICKUP_REQUEST    = 0x1Bu
+    SE64_COOP_CIPC_C2S_PICKUP_REQUEST    = 0x1Bu,
+    SE64_COOP_CIPC_C2S_CONTAINER_OPEN    = 0x1Cu,
+    SE64_COOP_CIPC_C2S_CONTAINER_DELTA   = 0x1Du,
+    SE64_COOP_CIPC_C2S_CONTAINER_CLOSE   = 0x1Eu
 };
 
-/* Sidecar -> Client frame kinds (0x81..0x9A). */
+/* Sidecar -> Client frame kinds (0x81..0x9D). */
 enum Se64CoopCipcS2cKind64 {
     SE64_COOP_CIPC_S2C_WELCOME             = 0x81u,
     SE64_COOP_CIPC_S2C_REMOTE_PLAYER_STATE = 0x82u,
@@ -141,8 +144,19 @@ enum Se64CoopCipcS2cKind64 {
     SE64_COOP_CIPC_S2C_DEATH               = 0x97u,
     SE64_COOP_CIPC_S2C_REF_STATE           = 0x98u,
     SE64_COOP_CIPC_S2C_ACTIVATE_REQUEST    = 0x99u,
-    SE64_COOP_CIPC_S2C_PICKUP_REQUEST      = 0x9Au
+    SE64_COOP_CIPC_S2C_PICKUP_REQUEST      = 0x9Au,
+    SE64_COOP_CIPC_S2C_CONTAINER_DELTA     = 0x9Bu,
+    SE64_COOP_CIPC_S2C_JOIN_GROUP_OFFER    = 0x9Cu,
+    SE64_COOP_CIPC_S2C_CONTAINER_LEASE     = 0x9Du
 };
+
+#define SE64_COOP_CIPC_MAX_CONT_DELTAS 32u
+
+typedef struct Se64CoopContainerItemDelta64 {
+    uint32_t item_form_id;
+    uint32_t item_plugin_index;
+    int32_t  delta;
+} Se64CoopContainerItemDelta64;
 
 enum Se64CoopReviveAction64 {
     SE64_COOP_REVIVE_DOWNED  = 0u,
@@ -479,6 +493,27 @@ typedef struct Se64CoopClientEvent64 {
             uint32_t ref_form_id;
             uint32_t ref_plugin_index;
         } pickup_request;
+        struct {
+            uint32_t container_form_id;
+            uint32_t container_plugin_index;
+            uint32_t by_player;
+            uint8_t  item_count;
+            Se64CoopContainerItemDelta64 items[SE64_COOP_CIPC_MAX_CONT_DELTAS];
+        } container_delta;
+        struct {
+            uint32_t lead_player_id;
+            uint32_t target_cell_form_id;
+            uint32_t target_cell_plugin_index;
+            float    target_pos[3];
+            uint32_t door_ref_form_id;
+            uint32_t door_ref_plugin_index;
+        } join_group_offer;
+        struct {
+            uint32_t container_form_id;
+            uint32_t container_plugin_index;
+            uint32_t holder_player_id;
+            uint8_t  granted;
+        } container_lease;
     } u;
 } Se64CoopClientEvent64;
 
@@ -892,12 +927,12 @@ static inline void se64_coop_u0_to_interp_sample64(const Se64CoopU0PlayerState64
 
 static inline int se64_coop_cipc_is_s2c_kind64(uint8_t k) {
     return k >= (uint8_t)SE64_COOP_CIPC_S2C_WELCOME &&
-           k <= (uint8_t)SE64_COOP_CIPC_S2C_PICKUP_REQUEST;
+           k <= (uint8_t)SE64_COOP_CIPC_S2C_CONTAINER_LEASE;
 }
 
 static inline int se64_coop_cipc_is_c2s_kind64(uint8_t k) {
     return k >= (uint8_t)SE64_COOP_CIPC_C2S_HELLO &&
-           k <= (uint8_t)SE64_COOP_CIPC_C2S_PICKUP_REQUEST;
+           k <= (uint8_t)SE64_COOP_CIPC_C2S_CONTAINER_CLOSE;
 }
 
 static inline int se64_coop_cipc_encode_hdr64(uint8_t hdr[SE64_COOP_CIPC_HDR_LEN],
@@ -1311,6 +1346,47 @@ static inline int se64_coop_cipc_decode_s2c_payload64(uint8_t kind,
         if ((rc = se64_cipc_rd_u32_(&r, &ev->u.pickup_request.requester_player_id)) != 0) return rc;
         if ((rc = se64_cipc_rd_u32_(&r, &ev->u.pickup_request.ref_form_id)) != 0) return rc;
         if ((rc = se64_cipc_rd_u32_(&r, &ev->u.pickup_request.ref_plugin_index)) != 0) return rc;
+        break;
+
+    case SE64_COOP_CIPC_S2C_CONTAINER_DELTA: {
+        uint8_t cnt = 0u;
+        if ((rc = se64_cipc_rd_u32_(&r, &ev->u.container_delta.container_form_id)) != 0) return rc;
+        if ((rc = se64_cipc_rd_u32_(&r, &ev->u.container_delta.container_plugin_index)) != 0) return rc;
+        if ((rc = se64_cipc_rd_u32_(&r, &ev->u.container_delta.by_player)) != 0) return rc;
+        if ((rc = se64_cipc_rd_u8_(&r, &cnt)) != 0) return rc;
+        if (cnt > SE64_COOP_CIPC_MAX_CONT_DELTAS) return SE64_COOP_CIPC_ERR_TOO_LARGE;
+        ev->u.container_delta.item_count = cnt;
+        for (uint8_t i = 0u; i < cnt; ++i) {
+            uint32_t raw_d = 0u;
+            if ((rc = se64_cipc_rd_u32_(&r, &ev->u.container_delta.items[i].item_form_id)) != 0) return rc;
+            if ((rc = se64_cipc_rd_u32_(&r, &ev->u.container_delta.items[i].item_plugin_index)) != 0) return rc;
+            if ((rc = se64_cipc_rd_u32_(&r, &raw_d)) != 0) return rc;
+            ev->u.container_delta.items[i].delta = (int32_t)raw_d;
+        }
+        break;
+    }
+
+    case SE64_COOP_CIPC_S2C_JOIN_GROUP_OFFER:
+        if ((rc = se64_cipc_rd_u32_(&r, &ev->u.join_group_offer.lead_player_id)) != 0) return rc;
+        if ((rc = se64_cipc_rd_u32_(&r, &ev->u.join_group_offer.target_cell_form_id)) != 0) return rc;
+        if ((rc = se64_cipc_rd_u32_(&r, &ev->u.join_group_offer.target_cell_plugin_index)) != 0) return rc;
+        if ((rc = se64_cipc_rd_f32_(&r, &ev->u.join_group_offer.target_pos[0])) != 0) return rc;
+        if ((rc = se64_cipc_rd_f32_(&r, &ev->u.join_group_offer.target_pos[1])) != 0) return rc;
+        if ((rc = se64_cipc_rd_f32_(&r, &ev->u.join_group_offer.target_pos[2])) != 0) return rc;
+        if ((rc = se64_cipc_rd_u32_(&r, &ev->u.join_group_offer.door_ref_form_id)) != 0) return rc;
+        if ((rc = se64_cipc_rd_u32_(&r, &ev->u.join_group_offer.door_ref_plugin_index)) != 0) return rc;
+        if (!isfinite(ev->u.join_group_offer.target_pos[0]) ||
+            !isfinite(ev->u.join_group_offer.target_pos[1]) ||
+            !isfinite(ev->u.join_group_offer.target_pos[2])) {
+            return SE64_COOP_CIPC_ERR_BAD_FLOAT;
+        }
+        break;
+
+    case SE64_COOP_CIPC_S2C_CONTAINER_LEASE:
+        if ((rc = se64_cipc_rd_u32_(&r, &ev->u.container_lease.container_form_id)) != 0) return rc;
+        if ((rc = se64_cipc_rd_u32_(&r, &ev->u.container_lease.container_plugin_index)) != 0) return rc;
+        if ((rc = se64_cipc_rd_u32_(&r, &ev->u.container_lease.holder_player_id)) != 0) return rc;
+        if ((rc = se64_cipc_rd_u8_(&r, &ev->u.container_lease.granted)) != 0) return rc;
         break;
 
     default:
@@ -2350,6 +2426,65 @@ static inline int se64_coop_cipc_send_pickup_request64(Se64CoopClientIpc64 *c,
     se64_cipc_put_le32_(p + 0u, ref_form_id);
     se64_cipc_put_le32_(p + 4u, ref_plugin_index);
     se64_coop_cipc_encode_hdr64(buf, 8u, (uint8_t)SE64_COOP_CIPC_C2S_PICKUP_REQUEST);
+    return se64_cipc_queue_frame_(c, buf, sizeof(buf), 1);
+}
+
+/* 0x1C ContainerOpen (8 B fixed, acquire server container lease). */
+static inline int se64_coop_cipc_send_container_open64(Se64CoopClientIpc64 *c,
+                                                       uint32_t container_form_id,
+                                                       uint32_t container_plugin_index) {
+    if (!c || container_form_id == 0u) return SE64_COOP_CIPC_ERR_ARG;
+    if (!c->enabled) return SE64_COOP_CIPC_OK;
+    uint8_t buf[SE64_COOP_CIPC_HDR_LEN + 8u];
+    uint8_t *p = buf + SE64_COOP_CIPC_HDR_LEN;
+    se64_cipc_put_le32_(p + 0u, container_form_id);
+    se64_cipc_put_le32_(p + 4u, container_plugin_index);
+    se64_coop_cipc_encode_hdr64(buf, 8u, (uint8_t)SE64_COOP_CIPC_C2S_CONTAINER_OPEN);
+    return se64_cipc_queue_frame_(c, buf, sizeof(buf), 1);
+}
+
+/* 0x1D ContainerDelta (13 + 12*count B, authority -> durable delta OR guest -> authority). */
+static inline int se64_coop_cipc_send_container_delta64(
+    Se64CoopClientIpc64 *c,
+    uint32_t container_form_id,
+    uint32_t container_plugin_index,
+    uint32_t by_player,
+    const Se64CoopContainerItemDelta64 *items,
+    uint8_t item_count
+) {
+    if (!c || container_form_id == 0u || !items || item_count == 0u ||
+        item_count > SE64_COOP_CIPC_MAX_CONT_DELTAS) {
+        return SE64_COOP_CIPC_ERR_ARG;
+    }
+    if (!c->enabled) return SE64_COOP_CIPC_OK;
+    uint8_t buf[SE64_COOP_CIPC_HDR_LEN + 13u + 12u * SE64_COOP_CIPC_MAX_CONT_DELTAS];
+    uint8_t *p = buf + SE64_COOP_CIPC_HDR_LEN;
+    se64_cipc_put_le32_(p + 0u, container_form_id);
+    se64_cipc_put_le32_(p + 4u, container_plugin_index);
+    se64_cipc_put_le32_(p + 8u, by_player);
+    p[12u] = item_count;
+    size_t off = 13u;
+    for (uint8_t i = 0u; i < item_count; ++i) {
+        se64_cipc_put_le32_(p + off + 0u, items[i].item_form_id);
+        se64_cipc_put_le32_(p + off + 4u, items[i].item_plugin_index);
+        se64_cipc_put_le32_(p + off + 8u, (uint32_t)items[i].delta);
+        off += 12u;
+    }
+    se64_coop_cipc_encode_hdr64(buf, (uint32_t)off, (uint8_t)SE64_COOP_CIPC_C2S_CONTAINER_DELTA);
+    return se64_cipc_queue_frame_(c, buf, SE64_COOP_CIPC_HDR_LEN + off, 1);
+}
+
+/* 0x1E ContainerClose (8 B fixed, release server container lease). */
+static inline int se64_coop_cipc_send_container_close64(Se64CoopClientIpc64 *c,
+                                                        uint32_t container_form_id,
+                                                        uint32_t container_plugin_index) {
+    if (!c || container_form_id == 0u) return SE64_COOP_CIPC_ERR_ARG;
+    if (!c->enabled) return SE64_COOP_CIPC_OK;
+    uint8_t buf[SE64_COOP_CIPC_HDR_LEN + 8u];
+    uint8_t *p = buf + SE64_COOP_CIPC_HDR_LEN;
+    se64_cipc_put_le32_(p + 0u, container_form_id);
+    se64_cipc_put_le32_(p + 4u, container_plugin_index);
+    se64_coop_cipc_encode_hdr64(buf, 8u, (uint8_t)SE64_COOP_CIPC_C2S_CONTAINER_CLOSE);
     return se64_cipc_queue_frame_(c, buf, sizeof(buf), 1);
 }
 

@@ -28,12 +28,16 @@ extern "C" {
 #define SE64_COOP_RVA_IMMORTAL_MODE        UINT32_C(0x0319cdf7) /* uint8_t bImmortalMode (TIM) */
 #define SE64_COOP_RVA_ESSENTIAL_GUARD      UINT32_C(0x02014e18) /* uint8_t bEssentialTakeNoDamage guard */
 #define SE64_COOP_RVA_INVALID_REF_HANDLE   UINT32_C(0x020f7d9c) /* uint32_t g_invalidRefHandle */
+#define SE64_COOP_RVA_CONTAINER_MODE       UINT32_C(0x031ae1d8) /* uint32_t ContainerMenu::g_containerMode */
+#define SE64_COOP_RVA_CONTAINER_TARGET_H   UINT32_C(0x031ae2a0) /* uint32_t ContainerMenu::g_targetRefHandle */
 
 #define SE64_COOP_VA_ACTOR_EQUIP_MGR       (SE64_WH_IMAGE_BASE + SE64_COOP_RVA_ACTOR_EQUIP_MGR)
 #define SE64_COOP_VA_GOD_MODE              (SE64_WH_IMAGE_BASE + SE64_COOP_RVA_GOD_MODE)
 #define SE64_COOP_VA_IMMORTAL_MODE         (SE64_WH_IMAGE_BASE + SE64_COOP_RVA_IMMORTAL_MODE)
 #define SE64_COOP_VA_ESSENTIAL_GUARD       (SE64_WH_IMAGE_BASE + SE64_COOP_RVA_ESSENTIAL_GUARD)
 #define SE64_COOP_VA_INVALID_REF_HANDLE    (SE64_WH_IMAGE_BASE + SE64_COOP_RVA_INVALID_REF_HANDLE)
+#define SE64_COOP_VA_CONTAINER_MODE        (SE64_WH_IMAGE_BASE + SE64_COOP_RVA_CONTAINER_MODE)
+#define SE64_COOP_VA_CONTAINER_TARGET_H    (SE64_WH_IMAGE_BASE + SE64_COOP_RVA_CONTAINER_TARGET_H)
 
 /* ==============================================================================================
  * 2. Additional Verified Struct Offsets, VTable Slots & Bitmasks
@@ -277,6 +281,7 @@ static const Se64WhCodePin64 SE64_COOP_HOOK_PINS64[] = {
     { UINT64_C(0x1402fab90),  32u, "3546e053aa6d6c2907ca87703688e35f329c13c53985f625953184ca38b2170c", "TESObjectREFR_GetLock_prolog" },
     { UINT64_C(0x140a2f3a0),  32u, "e075c0b1bd8d73e114ec54710412d1ce9851cbebdc61784c51f81bd9fe179875", "Papyrus_REFR_Lock_prolog" },
     { UINT64_C(0x1402eaa50),  32u, "658f5df4fee51bc58bb00f1fb2910421068df1425366fb9447324a41e540d9ef", "TESObjectREFR_ActivateRef_prolog" },
+    { UINT64_C(0x1408fc085),  32u, "73c3985d1a68ba36eefac7a3c9dfdb990155bb5dd54aa63f911ab12b4bbad41e", "ContainerMenu_LookupTargetRef" },
 
     /* 4. Bonus: Singletons, Animation Graph & SaveLoadManager (12 pins) */
     { UINT64_C(0x140a0e680),   8u, "827b20d7a13f1329472c0d09b0bec6c469d4a66ee751e4a5139eba1e1bb01454", "Papyrus_Game_GetPlayer" },

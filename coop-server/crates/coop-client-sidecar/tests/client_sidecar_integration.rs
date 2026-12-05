@@ -1459,3 +1459,239 @@ async fn two_client_sidecars_quests_and_world_refs_plus_late_joiner_delta_tail()
     h.shutdown().await;
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// Live 2-sidecar end-to-end Wave 17 test over real QUIC + Unix IPC:
+/// 1. Authority loots container 0x000a1000 -> persisted in durable delta log.
+/// 2. Late-joining Guest receives ContainerDelta via DeltaTail catch-up!
+/// 3. Guest acquires lease via ContainerOpen(0x000a2000) -> receives ContainerLease(granted=true)
+///    -> sends ContainerDelta -> Authority receives ContainerDelta(by_player=pid2) & broadcasts durable delta
+///    -> Guest releases lease via ContainerClose.
+/// 4. Authority sends CellChange(via_load_door=true) -> Guest receives JoinGroupOffer!
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn two_client_sidecars_shared_containers_and_load_door_join_offer() {
+    use coop_client_sidecar::ipc::ContainerItemDelta;
+
+    let dir = tmpdir("containers-join-2sc");
+    let h = start(srv_cfg(&dir)).await.unwrap();
+    let inv1_uri = h.invite_uri("default", 1, 3600);
+    let inv2_uri = h.invite_uri("default", 1, 3600);
+
+    let sock1 = dir.join("c1.sock");
+    let sock2 = dir.join("c2.sock");
+    let (sh1_tx, sh1_rx) = watch::channel(false);
+    let (sh2_tx, sh2_rx) = watch::channel(false);
+
+    let sc1 = tokio::spawn(run_client_sidecar(
+        ClientSidecarConfig {
+            socket: sock1.clone(),
+            invite: Some(parse_invite_uri(&inv1_uri).unwrap()),
+            server_override: None,
+            world_override: None,
+            name_override: None,
+            compat_hash_override: None,
+            can_be_authority_override: Some(true),
+            state_dir: dir.join("state1"),
+            health_file: None,
+            voice_dir: None,
+        },
+        sh1_rx,
+    ));
+
+    let (mut rd1, mut wr1) = connect_ipc(&sock1).await.into_split();
+    write_client_msg(&mut wr1, &hello_msg("AuthHost", "")).await.unwrap();
+    let SidecarMsg::Welcome { player_id: pid1, .. } =
+        wait_s2c(&mut rd1, |m| matches!(m, SidecarMsg::Welcome { .. }), 5).await
+    else {
+        unreachable!()
+    };
+    write_client_msg(&mut wr1, &ClientMsg::JoinReady { loaded_snapshot_rev: 0 }).await.unwrap();
+    let _ = wait_s2c(
+        &mut rd1,
+        |m| matches!(m, SidecarMsg::MemberUpdate { player_id, role: coop_client_sidecar::ipc::MemberRole::Authority, .. } if *player_id == pid1),
+        5,
+    )
+    .await;
+
+    // 1. Authority loots 50 gold from chest 0x000a1000 BEFORE Guest joins!
+    write_client_msg(
+        &mut wr1,
+        &ClientMsg::ContainerDelta {
+            container_form_id: 0x000a_1000,
+            container_plugin_index: 0,
+            by_player: 0,
+            items: vec![ContainerItemDelta {
+                item_form_id: 0x0000_000f,
+                item_plugin_index: 0,
+                delta: -50,
+            }],
+        },
+    )
+    .await
+    .unwrap();
+    tokio::time::sleep(Duration::from_millis(150)).await;
+
+    // 2. Late-joining Guest joins -> must receive chest 0x000a1000 delta via DeltaTail!
+    let sc2 = tokio::spawn(run_client_sidecar(
+        ClientSidecarConfig {
+            socket: sock2.clone(),
+            invite: Some(parse_invite_uri(&inv2_uri).unwrap()),
+            server_override: None,
+            world_override: None,
+            name_override: None,
+            compat_hash_override: None,
+            can_be_authority_override: Some(false),
+            state_dir: dir.join("state2"),
+            health_file: None,
+            voice_dir: None,
+        },
+        sh2_rx,
+    ));
+    let (mut rd2, mut wr2) = connect_ipc(&sock2).await.into_split();
+    write_client_msg(&mut wr2, &hello_msg("LootGuest", "")).await.unwrap();
+
+    let mut pid2 = 0u32;
+    let mut got_tail_delta = false;
+    let dl = tokio::time::Instant::now() + Duration::from_secs(5);
+    while pid2 == 0 || !got_tail_delta {
+        match tokio::time::timeout_at(dl, read_sidecar_msg(&mut rd2)).await {
+            Ok(Ok(Some(SidecarMsg::Welcome { player_id, authority_id, .. }))) => {
+                assert_eq!(authority_id, pid1);
+                pid2 = player_id;
+                write_client_msg(&mut wr2, &ClientMsg::JoinReady { loaded_snapshot_rev: 0 }).await.unwrap();
+            }
+            Ok(Ok(Some(SidecarMsg::ContainerDelta {
+                container_form_id: 0x000a_1000,
+                items,
+                ..
+            }))) => {
+                assert_eq!(items.len(), 1);
+                assert_eq!(items[0].item_form_id, 0x0000_000f);
+                assert_eq!(items[0].delta, -50);
+                got_tail_delta = true;
+            }
+            Ok(Ok(Some(_))) => continue,
+            other => panic!("late joiner missing ContainerDelta DeltaTail: pid2={pid2} got={other:?}"),
+        }
+    }
+
+    // 3. Guest opens chest 0x000a2000 -> gets lease -> loots Iron Sword (-1) -> Authority receives it!
+    write_client_msg(
+        &mut wr2,
+        &ClientMsg::ContainerOpen {
+            container_form_id: 0x000a_2000,
+            container_plugin_index: 0,
+        },
+    )
+    .await
+    .unwrap();
+    let lease = wait_s2c(
+        &mut rd2,
+        |m| matches!(m, SidecarMsg::ContainerLease { container_form_id: 0x000a_2000, .. }),
+        5,
+    )
+    .await;
+    assert!(matches!(
+        lease,
+        SidecarMsg::ContainerLease { container_form_id: 0x000a_2000, holder_player_id, granted: true, .. }
+            if holder_player_id == pid2
+    ));
+
+    write_client_msg(
+        &mut wr2,
+        &ClientMsg::ContainerDelta {
+            container_form_id: 0x000a_2000,
+            container_plugin_index: 0,
+            by_player: 0,
+            items: vec![ContainerItemDelta {
+                item_form_id: 0x0001_2eb7,
+                item_plugin_index: 0,
+                delta: -1,
+            }],
+        },
+    )
+    .await
+    .unwrap();
+
+    let auth_cd = wait_s2c(
+        &mut rd1,
+        |m| matches!(m, SidecarMsg::ContainerDelta { container_form_id: 0x000a_2000, .. }),
+        5,
+    )
+    .await;
+    assert!(matches!(
+        auth_cd,
+        SidecarMsg::ContainerDelta { container_form_id: 0x000a_2000, by_player, ref items, .. }
+            if by_player == pid2 && items.len() == 1 && items[0].item_form_id == 0x0001_2eb7 && items[0].delta == -1
+    ));
+
+    // Authority broadcasts authoritative delta preserving by_player=pid2; Guest closes chest.
+    write_client_msg(
+        &mut wr1,
+        &ClientMsg::ContainerDelta {
+            container_form_id: 0x000a_2000,
+            container_plugin_index: 0,
+            by_player: pid2,
+            items: vec![ContainerItemDelta {
+                item_form_id: 0x0001_2eb7,
+                item_plugin_index: 0,
+                delta: -1,
+            }],
+        },
+    )
+    .await
+    .unwrap();
+    write_client_msg(
+        &mut wr2,
+        &ClientMsg::ContainerClose {
+            container_form_id: 0x000a_2000,
+            container_plugin_index: 0,
+        },
+    )
+    .await
+    .unwrap();
+
+    let guest_ack_cd = wait_s2c(
+        &mut rd2,
+        |m| matches!(m, SidecarMsg::ContainerDelta { container_form_id: 0x000a_2000, .. }),
+        5,
+    )
+    .await;
+    assert!(matches!(
+        guest_ack_cd,
+        SidecarMsg::ContainerDelta { container_form_id: 0x000a_2000, by_player, .. } if by_player == pid2
+    ));
+
+    // 4. Authority enters a load door (CellChange via_load_door=true) -> Guest receives JoinGroupOffer!
+    write_client_msg(
+        &mut wr1,
+        &ClientMsg::CellChange {
+            cell_form_id: 0x0001_65a4,
+            plugin_index: 0,
+            pos: [512.0, -128.0, 64.0],
+            rot_z: 1.5,
+            via_load_door: true,
+            door_form_id: 0x0009_abcd,
+            door_plugin_index: 0,
+        },
+    )
+    .await
+    .unwrap();
+    let offer = wait_s2c(&mut rd2, |m| matches!(m, SidecarMsg::JoinGroupOffer { .. }), 5).await;
+    assert!(matches!(
+        offer,
+        SidecarMsg::JoinGroupOffer {
+            lead_player_id,
+            target_cell_form_id: 0x0001_65a4,
+            door_ref_form_id: 0x0009_abcd,
+            target_pos,
+            ..
+        } if lead_player_id == pid1 && (target_pos[0] - 512.0).abs() < 1e-3
+    ));
+
+    let _ = sh1_tx.send(true);
+    let _ = sh2_tx.send(true);
+    tokio::time::timeout(Duration::from_secs(5), sc1).await.unwrap().unwrap().unwrap();
+    tokio::time::timeout(Duration::from_secs(5), sc2).await.unwrap().unwrap().unwrap();
+    h.shutdown().await;
+    let _ = std::fs::remove_dir_all(&dir);
+}

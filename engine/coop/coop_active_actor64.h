@@ -209,6 +209,9 @@ typedef struct Se64CoopActiveStats64 {
     uint64_t ref_states_applied;
     uint64_t activates_applied;
     uint64_t pickups_applied;
+    uint64_t containers_synced;
+    uint64_t container_items_applied;
+    uint64_t group_follows_applied;
     uint64_t call_errors;
 } Se64CoopActiveStats64;
 
@@ -1997,6 +2000,166 @@ static inline int se64_coop_active_apply_pickup_request64(
 }
 
 /* ==============================================================================================
+ * 9c. Shared Container / Corpse Loot Sync & Load-Door Group Follow (Wave 17)
+ * ============================================================================================== */
+
+/* Read ExtraContainerChanges::entryList (item_fid -> aggregated countDelta) on any REFR/corpse. */
+static inline int se64_coop_active_read_container_inv64(
+    SeCpu *c,
+    uint64_t refr_va,
+    uint32_t out_fids[64],
+    int32_t out_cnts[64],
+    uint32_t *out_n
+) {
+    if (!c || !refr_va || !out_fids || !out_cnts || !out_n) return SE64_WH_ERR_ARG;
+    *out_n = 0u;
+    uint64_t inv = se64_coop_pvis_find_inv_changes64(c, refr_va);
+    if (!inv) return SE64_WH_OK; /* No ExtraContainerChanges yet = 0 deltas */
+    uint64_t node = 0u;
+    if (!se64_wh_try_load_u64(c, inv + SE64_PVIS_OFF_INVCHANGES_ENTRIES, &node)) {
+        return SE64_WH_ERR_MEMORY;
+    }
+
+    uint32_t n = 0u;
+    for (uint32_t step = 0u; node != 0u && step < 256u; ++step) {
+        uint64_t entry = 0u, next = 0u;
+        if (!se64_wh_try_load_u64(c, node + 0u, &entry)) break;
+        if (entry) {
+            uint64_t obj = 0u;
+            uint32_t fid = 0u, raw_cnt = 0u;
+            uint8_t  ft  = 0u;
+            if (se64_wh_try_load_u64(c, entry + SE64_PVIS_OFF_INVENTRY_OBJECT, &obj) && obj &&
+                se64_wh_try_load_u32(c, obj + SE64_WH_OFF_FORM_ID, &fid) && fid != 0u &&
+                se64_wh_try_load_u8(c, obj + SE64_WH_OFF_FORM_TYPE, &ft) &&
+                (se64_act_is_pickupable_base_type_(ft) || ft == 0x17u /* SCRL */ || ft == 0x1fu /* LIGH */) &&
+                se64_wh_try_load_u32(c, entry + SE64_PVIS_OFF_INVENTRY_COUNT, &raw_cnt)) {
+                int32_t cnt = (int32_t)raw_cnt;
+                int found = -1;
+                for (uint32_t k = 0u; k < n; ++k) {
+                    if (out_fids[k] == fid) { found = (int)k; break; }
+                }
+                if (found >= 0) {
+                    out_cnts[found] += cnt;
+                } else if (n < 64u) {
+                    out_fids[n] = fid;
+                    out_cnts[n] = cnt;
+                    ++n;
+                }
+            }
+        }
+        if (!se64_wh_try_load_u64(c, node + 8u, &next)) break;
+        node = next;
+    }
+    *out_n = n;
+    return SE64_WH_OK;
+}
+
+/* Apply a batch of signed item deltas (+add / -remove) to a shared container or corpse. */
+static inline int se64_coop_active_apply_container_delta64(
+    Se64CoopActiveWorld64 *act,
+    SeCpu *c,
+    const Se64WhPlayerPose64 *local_pose,
+    uint32_t container_fid,
+    const uint32_t *item_fids,
+    const int32_t *item_deltas,
+    uint32_t item_count,
+    uint32_t *applied_out
+) {
+    if (applied_out) *applied_out = 0u;
+    if (!act || !c || !container_fid || !item_fids || !item_deltas || item_count == 0u || item_count > 32u) {
+        return SE64_COOP_ACT_ERR_ARG;
+    }
+    if (!act->enabled) return SE64_COOP_ACT_ERR_DISABLED;
+    if (!c->dispatch) return SE64_COOP_ACT_ERR_NO_DISPATCH;
+    int prc = se64_coop_active_verify_pins64(act, c);
+    if (prc != SE64_COOP_ACT_OK) return prc;
+    if (container_fid == UINT32_C(0x00000014)) return SE64_COOP_ACT_ERR_ARG;
+
+    uint64_t cont_va = 0u;
+    if (se64_wh_lookup_form64(c, container_fid, &cont_va) != SE64_WH_OK || !cont_va) {
+        return SE64_COOP_ACT_ERR_BAD_STATE;
+    }
+    if (local_pose && cont_va == local_pose->player_va) return SE64_COOP_ACT_ERR_ARG;
+    if (se64_act_is_own_puppet_(act, cont_va, container_fid)) return SE64_COOP_ACT_ERR_ARG;
+
+    uint8_t ftype = 0u;
+    if (!se64_wh_try_load_u8(c, cont_va + SE64_WH_OFF_FORM_TYPE, &ftype) ||
+        (ftype != SE64_WH_FORMTYPE_REFR && ftype != SE64_WH_FORMTYPE_ACHR)) {
+        return SE64_COOP_ACT_ERR_BAD_STATE;
+    }
+
+    uint32_t applied = 0u;
+    for (uint32_t i = 0u; i < item_count; ++i) {
+        uint32_t ifid = item_fids[i];
+        int32_t  d    = item_deltas[i];
+        if (!ifid || d == 0) continue;
+        uint64_t item_va = 0u;
+        if (se64_wh_lookup_form64(c, ifid, &item_va) != SE64_WH_OK || !item_va) continue;
+        if (d > 0) {
+            int32_t cnt = (d > 100000) ? 100000 : d;
+            if (se64_coop_call_add_item(c, cont_va, item_va, cnt) == SE64_WH_OK) {
+                ++applied;
+                ++act->stats.container_items_applied;
+            } else {
+                ++act->stats.call_errors;
+            }
+        } else {
+            int32_t cnt = (d < -100000) ? 100000 : -d;
+            if (se64_coop_call_remove_item(c, cont_va, item_va, cnt) == SE64_WH_OK) {
+                ++applied;
+                ++act->stats.container_items_applied;
+            } else {
+                ++act->stats.call_errors;
+            }
+        }
+    }
+    if (applied > 0u) ++act->stats.containers_synced;
+    if (applied_out) *applied_out = applied;
+    return SE64_COOP_ACT_OK;
+}
+
+/* Follow party leader to target cell + position via native TESObjectREFR::MoveTo_Impl. */
+static inline int se64_coop_active_follow_group64(
+    Se64CoopActiveWorld64 *act,
+    SeCpu *c,
+    const Se64WhPlayerPose64 *local_pose,
+    uint32_t target_cell_fid,
+    const float target_pos[3]
+) {
+    if (!act || !c || !local_pose || !local_pose->player_va || !target_cell_fid || !target_pos) {
+        return SE64_COOP_ACT_ERR_ARG;
+    }
+    if (!se64_act_pos_finite_(target_pos)) return SE64_COOP_ACT_ERR_ARG;
+    if (!act->enabled) return SE64_COOP_ACT_ERR_DISABLED;
+    if (!c->dispatch) return SE64_COOP_ACT_ERR_NO_DISPATCH;
+    int prc = se64_coop_active_verify_pins64(act, c);
+    if (prc != SE64_COOP_ACT_OK) return prc;
+
+    uint64_t cell_va = 0u;
+    if (se64_wh_lookup_form64(c, target_cell_fid, &cell_va) != SE64_WH_OK || !cell_va) {
+        return SE64_COOP_ACT_ERR_BAD_STATE;
+    }
+    uint8_t ftype = 0u;
+    uint16_t cflags = 0u;
+    if (!se64_wh_try_load_u8(c, cell_va + SE64_WH_OFF_FORM_TYPE, &ftype) ||
+        ftype != SE64_WH_FORMTYPE_CELL ||
+        !se64_wh_try_load_u16(c, cell_va + SE64_WH_OFF_CELL_FLAGS, &cflags)) {
+        return SE64_COOP_ACT_ERR_BAD_STATE;
+    }
+    uint64_t ws_va = 0u;
+    if ((cflags & SE64_WH_CELL_FLAG_INTERIOR) == 0u) {
+        (void)se64_wh_try_load_u64(c, cell_va + SE64_WH_OFF_CELL_WORLDSPACE, &ws_va);
+    }
+    float rot[3] = { 0.0f, 0.0f, local_pose->angle[2] };
+    if (se64_coop_call_move_to_impl(c, local_pose->player_va, 0u, cell_va, ws_va, target_pos, rot) != SE64_WH_OK) {
+        ++act->stats.call_errors;
+        return SE64_COOP_ACT_ERR_ENGINE_CALL;
+    }
+    ++act->stats.group_follows_applied;
+    return SE64_COOP_ACT_OK;
+}
+
+/* ==============================================================================================
  * 10. Loading / Menu-Transition Safety Guard, Unified Tick & Clean Shutdown
  * ============================================================================================== */
 
@@ -2010,6 +2173,59 @@ static inline int se64_act_ascii_ieq_(const char *a, const char *b) {
         if (ca != cb) return 0;
     }
     return *a == '\0' && *b == '\0';
+}
+
+/* Read-only check against Skyrim SE UI::menuStack + UI::menuMap (0x1420f7e00) for a named menu. */
+static inline int se64_act_is_menu_open_(SeCpu *c, const char *target_menu) {
+    if (!c || c->error != SE_OK || !target_menu || !target_menu[0]) return 0;
+    uint64_t ui_va = 0u;
+    if (!se64_wh_try_load_u64(c, SE64_WH_IMAGE_BASE + UINT64_C(0x020f7e00), &ui_va) || !ui_va) {
+        return 0;
+    }
+    uint64_t stack_ptrs[64];
+    uint32_t stack_cnt = 0u;
+    uint64_t sdata = 0u;
+    uint32_t ssz = 0u;
+    if (se64_wh_try_load_u64(c, ui_va + 0x110u, &sdata) &&
+        se64_wh_try_load_u32(c, ui_va + 0x120u, &ssz) &&
+        sdata && ssz > 0u && ssz <= 64u) {
+        for (uint32_t si = 0u; si < ssz; ++si) {
+            uint64_t mp = 0u;
+            if (se64_wh_try_load_u64(c, sdata + (uint64_t)si * 8u, &mp) && mp) {
+                stack_ptrs[stack_cnt++] = mp;
+            }
+        }
+    }
+    if (stack_cnt == 0u) return 0;
+    uint32_t cap = 0u;
+    uint64_t entries = 0u;
+    if (!se64_wh_try_load_u32(c, ui_va + 0x134u, &cap) ||
+        !se64_wh_try_load_u64(c, ui_va + 0x150u, &entries) ||
+        !entries || !cap || cap > 4096u) {
+        return 0;
+    }
+    for (uint32_t i = 0u; i < cap; ++i) {
+        uint64_t ent = entries + (uint64_t)i * UINT64_C(0x20);
+        uint64_t next = 0u, key_va = 0u, inst_va = 0u;
+        if (!se64_wh_try_load_u64(c, ent + 0x18u, &next) || !next) continue;
+        if (!se64_wh_try_load_u64(c, ent + 0x08u, &inst_va) || !inst_va) continue;
+        int found = 0;
+        for (uint32_t si = 0u; si < stack_cnt; ++si) {
+            if (stack_ptrs[si] == inst_va) { found = 1; break; }
+        }
+        if (!found) continue;
+        if (!se64_wh_try_load_u64(c, ent + 0x00u, &key_va) || !key_va) continue;
+        char name[32];
+        size_t n = 0u;
+        for (; n + 1u < sizeof(name); ++n) {
+            uint8_t ch = 0u;
+            if (!se64_wh_try_load_u8(c, key_va + (uint64_t)n, &ch) || ch == 0u) break;
+            name[n] = (char)ch;
+        }
+        name[n] = '\0';
+        if (se64_act_ascii_ieq_(name, target_menu)) return 1;
+    }
+    return 0;
 }
 
 /* Read-only check against Skyrim SE UI::menuStack + UI::menuMap (0x1420f7e00).

@@ -308,6 +308,7 @@ typedef struct Se64CoopClientLoop64 {
 
     /* Local player tracking for velocity & cell-change detection. */
     uint8_t  has_local_pose;
+    uint8_t  last_is_interior;
     uint32_t last_cell_form_id;
     float    last_pos[3];
     float    last_rot_z;
@@ -444,6 +445,41 @@ typedef struct Se64CoopClientLoop64 {
     uint64_t last_cell_ref_ns;
     uint64_t auth_refs_tx;
     uint64_t guest_ref_reqs_tx;
+
+    /* Wave 17: Shared Container / Corpse Loot Sync & Load-Door Group Follow. */
+    struct {
+        uint32_t container_form_id;
+        uint32_t container_plugin_index;
+        uint32_t by_player;
+        uint8_t  item_count;
+        Se64CoopContainerItemDelta64 items[SE64_COOP_CIPC_MAX_CONT_DELTAS];
+    } cont_delta_ring[16];
+    uint32_t cont_delta_head;
+    uint32_t cont_delta_tail;
+    uint32_t cont_delta_count;
+
+    struct {
+        uint8_t  active;
+        uint32_t container_fid;
+        uint64_t container_va;
+        uint32_t snap_count;
+        uint32_t snap_fids[64];
+        int32_t  snap_cnts[64];
+        uint64_t last_poll_ns;
+    } open_cont;
+
+    struct {
+        uint8_t  pending;
+        uint8_t  follow_requested;
+        uint32_t lead_player_id;
+        uint32_t target_cell_fid;
+        float    target_pos[3];
+        uint32_t door_ref_fid;
+    } join_offer;
+
+    uint64_t cont_deltas_tx;
+    uint64_t cont_deltas_rx;
+    uint64_t join_offers_rx;
 
     /* Pending player-to-player outgoing trades + inventory JSON export state. */
     Se64CoopPendingTrade64 trade_ring[SE64_COOP_PENDING_TRADES_CAP];
@@ -1313,6 +1349,56 @@ static inline void se64_cloop_handle_event_(Se64CoopClientLoop64 *loop,
             loop->pickup_req_ring[loop->pickup_req_tail].ref_plugin_index    = ev->u.pickup_request.ref_plugin_index;
             loop->pickup_req_tail = (loop->pickup_req_tail + 1u) % 16u;
             ++loop->pickup_req_count;
+        }
+        break;
+
+    case SE64_COOP_CIPC_S2C_CONTAINER_DELTA:
+        if (ev->u.container_delta.container_form_id != 0u &&
+            ev->u.container_delta.item_count > 0u &&
+            ev->u.container_delta.item_count <= SE64_COOP_CIPC_MAX_CONT_DELTAS &&
+            loop->cont_delta_count < 16u) {
+            uint32_t ti = loop->cont_delta_tail;
+            loop->cont_delta_ring[ti].container_form_id      = ev->u.container_delta.container_form_id;
+            loop->cont_delta_ring[ti].container_plugin_index = ev->u.container_delta.container_plugin_index;
+            loop->cont_delta_ring[ti].by_player              = ev->u.container_delta.by_player;
+            loop->cont_delta_ring[ti].item_count             = ev->u.container_delta.item_count;
+            memcpy(loop->cont_delta_ring[ti].items, ev->u.container_delta.items,
+                   (size_t)ev->u.container_delta.item_count * sizeof(Se64CoopContainerItemDelta64));
+            loop->cont_delta_tail = (ti + 1u) % 16u;
+            ++loop->cont_delta_count;
+            ++loop->cont_deltas_rx;
+        }
+        break;
+
+    case SE64_COOP_CIPC_S2C_JOIN_GROUP_OFFER:
+        if (ev->u.join_group_offer.target_cell_form_id != 0u) {
+            loop->join_offer.pending         = 1u;
+            loop->join_offer.lead_player_id  = ev->u.join_group_offer.lead_player_id;
+            loop->join_offer.target_cell_fid = ev->u.join_group_offer.target_cell_form_id;
+            memcpy(loop->join_offer.target_pos, ev->u.join_group_offer.target_pos, sizeof(float) * 3u);
+            loop->join_offer.door_ref_fid    = ev->u.join_group_offer.door_ref_form_id;
+            ++loop->join_offers_rx;
+            const char *lname = NULL;
+            (void)se64_cloop_find_slot_for_pid_(loop, ev->u.join_group_offer.lead_player_id, &lname);
+            char msg[SE64_COOP_HUD_CHAT_TEXT_CAP];
+            snprintf(msg, sizeof(msg), "%s wechselt Bereich (Zelle 0x%x)",
+                     (lname && lname[0]) ? lname : "Gruppe",
+                     ev->u.join_group_offer.target_cell_form_id);
+            se64_cloop_push_chat_hud_(&loop->hud, ev->u.join_group_offer.lead_player_id,
+                                      now_us, "Gruppe", msg);
+        }
+        break;
+
+    case SE64_COOP_CIPC_S2C_CONTAINER_LEASE:
+        if (!ev->u.container_lease.granted && ev->u.container_lease.holder_player_id != 0u &&
+            ev->u.container_lease.holder_player_id != loop->hud.local_player_id) {
+            const char *hname = NULL;
+            (void)se64_cloop_find_slot_for_pid_(loop, ev->u.container_lease.holder_player_id, &hname);
+            char msg[SE64_COOP_HUD_CHAT_TEXT_CAP];
+            snprintf(msg, sizeof(msg), "Truhe wird gerade von %s geoeffnet",
+                     (hname && hname[0]) ? hname : "Partner");
+            se64_cloop_push_chat_hud_(&loop->hud, ev->u.container_lease.holder_player_id,
+                                      now_us, "Beute", msg);
         }
         break;
 
@@ -2205,6 +2291,17 @@ static inline void se64_cloop_shm_drain_cmds_(Se64CoopClientLoop64 *loop) {
                 loop->trade_tail = (loop->trade_tail + 1u) % SE64_COOP_PENDING_TRADES_CAP;
                 ++loop->trade_count;
             }
+            break;
+        case SE64_COOP_CMD_FOLLOW_GROUP:
+            if (loop->join_offer.pending && loop->join_offer.target_cell_fid != 0u) {
+                loop->join_offer.follow_requested = 1u;
+            } else if (loop->hud.leash_active && loop->hud.group_cell_form_id != 0u) {
+                loop->join_offer.pending          = 1u;
+                loop->join_offer.target_cell_fid  = loop->hud.group_cell_form_id;
+                memcpy(loop->join_offer.target_pos, loop->hud.group_pos, sizeof(float) * 3u);
+                loop->join_offer.follow_requested = 1u;
+            }
+            loop->shm_dirty = 1u;
             break;
         default:
             break;
@@ -3425,6 +3522,145 @@ static inline void se64_cloop_cell_refs_tick_(
     loop->cell_ref_seeded = 1u;
 }
 
+/* Adjust open_cont snapshot baseline when applying a remote ContainerDelta so we never echo it. */
+static inline void se64_cloop_open_cont_adjust_snap_(
+    Se64CoopClientLoop64 *loop,
+    uint32_t container_fid,
+    const Se64CoopContainerItemDelta64 *items,
+    uint8_t item_count
+) {
+    if (!loop || !loop->open_cont.active || loop->open_cont.container_fid != container_fid) return;
+    for (uint8_t i = 0u; i < item_count; ++i) {
+        uint32_t ifid = items[i].item_form_id;
+        int32_t  d    = items[i].delta;
+        if (!ifid || d == 0) continue;
+        int found = -1;
+        for (uint32_t k = 0u; k < loop->open_cont.snap_count; ++k) {
+            if (loop->open_cont.snap_fids[k] == ifid) { found = (int)k; break; }
+        }
+        if (found >= 0) {
+            loop->open_cont.snap_cnts[found] += d;
+        } else if (loop->open_cont.snap_count < 64u) {
+            uint32_t idx = loop->open_cont.snap_count++;
+            loop->open_cont.snap_fids[idx] = ifid;
+            loop->open_cont.snap_cnts[idx] = d;
+        }
+    }
+}
+
+/* Compute signed diffs between open_cont snapshot and live ExtraContainerChanges -> emit ContainerDelta. */
+static inline void se64_cloop_open_cont_diff_and_send_(Se64CoopClientLoop64 *loop, SeCpu *c) {
+    if (!loop || !c || !loop->open_cont.active || !loop->open_cont.container_va) return;
+    uint32_t cur_fids[64];
+    int32_t  cur_cnts[64];
+    uint32_t cur_n = 0u;
+    if (se64_coop_active_read_container_inv64(c, loop->open_cont.container_va, cur_fids, cur_cnts, &cur_n) != SE64_WH_OK) {
+        return;
+    }
+
+    Se64CoopContainerItemDelta64 deltas[SE64_COOP_CIPC_MAX_CONT_DELTAS];
+    uint8_t nd = 0u;
+
+    for (uint32_t i = 0u; i < cur_n && nd < SE64_COOP_CIPC_MAX_CONT_DELTAS; ++i) {
+        int32_t prev = 0;
+        for (uint32_t k = 0u; k < loop->open_cont.snap_count; ++k) {
+            if (loop->open_cont.snap_fids[k] == cur_fids[i]) { prev = loop->open_cont.snap_cnts[k]; break; }
+        }
+        int32_t diff = cur_cnts[i] - prev;
+        if (diff != 0) {
+            deltas[nd].item_form_id      = cur_fids[i];
+            deltas[nd].item_plugin_index = 0u;
+            deltas[nd].delta             = diff;
+            ++nd;
+        }
+    }
+    for (uint32_t k = 0u; k < loop->open_cont.snap_count && nd < SE64_COOP_CIPC_MAX_CONT_DELTAS; ++k) {
+        if (loop->open_cont.snap_cnts[k] == 0) continue;
+        int present = 0;
+        for (uint32_t i = 0u; i < cur_n; ++i) {
+            if (cur_fids[i] == loop->open_cont.snap_fids[k]) { present = 1; break; }
+        }
+        if (!present) {
+            deltas[nd].item_form_id      = loop->open_cont.snap_fids[k];
+            deltas[nd].item_plugin_index = 0u;
+            deltas[nd].delta             = -loop->open_cont.snap_cnts[k];
+            ++nd;
+        }
+    }
+
+    if (nd > 0u) {
+        loop->open_cont.snap_count = cur_n;
+        if (cur_n > 0u) {
+            memcpy(loop->open_cont.snap_fids, cur_fids, cur_n * sizeof(uint32_t));
+            memcpy(loop->open_cont.snap_cnts, cur_cnts, cur_n * sizeof(int32_t));
+        }
+        if (se64_coop_cipc_send_container_delta64(
+                &loop->ipc, loop->open_cont.container_fid, 0u, 0u, deltas, nd
+            ) == SE64_COOP_CIPC_OK) {
+            ++loop->cont_deltas_tx;
+        }
+    }
+}
+
+/* Monitor Skyrim SE ContainerMenu (g_targetRefHandle @ 0x1431ae2a0) at 5 Hz for live chest/corpse looting. */
+static inline void se64_cloop_container_menu_tick_(
+    Se64CoopClientLoop64 *loop, SeCpu *c, const Se64WhPlayerPose64 *local_pose, uint64_t now_ns
+) {
+    if (!loop || !c || !local_pose) return;
+    if (!se64_coop_cipc_is_connected64(&loop->ipc)) return;
+    if (loop->open_cont.last_poll_ns != 0u && now_ns >= loop->open_cont.last_poll_ns &&
+        (now_ns - loop->open_cont.last_poll_ns) < UINT64_C(200000000)) {
+        return;
+    }
+    loop->open_cont.last_poll_ns = now_ns;
+
+    int is_open = se64_act_is_menu_open_(c, "ContainerMenu");
+    if (!is_open) {
+        if (loop->open_cont.active) {
+            se64_cloop_open_cont_diff_and_send_(loop, c);
+            (void)se64_coop_cipc_send_container_close64(&loop->ipc, loop->open_cont.container_fid, 0u);
+            memset(&loop->open_cont, 0, sizeof(loop->open_cont));
+            loop->open_cont.last_poll_ns = now_ns;
+        }
+        return;
+    }
+
+    uint32_t handle = 0u;
+    uint64_t refr_va = 0u;
+    if (!se64_wh_try_load_u32(c, SE64_COOP_VA_CONTAINER_TARGET_H, &handle) || handle == 0u ||
+        se64_wh_resolve_handle64(c, handle, &refr_va) != SE64_WH_OK || !refr_va) {
+        return;
+    }
+    uint32_t cfid = 0u;
+    uint8_t  ftype = 0u;
+    if (!se64_wh_try_load_u32(c, refr_va + SE64_WH_OFF_FORM_ID, &cfid) ||
+        !se64_wh_try_load_u8(c, refr_va + SE64_WH_OFF_FORM_TYPE, &ftype) ||
+        cfid == 0u || cfid == UINT32_C(0x00000014) || (cfid >> 24) == 0xffu ||
+        (ftype != SE64_WH_FORMTYPE_REFR && ftype != SE64_WH_FORMTYPE_ACHR) ||
+        refr_va == local_pose->player_va ||
+        se64_act_is_own_puppet_(&loop->active, refr_va, cfid)) {
+        return;
+    }
+
+    if (!loop->open_cont.active || loop->open_cont.container_fid != cfid) {
+        if (loop->open_cont.active) {
+            se64_cloop_open_cont_diff_and_send_(loop, c);
+            (void)se64_coop_cipc_send_container_close64(&loop->ipc, loop->open_cont.container_fid, 0u);
+        }
+        memset(&loop->open_cont, 0, sizeof(loop->open_cont));
+        loop->open_cont.active        = 1u;
+        loop->open_cont.container_fid = cfid;
+        loop->open_cont.container_va  = refr_va;
+        loop->open_cont.last_poll_ns  = now_ns;
+        (void)se64_coop_active_read_container_inv64(
+            c, refr_va, loop->open_cont.snap_fids, loop->open_cont.snap_cnts, &loop->open_cont.snap_count
+        );
+        (void)se64_coop_cipc_send_container_open64(&loop->ipc, cfid, 0u);
+    } else {
+        se64_cloop_open_cont_diff_and_send_(loop, c);
+    }
+}
+
 /* Main Present-tick entry point (runs under main guest turn; 0 syscalls when disabled). */
 static inline int se64_coop_client_on_present64(Se64CoopClientLoop64 *loop,
                                                 SeCpu *c,
@@ -3511,11 +3747,12 @@ static inline int se64_coop_client_on_present64(Se64CoopClientLoop64 *loop,
                         speed_u = sqrtf(vx_u * vx_u + vy_u * vy_u + vz_u * vz_u);
                     }
                 }
-                /* Emit CellChange on cell transition. */
+                /* Emit CellChange on cell transition (sets via_load_door=1 on interior/exterior boundary -> JoinGroupOffer). */
                 if (pose.cell_form_id != 0u && pose.cell_form_id != loop->last_cell_form_id &&
                     loop->ipc_initialized && se64_coop_cipc_is_connected64(&loop->ipc)) {
+                    uint8_t via_door = (pose.is_interior != loop->last_is_interior || pose.is_interior) ? 1u : 0u;
                     (void)se64_coop_cipc_send_cell_change64(
-                        &loop->ipc, pose.cell_form_id, 0u, pose.pos, pose.angle[2], 0u, 0u, 0u);
+                        &loop->ipc, pose.cell_form_id, 0u, pose.pos, pose.angle[2], via_door, 0u, 0u);
                 }
             }
 
@@ -3525,6 +3762,7 @@ static inline int se64_coop_client_on_present64(Se64CoopClientLoop64 *loop,
             uint16_t sp = se64_cloop_read_av_pct_(c, pose.player_va, SE64_WH_OFF_ACTOR_AVMOD_STAMINA, 0);
 
             loop->has_local_pose    = 1u;
+            loop->last_is_interior  = pose.is_interior ? 1u : 0u;
             loop->last_cell_form_id = pose.cell_form_id;
             memcpy(loop->last_pos, pose.pos, sizeof(loop->last_pos));
             loop->last_rot_z        = pose.angle[2];
@@ -3756,6 +3994,36 @@ static inline int se64_coop_client_on_present64(Se64CoopClientLoop64 *loop,
                 se64_cloop_auth_world_time_tick_(loop, c, now_ns);
                 se64_cloop_auth_quest_tick_(loop, c, now_ns);
                 se64_cloop_cell_refs_tick_(loop, c, &loop->last_wh_pose, now_ns);
+                /* Authority: apply queued guest ContainerDeltas and broadcast durable delta. */
+                while (loop->cont_delta_count > 0u) {
+                    uint32_t hi = loop->cont_delta_head;
+                    uint32_t cfid  = loop->cont_delta_ring[hi].container_form_id;
+                    uint32_t cplug = loop->cont_delta_ring[hi].container_plugin_index;
+                    uint32_t byp   = loop->cont_delta_ring[hi].by_player;
+                    uint8_t  cnt   = loop->cont_delta_ring[hi].item_count;
+                    Se64CoopContainerItemDelta64 items_cp[SE64_COOP_CIPC_MAX_CONT_DELTAS];
+                    uint32_t fids[SE64_COOP_CIPC_MAX_CONT_DELTAS];
+                    int32_t  dels[SE64_COOP_CIPC_MAX_CONT_DELTAS];
+                    for (uint8_t k = 0u; k < cnt; ++k) {
+                        items_cp[k] = loop->cont_delta_ring[hi].items[k];
+                        fids[k]     = items_cp[k].item_form_id;
+                        dels[k]     = items_cp[k].delta;
+                    }
+                    loop->cont_delta_head = (hi + 1u) % 16u;
+                    --loop->cont_delta_count;
+                    se64_cloop_open_cont_adjust_snap_(loop, cfid, items_cp, cnt);
+                    uint32_t app_n = 0u;
+                    if (se64_coop_active_apply_container_delta64(
+                            &loop->active, c, &loop->last_wh_pose, cfid, fids, dels, cnt, &app_n
+                        ) == SE64_COOP_ACT_OK) {
+                        if (se64_coop_cipc_send_container_delta64(
+                                &loop->ipc, cfid, cplug, byp, items_cp, cnt
+                            ) == SE64_COOP_CIPC_OK) {
+                            ++loop->cont_deltas_tx;
+                        }
+                    }
+                }
+                se64_cloop_container_menu_tick_(loop, c, &loop->last_wh_pose, now_ns);
             } else {
                 loop->hit_req_count    = 0u;
                 loop->act_req_count    = 0u;
@@ -3816,6 +4084,39 @@ static inline int se64_coop_client_on_present64(Se64CoopClientLoop64 *loop,
                     }
                 }
                 se64_cloop_cell_refs_tick_(loop, c, &loop->last_wh_pose, now_ns);
+                /* Guest: apply authoritative ContainerDeltas (skipping own already-applied actions). */
+                while (loop->cont_delta_count > 0u) {
+                    uint32_t hi = loop->cont_delta_head;
+                    uint32_t cfid = loop->cont_delta_ring[hi].container_form_id;
+                    uint32_t byp  = loop->cont_delta_ring[hi].by_player;
+                    uint8_t  cnt  = loop->cont_delta_ring[hi].item_count;
+                    Se64CoopContainerItemDelta64 items_cp[SE64_COOP_CIPC_MAX_CONT_DELTAS];
+                    uint32_t fids[SE64_COOP_CIPC_MAX_CONT_DELTAS];
+                    int32_t  dels[SE64_COOP_CIPC_MAX_CONT_DELTAS];
+                    for (uint8_t k = 0u; k < cnt; ++k) {
+                        items_cp[k] = loop->cont_delta_ring[hi].items[k];
+                        fids[k]     = items_cp[k].item_form_id;
+                        dels[k]     = items_cp[k].delta;
+                    }
+                    loop->cont_delta_head = (hi + 1u) % 16u;
+                    --loop->cont_delta_count;
+                    if (byp != 0u && byp == loop->hud.local_player_id) continue;
+                    se64_cloop_open_cont_adjust_snap_(loop, cfid, items_cp, cnt);
+                    (void)se64_coop_active_apply_container_delta64(
+                        &loop->active, c, &loop->last_wh_pose, cfid, fids, dels, cnt, NULL
+                    );
+                }
+                se64_cloop_container_menu_tick_(loop, c, &loop->last_wh_pose, now_ns);
+                /* Guest: execute user-requested Load-Door / Group Follow teleport. */
+                if (loop->join_offer.follow_requested && loop->join_offer.target_cell_fid != 0u) {
+                    loop->join_offer.follow_requested = 0u;
+                    if (se64_coop_active_follow_group64(
+                            &loop->active, c, &loop->last_wh_pose,
+                            loop->join_offer.target_cell_fid, loop->join_offer.target_pos
+                        ) == SE64_COOP_ACT_OK) {
+                        loop->join_offer.pending = 0u;
+                    }
+                }
             }
         }
         loop->hud.active_actors_enabled = loop->active.enabled;

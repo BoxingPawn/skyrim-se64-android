@@ -1227,6 +1227,73 @@ async fn handle_client_msg(
                 let _ = session.send_world(m, 0).await;
             }
         }
+        ClientMsg::ContainerOpen {
+            container_form_id,
+            container_plugin_index,
+        } => {
+            if container_form_id != 0 {
+                let m: Msg = pb::ContainerOpenRequest {
+                    container: Some(pb::FormRef {
+                        form_id: container_form_id,
+                        plugin_index: container_plugin_index,
+                    }),
+                    requester: st.local_player_id,
+                }
+                .into();
+                let _ = session.send_world(m, 0).await;
+            }
+        }
+        ClientMsg::ContainerDelta {
+            container_form_id,
+            container_plugin_index,
+            by_player,
+            items,
+        } => {
+            if container_form_id != 0 && !items.is_empty() {
+                let is_auth = st.authority_id == st.local_player_id && st.local_player_id != 0;
+                let epoch = if is_auth { st.lease_epoch } else { 0 };
+                let actor_pid = if is_auth && by_player != 0 { by_player } else { st.local_player_id };
+                let pb_items = items
+                    .into_iter()
+                    .map(|it| pb::ItemDelta {
+                        item: Some(pb::FormRef {
+                            form_id: it.item_form_id,
+                            plugin_index: it.item_plugin_index,
+                        }),
+                        delta: it.delta,
+                        extra: Vec::new(),
+                    })
+                    .collect();
+                let m: Msg = pb::ContainerDelta {
+                    container: Some(pb::FormRef {
+                        form_id: container_form_id,
+                        plugin_index: container_plugin_index,
+                    }),
+                    items: pb_items,
+                    by_player: actor_pid,
+                    revision: 0,
+                }
+                .into();
+                let _ = session.send_world(m, epoch).await;
+            }
+        }
+        ClientMsg::ContainerClose {
+            container_form_id,
+            container_plugin_index,
+        } => {
+            if container_form_id != 0 {
+                let m: Msg = pb::ContainerClose {
+                    container: Some(pb::FormRef {
+                        form_id: container_form_id,
+                        plugin_index: container_plugin_index,
+                    }),
+                    revision: 0,
+                    by_player: st.local_player_id,
+                }
+                .into();
+                let _ = session.send_world(m, 0).await;
+            }
+        }
     }
     ClientAction::Continue
 }
@@ -1705,6 +1772,88 @@ async fn handle_server_msg(
                 },
             );
         }
+        Msg::ContainerOpenRequest(req) => {
+            let is_auth = st.authority_id == st.local_player_id && st.local_player_id != 0;
+            if is_auth {
+                let req_pid = if req.requester != 0 { req.requester } else { env.sender_player_id };
+                let lease: Msg = pb::ContainerLease {
+                    container: req.container,
+                    holder: req_pid,
+                    granted: true,
+                    revision: 0,
+                    contents: Vec::new(),
+                    requester: req_pid,
+                }
+                .into();
+                let _ = session.send_world(lease, st.lease_epoch).await;
+            }
+        }
+        Msg::ContainerLease(l) => {
+            let cf = l.container.unwrap_or_default();
+            if cf.form_id != 0 {
+                send_ipc(
+                    client_tx,
+                    SidecarMsg::ContainerLease {
+                        container_form_id: cf.form_id,
+                        container_plugin_index: cf.plugin_index,
+                        holder_player_id: l.holder,
+                        granted: l.granted,
+                    },
+                );
+            }
+        }
+        Msg::ContainerDelta(cd) => {
+            if env.sender_player_id != st.local_player_id {
+                let cf = cd.container.unwrap_or_default();
+                let by_pid = if cd.by_player != 0 { cd.by_player } else { env.sender_player_id };
+                let items: Vec<crate::ipc::ContainerItemDelta> = cd
+                    .items
+                    .into_iter()
+                    .filter_map(|it| {
+                        let f = it.item?;
+                        if f.form_id == 0 || it.delta == 0 {
+                            None
+                        } else {
+                            Some(crate::ipc::ContainerItemDelta {
+                                item_form_id: f.form_id,
+                                item_plugin_index: f.plugin_index,
+                                delta: it.delta,
+                            })
+                        }
+                    })
+                    .take(32)
+                    .collect();
+                if cf.form_id != 0 && !items.is_empty() {
+                    send_ipc(
+                        client_tx,
+                        SidecarMsg::ContainerDelta {
+                            container_form_id: cf.form_id,
+                            container_plugin_index: cf.plugin_index,
+                            by_player: by_pid,
+                            items,
+                        },
+                    );
+                }
+            }
+        }
+        Msg::JoinGroupOffer(o) => {
+            let tc = o.target_cell.unwrap_or_default();
+            let pos = o.target_pos.unwrap_or_default();
+            let dr = o.door_ref.unwrap_or_default();
+            if tc.form_id != 0 {
+                send_ipc(
+                    client_tx,
+                    SidecarMsg::JoinGroupOffer {
+                        lead_player_id: o.lead_player_id,
+                        target_cell_form_id: tc.form_id,
+                        target_cell_plugin_index: tc.plugin_index,
+                        target_pos: [pos.x, pos.y, pos.z],
+                        door_ref_form_id: dr.form_id,
+                        door_ref_plugin_index: dr.plugin_index,
+                    },
+                );
+            }
+        }
         Msg::Notice(n) => {
             tracing::warn!(code = n.code, detail = %n.detail, ref_type = n.ref_type, "server notice");
         }
@@ -1759,6 +1908,40 @@ fn forward_world_delta(client_tx: &Option<mpsc::UnboundedSender<OutboundFrame>>,
                         lock_level: rs.lock_level.min(255) as u8,
                         open_state: rs.open_state.min(u16::MAX as u32) as u16,
                         pos: [pos.x, pos.y, pos.z],
+                    },
+                );
+                true
+            } else {
+                false
+            }
+        }
+        Msg::ContainerDelta(cd) => {
+            let cf = cd.container.unwrap_or_default();
+            let items: Vec<crate::ipc::ContainerItemDelta> = cd
+                .items
+                .into_iter()
+                .filter_map(|it| {
+                    let f = it.item?;
+                    if f.form_id == 0 || it.delta == 0 {
+                        None
+                    } else {
+                        Some(crate::ipc::ContainerItemDelta {
+                            item_form_id: f.form_id,
+                            item_plugin_index: f.plugin_index,
+                            delta: it.delta,
+                        })
+                    }
+                })
+                .take(32)
+                .collect();
+            if cf.form_id != 0 && !items.is_empty() {
+                send_ipc(
+                    client_tx,
+                    SidecarMsg::ContainerDelta {
+                        container_form_id: cf.form_id,
+                        container_plugin_index: cf.plugin_index,
+                        by_player: cd.by_player,
+                        items,
                     },
                 );
                 true
