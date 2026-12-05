@@ -1254,3 +1254,208 @@ async fn two_client_sidecars_npc_combat_and_world_time_live_relay() {
     h.shutdown().await;
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// Live 2-sidecar end-to-end Wave 16 test over real QUIC + Unix IPC:
+/// 1. Authority broadcasts QuestStage (0x18) + RefState (0x19) -> persisted in durable delta log.
+/// 2. Guest joins AFTERWARDS and receives both via DeltaTail catch-up (WorldDelta::QuestStage + RefState 0x98).
+/// 3. Guest sends ActivateRequest (0x1A) + PickupRequest (0x1B) -> Authority receives 0x99 + 0x9A with stamped pid2.
+/// 4. Authority broadcasts updated RefState (0x19) -> Guest receives live RefState (0x98).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn two_client_sidecars_quests_and_world_refs_plus_late_joiner_delta_tail() {
+    let dir = tmpdir("quests-refs-2sc");
+    let h = start(srv_cfg(&dir)).await.unwrap();
+    let inv1_uri = h.invite_uri("default", 1, 3600);
+    let inv2_uri = h.invite_uri("default", 1, 3600);
+
+    let sock1 = dir.join("c1.sock");
+    let sock2 = dir.join("c2.sock");
+    let (sh1_tx, sh1_rx) = watch::channel(false);
+    let (sh2_tx, sh2_rx) = watch::channel(false);
+
+    let sc1 = tokio::spawn(run_client_sidecar(
+        ClientSidecarConfig {
+            socket: sock1.clone(),
+            invite: Some(parse_invite_uri(&inv1_uri).unwrap()),
+            server_override: None,
+            world_override: None,
+            name_override: None,
+            compat_hash_override: None,
+            can_be_authority_override: Some(true),
+            state_dir: dir.join("state1"),
+            health_file: None,
+            voice_dir: None,
+        },
+        sh1_rx,
+    ));
+
+    let (mut rd1, mut wr1) = connect_ipc(&sock1).await.into_split();
+    write_client_msg(&mut wr1, &hello_msg("AuthHost", "")).await.unwrap();
+    let SidecarMsg::Welcome { player_id: pid1, .. } =
+        wait_s2c(&mut rd1, |m| matches!(m, SidecarMsg::Welcome { .. }), 5).await
+    else {
+        unreachable!()
+    };
+    write_client_msg(&mut wr1, &ClientMsg::JoinReady { loaded_snapshot_rev: 0 }).await.unwrap();
+    let _ = wait_s2c(
+        &mut rd1,
+        |m| matches!(m, SidecarMsg::MemberUpdate { player_id, role: coop_client_sidecar::ipc::MemberRole::Authority, .. } if *player_id == pid1),
+        5,
+    )
+    .await;
+
+    // 1. Authority emits QuestStage (MQ101 stage 390) + RefState (door opened & unlocked) BEFORE Peer 2 joins!
+    write_client_msg(
+        &mut wr1,
+        &ClientMsg::QuestStage {
+            quest_form_id: 0x0003_372b,
+            quest_plugin_index: 0,
+            stage: 390,
+        },
+    )
+    .await
+    .unwrap();
+    write_client_msg(
+        &mut wr1,
+        &ClientMsg::RefState {
+            ref_form_id: 0x0009_1234,
+            ref_plugin_index: 0,
+            enabled: true,
+            deleted: false,
+            lock_level: 0,
+            open_state: 1,
+            pos: [120.5, -45.25, 10.0],
+        },
+    )
+    .await
+    .unwrap();
+    tokio::time::sleep(Duration::from_millis(150)).await;
+
+    // 2. Late-joining Guest connects -> must receive both durable deltas via DeltaTail!
+    let sc2 = tokio::spawn(run_client_sidecar(
+        ClientSidecarConfig {
+            socket: sock2.clone(),
+            invite: Some(parse_invite_uri(&inv2_uri).unwrap()),
+            server_override: None,
+            world_override: None,
+            name_override: None,
+            compat_hash_override: None,
+            can_be_authority_override: Some(false),
+            state_dir: dir.join("state2"),
+            health_file: None,
+            voice_dir: None,
+        },
+        sh2_rx,
+    ));
+    let (mut rd2, mut wr2) = connect_ipc(&sock2).await.into_split();
+    write_client_msg(&mut wr2, &hello_msg("LateGuest", "")).await.unwrap();
+
+    let mut pid2 = 0u32;
+    let mut got_quest = false;
+    let mut got_ref_tail = false;
+    let dl = tokio::time::Instant::now() + Duration::from_secs(5);
+    while pid2 == 0 || !got_quest || !got_ref_tail {
+        match tokio::time::timeout_at(dl, read_sidecar_msg(&mut rd2)).await {
+            Ok(Ok(Some(SidecarMsg::Welcome { player_id, authority_id, .. }))) => {
+                assert_eq!(authority_id, pid1);
+                pid2 = player_id;
+                write_client_msg(&mut wr2, &ClientMsg::JoinReady { loaded_snapshot_rev: 0 }).await.unwrap();
+            }
+            Ok(Ok(Some(SidecarMsg::WorldDelta {
+                payload: coop_client_sidecar::ipc::WorldDeltaPayload::QuestStage { quest_form_id: 0x0003_372b, quest_stage: 390, .. },
+                ..
+            }))) => {
+                got_quest = true;
+            }
+            Ok(Ok(Some(SidecarMsg::RefState {
+                ref_form_id: 0x0009_1234,
+                enabled: true,
+                deleted: false,
+                lock_level: 0,
+                open_state: 1,
+                pos,
+                ..
+            }))) => {
+                assert!((pos[0] - 120.5).abs() < 1e-3);
+                got_ref_tail = true;
+            }
+            Ok(Ok(Some(_))) => continue,
+            other => panic!("late joiner missing DeltaTail: pid2={pid2} q={got_quest} ref={got_ref_tail} got={other:?}"),
+        }
+    }
+
+    // 3. Guest sends ActivateRequest (0x1A) + PickupRequest (0x1B) -> Authority receives 0x99 & 0x9A!
+    write_client_msg(
+        &mut wr2,
+        &ClientMsg::ActivateRequest {
+            ref_form_id: 0x0009_5555,
+            ref_plugin_index: 0,
+            kind: 3, // unlock
+        },
+    )
+    .await
+    .unwrap();
+    write_client_msg(
+        &mut wr2,
+        &ClientMsg::PickupRequest {
+            ref_form_id: 0x0009_7777,
+            ref_plugin_index: 0,
+        },
+    )
+    .await
+    .unwrap();
+
+    let mut got_act = false;
+    let mut got_pick = false;
+    let dl2 = tokio::time::Instant::now() + Duration::from_secs(5);
+    while !(got_act && got_pick) {
+        match tokio::time::timeout_at(dl2, read_sidecar_msg(&mut rd1)).await {
+            Ok(Ok(Some(SidecarMsg::ActivateRequest {
+                requester_player_id,
+                ref_form_id: 0x0009_5555,
+                kind: 3,
+                ..
+            }))) => {
+                assert_eq!(requester_player_id, pid2);
+                got_act = true;
+            }
+            Ok(Ok(Some(SidecarMsg::PickupRequest {
+                requester_player_id,
+                ref_form_id: 0x0009_7777,
+                ..
+            }))) => {
+                assert_eq!(requester_player_id, pid2);
+                got_pick = true;
+            }
+            Ok(Ok(Some(_))) => continue,
+            other => panic!("authority missing guest ref requests: act={got_act} pick={got_pick} got={other:?}"),
+        }
+    }
+
+    // 4. Authority broadcasts RefState(enabled=false) for the picked-up item -> Guest receives live 0x98!
+    write_client_msg(
+        &mut wr1,
+        &ClientMsg::RefState {
+            ref_form_id: 0x0009_7777,
+            ref_plugin_index: 0,
+            enabled: false,
+            deleted: false,
+            lock_level: 0,
+            open_state: 0,
+            pos: [10.0, 20.0, 30.0],
+        },
+    )
+    .await
+    .unwrap();
+    let live_ref = wait_s2c(&mut rd2, |m| matches!(m, SidecarMsg::RefState { ref_form_id: 0x0009_7777, .. }), 5).await;
+    assert!(matches!(
+        live_ref,
+        SidecarMsg::RefState { ref_form_id: 0x0009_7777, enabled: false, deleted: false, .. }
+    ));
+
+    let _ = sh1_tx.send(true);
+    let _ = sh2_tx.send(true);
+    tokio::time::timeout(Duration::from_secs(5), sc1).await.unwrap().unwrap().unwrap();
+    tokio::time::timeout(Duration::from_secs(5), sc2).await.unwrap().unwrap().unwrap();
+    h.shutdown().await;
+    let _ = std::fs::remove_dir_all(&dir);
+}

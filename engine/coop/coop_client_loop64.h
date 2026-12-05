@@ -388,6 +388,63 @@ typedef struct Se64CoopClientLoop64 {
     uint32_t last_auth_wt_weather;
     uint64_t last_guest_hit_poll_ns;
 
+    /* Wave 16: Shared quests & world-object (door/lock/activator/pickup) sync rings & caches. */
+    struct {
+        uint32_t ref_form_id;
+        uint32_t ref_plugin_index;
+        uint8_t  enabled;
+        uint8_t  deleted;
+        uint8_t  lock_level;
+        uint16_t open_state;
+        float    pos[3];
+    } ref_state_ring[32];
+    uint32_t ref_state_head;
+    uint32_t ref_state_tail;
+    uint32_t ref_state_count;
+
+    struct {
+        uint32_t requester_player_id;
+        uint32_t ref_form_id;
+        uint32_t ref_plugin_index;
+        uint32_t kind;
+    } act_req_ring[16];
+    uint32_t act_req_head;
+    uint32_t act_req_tail;
+    uint32_t act_req_count;
+
+    struct {
+        uint32_t requester_player_id;
+        uint32_t ref_form_id;
+        uint32_t ref_plugin_index;
+    } pickup_req_ring[16];
+    uint32_t pickup_req_head;
+    uint32_t pickup_req_tail;
+    uint32_t pickup_req_count;
+
+    struct {
+        uint8_t  used;
+        uint32_t quest_fid;
+        uint16_t last_stage;
+    } auth_quest_cache[128];
+    uint8_t  auth_quest_seeded;
+    uint64_t last_auth_quest_ns;
+    uint64_t auth_quests_tx;
+
+    struct {
+        uint8_t  used;
+        uint8_t  base_type;
+        uint8_t  enabled;
+        uint8_t  deleted;
+        uint8_t  lock_level;
+        uint16_t open_state;
+        uint32_t ref_fid;
+    } cell_ref_cache[128];
+    uint64_t cell_ref_cached_cell_va;
+    uint8_t  cell_ref_seeded;
+    uint64_t last_cell_ref_ns;
+    uint64_t auth_refs_tx;
+    uint64_t guest_ref_reqs_tx;
+
     /* Pending player-to-player outgoing trades + inventory JSON export state. */
     Se64CoopPendingTrade64 trade_ring[SE64_COOP_PENDING_TRADES_CAP];
     uint32_t               trade_head;
@@ -1221,6 +1278,41 @@ static inline void se64_cloop_handle_event_(Se64CoopClientLoop64 *loop,
             loop->death_ring[loop->death_tail].tick          = ev->u.death.tick;
             loop->death_tail = (loop->death_tail + 1u) % 16u;
             ++loop->death_count;
+        }
+        break;
+
+    case SE64_COOP_CIPC_S2C_REF_STATE:
+        if (ev->u.ref_state.ref_form_id != 0u && loop->ref_state_count < 32u) {
+            loop->ref_state_ring[loop->ref_state_tail].ref_form_id      = ev->u.ref_state.ref_form_id;
+            loop->ref_state_ring[loop->ref_state_tail].ref_plugin_index = ev->u.ref_state.ref_plugin_index;
+            loop->ref_state_ring[loop->ref_state_tail].enabled          = ev->u.ref_state.enabled;
+            loop->ref_state_ring[loop->ref_state_tail].deleted          = ev->u.ref_state.deleted;
+            loop->ref_state_ring[loop->ref_state_tail].lock_level       = ev->u.ref_state.lock_level;
+            loop->ref_state_ring[loop->ref_state_tail].open_state       = ev->u.ref_state.open_state;
+            memcpy(loop->ref_state_ring[loop->ref_state_tail].pos, ev->u.ref_state.pos, sizeof(float) * 3u);
+            loop->ref_state_tail = (loop->ref_state_tail + 1u) % 32u;
+            ++loop->ref_state_count;
+        }
+        break;
+
+    case SE64_COOP_CIPC_S2C_ACTIVATE_REQUEST:
+        if (ev->u.activate_request.ref_form_id != 0u && loop->act_req_count < 16u) {
+            loop->act_req_ring[loop->act_req_tail].requester_player_id = ev->u.activate_request.requester_player_id;
+            loop->act_req_ring[loop->act_req_tail].ref_form_id         = ev->u.activate_request.ref_form_id;
+            loop->act_req_ring[loop->act_req_tail].ref_plugin_index    = ev->u.activate_request.ref_plugin_index;
+            loop->act_req_ring[loop->act_req_tail].kind                = ev->u.activate_request.kind;
+            loop->act_req_tail = (loop->act_req_tail + 1u) % 16u;
+            ++loop->act_req_count;
+        }
+        break;
+
+    case SE64_COOP_CIPC_S2C_PICKUP_REQUEST:
+        if (ev->u.pickup_request.ref_form_id != 0u && loop->pickup_req_count < 16u) {
+            loop->pickup_req_ring[loop->pickup_req_tail].requester_player_id = ev->u.pickup_request.requester_player_id;
+            loop->pickup_req_ring[loop->pickup_req_tail].ref_form_id         = ev->u.pickup_request.ref_form_id;
+            loop->pickup_req_ring[loop->pickup_req_tail].ref_plugin_index    = ev->u.pickup_request.ref_plugin_index;
+            loop->pickup_req_tail = (loop->pickup_req_tail + 1u) % 16u;
+            ++loop->pickup_req_count;
         }
         break;
 
@@ -3089,6 +3181,250 @@ static inline void se64_cloop_auth_world_time_tick_(
     }
 }
 
+/* Update tracked cell-ref baseline so remote/applied mutations never echo back on the next scan. */
+static inline void se64_cloop_cell_ref_cache_update_(
+    Se64CoopClientLoop64 *loop,
+    uint32_t ref_fid,
+    uint8_t enabled,
+    uint8_t deleted,
+    uint8_t lock_level,
+    uint16_t open_state
+) {
+    if (!loop || ref_fid == 0u) return;
+    for (uint32_t i = 0u; i < 128u; ++i) {
+        if (loop->cell_ref_cache[i].used && loop->cell_ref_cache[i].ref_fid == ref_fid) {
+            loop->cell_ref_cache[i].enabled    = enabled;
+            loop->cell_ref_cache[i].deleted    = deleted;
+            loop->cell_ref_cache[i].lock_level = lock_level;
+            if (open_state >= 1u && open_state <= 4u) {
+                loop->cell_ref_cache[i].open_state = open_state;
+            }
+            return;
+        }
+    }
+}
+
+/* Authority: scan TESDataHandler::formArrays[0x4D] (TESQuest*) at 0.5 Hz and broadcast stage advances. */
+static inline void se64_cloop_auth_quest_tick_(
+    Se64CoopClientLoop64 *loop, SeCpu *c, uint64_t now_ns
+) {
+    if (!loop || !c || !loop->hud.is_authority) return;
+    if (!se64_coop_cipc_is_connected64(&loop->ipc)) return;
+    if (loop->last_auth_quest_ns != 0u && now_ns >= loop->last_auth_quest_ns &&
+        (now_ns - loop->last_auth_quest_ns) < UINT64_C(2000000000)) {
+        return;
+    }
+    loop->last_auth_quest_ns = now_ns;
+
+    uint64_t dh_va = 0u;
+    if (!se64_wh_try_load_u64(c, SE64_WH_VA_TES_DATA_HANDLER, &dh_va) || !dh_va) return;
+
+    uint64_t arr_va  = dh_va + SE64_COOP_OFF_DH_QUEST_ARRAY;
+    uint64_t data_va = 0u;
+    uint32_t size    = 0u;
+    if (!se64_wh_try_load_u64(c, arr_va + SE64_WH_OFF_BSTARRAY_DATA, &data_va) || !data_va ||
+        !se64_wh_try_load_u32(c, arr_va + SE64_WH_OFF_BSTARRAY_SIZE, &size) || size == 0u) {
+        return;
+    }
+    if (size > 4096u) size = 4096u;
+
+    for (uint32_t i = 0u; i < size; ++i) {
+        uint64_t q_va = 0u;
+        if (!se64_wh_try_load_u64(c, data_va + (uint64_t)i * 8u, &q_va) || !q_va) continue;
+        if (q_va == loop->active.esp.qust_controller_va) continue;
+        uint8_t ftype = 0u;
+        if (!se64_wh_try_load_u8(c, q_va + SE64_WH_OFF_FORM_TYPE, &ftype) ||
+            ftype != SE64_WH_FORMTYPE_QUST) {
+            continue;
+        }
+        uint16_t qflags = 0u, cur_stage = 0u;
+        uint32_t q_fid = 0u;
+        if (!se64_wh_try_load_u16(c, q_va + SE64_WH_OFF_QUEST_FLAGS, &qflags) ||
+            (qflags & SE64_WH_QUEST_FLAG_ENABLED) == 0u) {
+            continue;
+        }
+        if (!se64_wh_try_load_u32(c, q_va + SE64_WH_OFF_FORM_ID, &q_fid) || q_fid == 0u ||
+            !se64_wh_try_load_u16(c, q_va + SE64_WH_OFF_QUEST_CURRENT_STAGE, &cur_stage)) {
+            continue;
+        }
+
+        int found = -1, free_idx = -1;
+        for (int k = 0; k < 128; ++k) {
+            if (loop->auth_quest_cache[k].used && loop->auth_quest_cache[k].quest_fid == q_fid) {
+                found = k;
+                break;
+            }
+            if (!loop->auth_quest_cache[k].used && free_idx < 0) free_idx = k;
+        }
+
+        if (found >= 0) {
+            if (cur_stage > loop->auth_quest_cache[found].last_stage) {
+                loop->auth_quest_cache[found].last_stage = cur_stage;
+                if (loop->auth_quest_seeded) {
+                    if (se64_coop_cipc_send_quest_stage64(&loop->ipc, q_fid, 0u, cur_stage) == SE64_COOP_CIPC_OK) {
+                        ++loop->auth_quests_tx;
+                        loop->hud.last_quest_form_id = q_fid;
+                        loop->hud.last_quest_stage   = cur_stage;
+                    }
+                }
+            }
+        } else if (free_idx >= 0) {
+            loop->auth_quest_cache[free_idx].used       = 1u;
+            loop->auth_quest_cache[free_idx].quest_fid  = q_fid;
+            loop->auth_quest_cache[free_idx].last_stage = cur_stage;
+            if (loop->auth_quest_seeded && cur_stage > 0u) {
+                if (se64_coop_cipc_send_quest_stage64(&loop->ipc, q_fid, 0u, cur_stage) == SE64_COOP_CIPC_OK) {
+                    ++loop->auth_quests_tx;
+                    loop->hud.last_quest_form_id = q_fid;
+                    loop->hud.last_quest_stage   = cur_stage;
+                }
+            }
+        }
+    }
+    loop->auth_quest_seeded = 1u;
+}
+
+/* Authority & Guest: scan current cell's BSTSet<NiPointer<TESObjectREFR>> (+0x90) at 2 Hz
+ * for nearby doors, locks, activators & world pickups within 2500u.
+ * Authority broadcasts RefState deltas; Guest sends ActivateRequest / PickupRequest. */
+static inline void se64_cloop_cell_refs_tick_(
+    Se64CoopClientLoop64 *loop, SeCpu *c, const Se64WhPlayerPose64 *local_pose, uint64_t now_ns
+) {
+    if (!loop || !c || !local_pose || !local_pose->parent_cell_va) return;
+    if (!se64_coop_cipc_is_connected64(&loop->ipc)) return;
+    if (loop->last_cell_ref_ns != 0u && now_ns >= loop->last_cell_ref_ns &&
+        (now_ns - loop->last_cell_ref_ns) < UINT64_C(500000000)) {
+        return;
+    }
+    loop->last_cell_ref_ns = now_ns;
+
+    uint64_t cell_va = local_pose->parent_cell_va;
+    if (loop->cell_ref_cached_cell_va != cell_va) {
+        memset(loop->cell_ref_cache, 0, sizeof(loop->cell_ref_cache));
+        loop->cell_ref_cached_cell_va = cell_va;
+        loop->cell_ref_seeded         = 0u;
+    }
+
+    uint32_t lock_val = 0u, cap = 0u;
+    uint64_t entries_va = 0u;
+    if (!se64_wh_try_load_u32(c, cell_va + SE64_WH_OFF_CELL_REF_LOCK, &lock_val) || lock_val != 0u) {
+        return;
+    }
+    if (!se64_wh_try_load_u32(c, cell_va + SE64_COOP_OFF_CELL_REFS_CAP, &cap) ||
+        !se64_wh_try_load_u64(c, cell_va + SE64_COOP_OFF_CELL_REFS_DATA, &entries_va) ||
+        !entries_va || cap == 0u || cap > 16384u) {
+        return;
+    }
+
+    uint32_t matched = 0u;
+    for (uint32_t i = 0u; i < cap && matched < 128u; ++i) {
+        uint64_t slot_va = entries_va + (uint64_t)i * 16u;
+        uint64_t next_va = 0u, refr_va = 0u;
+        if (!se64_wh_try_load_u64(c, slot_va + 8u, &next_va) || next_va == 0u) continue;
+        if (!se64_wh_try_load_u64(c, slot_va + 0u, &refr_va) || refr_va == 0u) continue;
+
+        uint8_t ftype = 0u;
+        if (!se64_wh_try_load_u8(c, refr_va + SE64_WH_OFF_FORM_TYPE, &ftype) ||
+            ftype != SE64_WH_FORMTYPE_REFR) {
+            continue;
+        }
+        float rpos[3] = { 0.0f, 0.0f, 0.0f };
+        if (!se64_wh_try_load_f32(c, refr_va + SE64_WH_OFF_REFR_POSITION + 0u, &rpos[0]) ||
+            !se64_wh_try_load_f32(c, refr_va + SE64_WH_OFF_REFR_POSITION + 4u, &rpos[1]) ||
+            !se64_wh_try_load_f32(c, refr_va + SE64_WH_OFF_REFR_POSITION + 8u, &rpos[2])) {
+            continue;
+        }
+        float dx = rpos[0] - local_pose->pos[0];
+        float dy = rpos[1] - local_pose->pos[1];
+        float dz = rpos[2] - local_pose->pos[2];
+        float dsq = dx * dx + dy * dy + dz * dz;
+        if (!isfinite(dsq) || dsq > 6250000.0f) continue; /* > 2500u */
+
+        uint64_t base_va = 0u;
+        uint8_t  btype   = 0u;
+        uint32_t ref_fid = 0u;
+        if (!se64_wh_try_load_u64(c, refr_va + SE64_WH_OFF_REFR_BASE_FORM, &base_va) || !base_va ||
+            !se64_wh_try_load_u8(c, base_va + SE64_WH_OFF_FORM_TYPE, &btype) ||
+            !se64_act_is_syncable_ref_base_type_(btype) ||
+            !se64_wh_try_load_u32(c, refr_va + SE64_WH_OFF_FORM_ID, &ref_fid) ||
+            ref_fid == 0u || (ref_fid >> 24) == 0xffu) {
+            continue;
+        }
+
+        uint8_t  en = 0u, del = 0u, lock_lvl = 0u;
+        uint16_t os = 0u;
+        if (se64_coop_active_read_ref_state64(c, refr_va, btype, &en, &del, &lock_lvl, &os, rpos) != SE64_WH_OK) {
+            continue;
+        }
+        ++matched;
+
+        int found = -1, free_idx = -1;
+        for (int k = 0; k < 128; ++k) {
+            if (loop->cell_ref_cache[k].used && loop->cell_ref_cache[k].ref_fid == ref_fid) {
+                found = k;
+                break;
+            }
+            if (!loop->cell_ref_cache[k].used && free_idx < 0) free_idx = k;
+        }
+
+        if (found >= 0) {
+            uint8_t  prev_en   = loop->cell_ref_cache[found].enabled;
+            uint8_t  prev_del  = loop->cell_ref_cache[found].deleted;
+            uint8_t  prev_lck  = loop->cell_ref_cache[found].lock_level;
+            uint16_t prev_os   = loop->cell_ref_cache[found].open_state;
+
+            int open_chg = ((btype == 0x1du || btype == 0x18u) &&
+                            os >= 1u && os <= 4u && prev_os >= 1u && prev_os <= 4u &&
+                            ((os <= 2u) != (prev_os <= 2u)));
+            int lock_chg = ((btype == 0x1du || btype == 0x1cu) &&
+                            ((lock_lvl > 0u) != (prev_lck > 0u)));
+            int vis_chg  = (en != prev_en || del != prev_del);
+
+            if (open_chg || lock_chg || vis_chg) {
+                loop->cell_ref_cache[found].enabled    = en;
+                loop->cell_ref_cache[found].deleted    = del;
+                loop->cell_ref_cache[found].lock_level = lock_lvl;
+                if (os >= 1u && os <= 4u) loop->cell_ref_cache[found].open_state = os;
+
+                if (loop->cell_ref_seeded) {
+                    if (loop->hud.is_authority) {
+                        if (se64_coop_cipc_send_ref_state64(
+                                &loop->ipc, ref_fid, 0u, en, del, lock_lvl, os, rpos
+                            ) == SE64_COOP_CIPC_OK) {
+                            ++loop->auth_refs_tx;
+                        }
+                    } else {
+                        if (se64_act_is_pickupable_base_type_(btype) &&
+                            ((prev_en && !en) || (!prev_del && del))) {
+                            if (se64_coop_cipc_send_pickup_request64(&loop->ipc, ref_fid, 0u) == SE64_COOP_CIPC_OK) {
+                                ++loop->guest_ref_reqs_tx;
+                            }
+                        } else if (lock_chg && lock_lvl == 0u) {
+                            if (se64_coop_cipc_send_activate_request64(&loop->ipc, ref_fid, 0u, 3u) == SE64_COOP_CIPC_OK) {
+                                ++loop->guest_ref_reqs_tx;
+                            }
+                        } else if (open_chg) {
+                            uint32_t kind = (os <= 2u) ? 1u : 2u;
+                            if (se64_coop_cipc_send_activate_request64(&loop->ipc, ref_fid, 0u, kind) == SE64_COOP_CIPC_OK) {
+                                ++loop->guest_ref_reqs_tx;
+                            }
+                        }
+                    }
+                }
+            }
+        } else if (free_idx >= 0) {
+            loop->cell_ref_cache[free_idx].used       = 1u;
+            loop->cell_ref_cache[free_idx].base_type  = btype;
+            loop->cell_ref_cache[free_idx].ref_fid    = ref_fid;
+            loop->cell_ref_cache[free_idx].enabled    = en;
+            loop->cell_ref_cache[free_idx].deleted    = del;
+            loop->cell_ref_cache[free_idx].lock_level = lock_lvl;
+            loop->cell_ref_cache[free_idx].open_state = os;
+        }
+    }
+    loop->cell_ref_seeded = 1u;
+}
+
 /* Main Present-tick entry point (runs under main guest turn; 0 syscalls when disabled). */
 static inline int se64_coop_client_on_present64(Se64CoopClientLoop64 *loop,
                                                 SeCpu *c,
@@ -3378,12 +3714,66 @@ static inline int se64_coop_client_on_present64(Se64CoopClientLoop64 *loop,
                 loop->health_upd_count = 0u;
                 loop->death_count      = 0u;
                 loop->pending_world_time = 0u;
+                loop->ref_state_count  = 0u;
+
+                /* Authority: apply queued guest ActivateRequests & PickupRequests -> broadcast RefState. */
+                while (loop->act_req_count > 0u) {
+                    uint32_t rfid  = loop->act_req_ring[loop->act_req_head].ref_form_id;
+                    uint32_t rplug = loop->act_req_ring[loop->act_req_head].ref_plugin_index;
+                    uint32_t kind  = loop->act_req_ring[loop->act_req_head].kind;
+                    loop->act_req_head = (loop->act_req_head + 1u) % 16u;
+                    --loop->act_req_count;
+
+                    uint8_t en = 1u, del = 0u, lck = 0u;
+                    uint16_t os = 0u;
+                    float pos[3] = { 0.0f, 0.0f, 0.0f };
+                    if (se64_coop_active_apply_activate_request64(
+                            &loop->active, c, &loop->last_wh_pose,
+                            rfid, kind, &en, &del, &lck, &os, pos) == SE64_COOP_ACT_OK) {
+                        se64_cloop_cell_ref_cache_update_(loop, rfid, en, del, lck, os);
+                        if (se64_coop_cipc_send_ref_state64(&loop->ipc, rfid, rplug, en, del, lck, os, pos) == SE64_COOP_CIPC_OK) {
+                            ++loop->auth_refs_tx;
+                        }
+                    }
+                }
+                while (loop->pickup_req_count > 0u) {
+                    uint32_t rfid  = loop->pickup_req_ring[loop->pickup_req_head].ref_form_id;
+                    uint32_t rplug = loop->pickup_req_ring[loop->pickup_req_head].ref_plugin_index;
+                    loop->pickup_req_head = (loop->pickup_req_head + 1u) % 16u;
+                    --loop->pickup_req_count;
+
+                    float pos[3] = { 0.0f, 0.0f, 0.0f };
+                    if (se64_coop_active_apply_pickup_request64(
+                            &loop->active, c, &loop->last_wh_pose, rfid, pos) == SE64_COOP_ACT_OK) {
+                        se64_cloop_cell_ref_cache_update_(loop, rfid, 0u, 0u, 0u, 0u);
+                        if (se64_coop_cipc_send_ref_state64(&loop->ipc, rfid, rplug, 0u, 0u, 0u, 0u, pos) == SE64_COOP_CIPC_OK) {
+                            ++loop->auth_refs_tx;
+                        }
+                    }
+                }
 
                 se64_cloop_auth_npc_and_combat_tick_(loop, c, &loop->last_wh_pose, now_ns, now_us);
                 se64_cloop_auth_world_time_tick_(loop, c, now_ns);
+                se64_cloop_auth_quest_tick_(loop, c, now_ns);
+                se64_cloop_cell_refs_tick_(loop, c, &loop->last_wh_pose, now_ns);
             } else {
-                loop->hit_req_count = 0u;
-                /* Guest: apply authoritative HealthUpdates & Deaths. */
+                loop->hit_req_count    = 0u;
+                loop->act_req_count    = 0u;
+                loop->pickup_req_count = 0u;
+                loop->auth_quest_seeded = 0u;
+                /* Guest: apply authoritative HealthUpdates, Deaths & RefStates (loop-free). */
+                while (loop->ref_state_count > 0u) {
+                    uint32_t rfid = loop->ref_state_ring[loop->ref_state_head].ref_form_id;
+                    uint8_t  en   = loop->ref_state_ring[loop->ref_state_head].enabled;
+                    uint8_t  del  = loop->ref_state_ring[loop->ref_state_head].deleted;
+                    uint8_t  lck  = loop->ref_state_ring[loop->ref_state_head].lock_level;
+                    uint16_t os   = loop->ref_state_ring[loop->ref_state_head].open_state;
+                    loop->ref_state_head = (loop->ref_state_head + 1u) % 32u;
+                    --loop->ref_state_count;
+                    se64_cloop_cell_ref_cache_update_(loop, rfid, en, del, lck, os);
+                    (void)se64_coop_active_apply_ref_state64(&loop->active, c, &loop->last_wh_pose,
+                                                             rfid, en, del, lck, os);
+                }
                 while (loop->health_upd_count > 0u) {
                     uint32_t t_net = loop->health_upd_ring[loop->health_upd_head].target_net_id;
                     float    hp    = loop->health_upd_ring[loop->health_upd_head].health;
@@ -3425,6 +3815,7 @@ static inline int se64_coop_client_on_present64(Se64CoopClientLoop64 *loop,
                         );
                     }
                 }
+                se64_cloop_cell_refs_tick_(loop, c, &loop->last_wh_pose, now_ns);
             }
         }
         loop->hud.active_actors_enabled = loop->active.enabled;

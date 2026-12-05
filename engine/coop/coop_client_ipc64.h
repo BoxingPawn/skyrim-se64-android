@@ -107,10 +107,14 @@ enum Se64CoopCipcC2sKind64 {
     SE64_COOP_CIPC_C2S_HIT_REQUEST       = 0x14u,
     SE64_COOP_CIPC_C2S_HEALTH_UPDATE     = 0x15u,
     SE64_COOP_CIPC_C2S_DEATH             = 0x16u,
-    SE64_COOP_CIPC_C2S_WORLD_TIME        = 0x17u
+    SE64_COOP_CIPC_C2S_WORLD_TIME        = 0x17u,
+    SE64_COOP_CIPC_C2S_QUEST_STAGE       = 0x18u,
+    SE64_COOP_CIPC_C2S_REF_STATE         = 0x19u,
+    SE64_COOP_CIPC_C2S_ACTIVATE_REQUEST  = 0x1Au,
+    SE64_COOP_CIPC_C2S_PICKUP_REQUEST    = 0x1Bu
 };
 
-/* Sidecar -> Client frame kinds (0x81..0x97). */
+/* Sidecar -> Client frame kinds (0x81..0x9A). */
 enum Se64CoopCipcS2cKind64 {
     SE64_COOP_CIPC_S2C_WELCOME             = 0x81u,
     SE64_COOP_CIPC_S2C_REMOTE_PLAYER_STATE = 0x82u,
@@ -134,7 +138,10 @@ enum Se64CoopCipcS2cKind64 {
     SE64_COOP_CIPC_S2C_SPELL_CAST          = 0x94u,
     SE64_COOP_CIPC_S2C_HIT_REQUEST         = 0x95u,
     SE64_COOP_CIPC_S2C_HEALTH_UPDATE       = 0x96u,
-    SE64_COOP_CIPC_S2C_DEATH               = 0x97u
+    SE64_COOP_CIPC_S2C_DEATH               = 0x97u,
+    SE64_COOP_CIPC_S2C_REF_STATE           = 0x98u,
+    SE64_COOP_CIPC_S2C_ACTIVATE_REQUEST    = 0x99u,
+    SE64_COOP_CIPC_S2C_PICKUP_REQUEST      = 0x9Au
 };
 
 enum Se64CoopReviveAction64 {
@@ -452,6 +459,26 @@ typedef struct Se64CoopClientEvent64 {
             uint32_t killer_id;
             uint32_t tick;
         } death;
+        struct {
+            uint32_t ref_form_id;
+            uint32_t ref_plugin_index;
+            uint8_t  enabled;
+            uint8_t  deleted;
+            uint8_t  lock_level;
+            uint16_t open_state;
+            float    pos[3];
+        } ref_state;
+        struct {
+            uint32_t requester_player_id;
+            uint32_t ref_form_id;
+            uint32_t ref_plugin_index;
+            uint32_t kind;
+        } activate_request;
+        struct {
+            uint32_t requester_player_id;
+            uint32_t ref_form_id;
+            uint32_t ref_plugin_index;
+        } pickup_request;
     } u;
 } Se64CoopClientEvent64;
 
@@ -865,12 +892,12 @@ static inline void se64_coop_u0_to_interp_sample64(const Se64CoopU0PlayerState64
 
 static inline int se64_coop_cipc_is_s2c_kind64(uint8_t k) {
     return k >= (uint8_t)SE64_COOP_CIPC_S2C_WELCOME &&
-           k <= (uint8_t)SE64_COOP_CIPC_S2C_DEATH;
+           k <= (uint8_t)SE64_COOP_CIPC_S2C_PICKUP_REQUEST;
 }
 
 static inline int se64_coop_cipc_is_c2s_kind64(uint8_t k) {
     return k >= (uint8_t)SE64_COOP_CIPC_C2S_HELLO &&
-           k <= (uint8_t)SE64_COOP_CIPC_C2S_WORLD_TIME;
+           k <= (uint8_t)SE64_COOP_CIPC_C2S_PICKUP_REQUEST;
 }
 
 static inline int se64_coop_cipc_encode_hdr64(uint8_t hdr[SE64_COOP_CIPC_HDR_LEN],
@@ -1252,6 +1279,38 @@ static inline int se64_coop_cipc_decode_s2c_payload64(uint8_t kind,
         if ((rc = se64_cipc_rd_u32_(&r, &ev->u.death.target_net_id)) != 0) return rc;
         if ((rc = se64_cipc_rd_u32_(&r, &ev->u.death.killer_id)) != 0) return rc;
         if ((rc = se64_cipc_rd_u32_(&r, &ev->u.death.tick)) != 0) return rc;
+        break;
+
+    case SE64_COOP_CIPC_S2C_REF_STATE: {
+        uint8_t flags = 0u;
+        if ((rc = se64_cipc_rd_u32_(&r, &ev->u.ref_state.ref_form_id)) != 0) return rc;
+        if ((rc = se64_cipc_rd_u32_(&r, &ev->u.ref_state.ref_plugin_index)) != 0) return rc;
+        if ((rc = se64_cipc_rd_u8_(&r, &flags)) != 0) return rc;
+        if ((rc = se64_cipc_rd_u8_(&r, &ev->u.ref_state.lock_level)) != 0) return rc;
+        if ((rc = se64_cipc_rd_u16_(&r, &ev->u.ref_state.open_state)) != 0) return rc;
+        if ((rc = se64_cipc_rd_f32_(&r, &ev->u.ref_state.pos[0])) != 0) return rc;
+        if ((rc = se64_cipc_rd_f32_(&r, &ev->u.ref_state.pos[1])) != 0) return rc;
+        if ((rc = se64_cipc_rd_f32_(&r, &ev->u.ref_state.pos[2])) != 0) return rc;
+        if (!isfinite(ev->u.ref_state.pos[0]) || !isfinite(ev->u.ref_state.pos[1]) ||
+            !isfinite(ev->u.ref_state.pos[2])) {
+            return SE64_COOP_CIPC_ERR_BAD_FLOAT;
+        }
+        ev->u.ref_state.enabled = (flags & 1u) ? 1u : 0u;
+        ev->u.ref_state.deleted = (flags & 2u) ? 1u : 0u;
+        break;
+    }
+
+    case SE64_COOP_CIPC_S2C_ACTIVATE_REQUEST:
+        if ((rc = se64_cipc_rd_u32_(&r, &ev->u.activate_request.requester_player_id)) != 0) return rc;
+        if ((rc = se64_cipc_rd_u32_(&r, &ev->u.activate_request.ref_form_id)) != 0) return rc;
+        if ((rc = se64_cipc_rd_u32_(&r, &ev->u.activate_request.ref_plugin_index)) != 0) return rc;
+        if ((rc = se64_cipc_rd_u32_(&r, &ev->u.activate_request.kind)) != 0) return rc;
+        break;
+
+    case SE64_COOP_CIPC_S2C_PICKUP_REQUEST:
+        if ((rc = se64_cipc_rd_u32_(&r, &ev->u.pickup_request.requester_player_id)) != 0) return rc;
+        if ((rc = se64_cipc_rd_u32_(&r, &ev->u.pickup_request.ref_form_id)) != 0) return rc;
+        if ((rc = se64_cipc_rd_u32_(&r, &ev->u.pickup_request.ref_plugin_index)) != 0) return rc;
         break;
 
     default:
@@ -2215,6 +2274,82 @@ static inline int se64_coop_cipc_send_world_time64(Se64CoopClientIpc64 *c,
     se64_cipc_put_f32_(p +  8u, timescale);
     se64_cipc_put_le32_(p + 12u, weather_form_id);
     se64_coop_cipc_encode_hdr64(buf, 16u, (uint8_t)SE64_COOP_CIPC_C2S_WORLD_TIME);
+    return se64_cipc_queue_frame_(c, buf, sizeof(buf), 1);
+}
+
+/* 0x18 QuestStage (10 B fixed, authority -> durable delta broadcast quest stage advance). */
+static inline int se64_coop_cipc_send_quest_stage64(Se64CoopClientIpc64 *c,
+                                                    uint32_t quest_form_id,
+                                                    uint32_t quest_plugin_index,
+                                                    uint16_t stage) {
+    if (!c || quest_form_id == 0u) return SE64_COOP_CIPC_ERR_ARG;
+    if (!c->enabled) return SE64_COOP_CIPC_OK;
+    uint8_t buf[SE64_COOP_CIPC_HDR_LEN + 10u];
+    uint8_t *p = buf + SE64_COOP_CIPC_HDR_LEN;
+    se64_cipc_put_le32_(p + 0u, quest_form_id);
+    se64_cipc_put_le32_(p + 4u, quest_plugin_index);
+    se64_cipc_put_le16_(p + 8u, stage);
+    se64_coop_cipc_encode_hdr64(buf, 10u, (uint8_t)SE64_COOP_CIPC_C2S_QUEST_STAGE);
+    return se64_cipc_queue_frame_(c, buf, sizeof(buf), 1);
+}
+
+/* 0x19 RefState (24 B fixed, authority -> durable delta broadcast door/lock/pickup state). */
+static inline int se64_coop_cipc_send_ref_state64(Se64CoopClientIpc64 *c,
+                                                  uint32_t ref_form_id,
+                                                  uint32_t ref_plugin_index,
+                                                  uint8_t enabled,
+                                                  uint8_t deleted,
+                                                  uint8_t lock_level,
+                                                  uint16_t open_state,
+                                                  const float pos[3]) {
+    if (!c || ref_form_id == 0u) return SE64_COOP_CIPC_ERR_ARG;
+    float px = pos ? pos[0] : 0.0f;
+    float py = pos ? pos[1] : 0.0f;
+    float pz = pos ? pos[2] : 0.0f;
+    if (!isfinite(px) || !isfinite(py) || !isfinite(pz)) return SE64_COOP_CIPC_ERR_BAD_FLOAT;
+    if (!c->enabled) return SE64_COOP_CIPC_OK;
+    uint8_t buf[SE64_COOP_CIPC_HDR_LEN + 24u];
+    uint8_t *p = buf + SE64_COOP_CIPC_HDR_LEN;
+    uint8_t flags = (enabled ? 1u : 0u) | (deleted ? 2u : 0u);
+    se64_cipc_put_le32_(p +  0u, ref_form_id);
+    se64_cipc_put_le32_(p +  4u, ref_plugin_index);
+    p[8u] = flags;
+    p[9u] = lock_level;
+    se64_cipc_put_le16_(p + 10u, open_state);
+    se64_cipc_put_f32_(p + 12u, px);
+    se64_cipc_put_f32_(p + 16u, py);
+    se64_cipc_put_f32_(p + 20u, pz);
+    se64_coop_cipc_encode_hdr64(buf, 24u, (uint8_t)SE64_COOP_CIPC_C2S_REF_STATE);
+    return se64_cipc_queue_frame_(c, buf, sizeof(buf), 1);
+}
+
+/* 0x1A ActivateRequest (12 B fixed, guest -> authority door/lock/activator sync). */
+static inline int se64_coop_cipc_send_activate_request64(Se64CoopClientIpc64 *c,
+                                                         uint32_t ref_form_id,
+                                                         uint32_t ref_plugin_index,
+                                                         uint32_t kind) {
+    if (!c || ref_form_id == 0u) return SE64_COOP_CIPC_ERR_ARG;
+    if (!c->enabled) return SE64_COOP_CIPC_OK;
+    uint8_t buf[SE64_COOP_CIPC_HDR_LEN + 12u];
+    uint8_t *p = buf + SE64_COOP_CIPC_HDR_LEN;
+    se64_cipc_put_le32_(p + 0u, ref_form_id);
+    se64_cipc_put_le32_(p + 4u, ref_plugin_index);
+    se64_cipc_put_le32_(p + 8u, kind);
+    se64_coop_cipc_encode_hdr64(buf, 12u, (uint8_t)SE64_COOP_CIPC_C2S_ACTIVATE_REQUEST);
+    return se64_cipc_queue_frame_(c, buf, sizeof(buf), 1);
+}
+
+/* 0x1B PickupRequest (8 B fixed, guest -> authority world-item pickup sync). */
+static inline int se64_coop_cipc_send_pickup_request64(Se64CoopClientIpc64 *c,
+                                                       uint32_t ref_form_id,
+                                                       uint32_t ref_plugin_index) {
+    if (!c || ref_form_id == 0u) return SE64_COOP_CIPC_ERR_ARG;
+    if (!c->enabled) return SE64_COOP_CIPC_OK;
+    uint8_t buf[SE64_COOP_CIPC_HDR_LEN + 8u];
+    uint8_t *p = buf + SE64_COOP_CIPC_HDR_LEN;
+    se64_cipc_put_le32_(p + 0u, ref_form_id);
+    se64_cipc_put_le32_(p + 4u, ref_plugin_index);
+    se64_coop_cipc_encode_hdr64(buf, 8u, (uint8_t)SE64_COOP_CIPC_C2S_PICKUP_REQUEST);
     return se64_cipc_queue_frame_(c, buf, sizeof(buf), 1);
 }
 

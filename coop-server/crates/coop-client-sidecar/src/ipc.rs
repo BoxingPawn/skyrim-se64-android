@@ -86,6 +86,10 @@ pub enum C2sKind {
     HealthUpdate = 0x15,
     Death = 0x16,
     WorldTime = 0x17,
+    QuestStage = 0x18,
+    RefState = 0x19,
+    ActivateRequest = 0x1a,
+    PickupRequest = 0x1b,
 }
 
 impl C2sKind {
@@ -114,6 +118,10 @@ impl C2sKind {
             0x15 => Self::HealthUpdate,
             0x16 => Self::Death,
             0x17 => Self::WorldTime,
+            0x18 => Self::QuestStage,
+            0x19 => Self::RefState,
+            0x1a => Self::ActivateRequest,
+            0x1b => Self::PickupRequest,
             _ => return Err(IpcError::UnknownKind(v)),
         })
     }
@@ -145,6 +153,9 @@ pub enum S2cKind {
     HitRequest = 0x95,
     HealthUpdate = 0x96,
     Death = 0x97,
+    RefState = 0x98,
+    ActivateRequest = 0x99,
+    PickupRequest = 0x9a,
 }
 
 impl S2cKind {
@@ -173,6 +184,9 @@ impl S2cKind {
             0x95 => Self::HitRequest,
             0x96 => Self::HealthUpdate,
             0x97 => Self::Death,
+            0x98 => Self::RefState,
+            0x99 => Self::ActivateRequest,
+            0x9a => Self::PickupRequest,
             _ => return Err(IpcError::UnknownKind(v)),
         })
     }
@@ -463,9 +477,32 @@ pub enum ClientMsg {
         timescale: f32,
         weather_form_id: u32,
     },
+    QuestStage {
+        quest_form_id: u32,
+        quest_plugin_index: u32,
+        stage: u16,
+    },
+    RefState {
+        ref_form_id: u32,
+        ref_plugin_index: u32,
+        enabled: bool,
+        deleted: bool,
+        lock_level: u8,
+        open_state: u16,
+        pos: [f32; 3],
+    },
+    ActivateRequest {
+        ref_form_id: u32,
+        ref_plugin_index: u32,
+        kind: u32,
+    },
+    PickupRequest {
+        ref_form_id: u32,
+        ref_plugin_index: u32,
+    },
 }
 
-/// Sidecar -> Client IPC frames (`0x81..=0x97`).
+/// Sidecar -> Client IPC frames (`0x81..=0x9A`).
 #[derive(Clone, Debug, PartialEq)]
 pub enum SidecarMsg {
     Welcome {
@@ -644,6 +681,26 @@ pub enum SidecarMsg {
         killer_id: u32,
         tick: u32,
     },
+    RefState {
+        ref_form_id: u32,
+        ref_plugin_index: u32,
+        enabled: bool,
+        deleted: bool,
+        lock_level: u8,
+        open_state: u16,
+        pos: [f32; 3],
+    },
+    ActivateRequest {
+        requester_player_id: u32,
+        ref_form_id: u32,
+        ref_plugin_index: u32,
+        kind: u32,
+    },
+    PickupRequest {
+        requester_player_id: u32,
+        ref_form_id: u32,
+        ref_plugin_index: u32,
+    },
 }
 
 // --------------------------------------------------------------------------- low-level helpers
@@ -777,6 +834,10 @@ impl ClientMsg {
             ClientMsg::HealthUpdate { .. } => C2sKind::HealthUpdate,
             ClientMsg::Death { .. } => C2sKind::Death,
             ClientMsg::WorldTime { .. } => C2sKind::WorldTime,
+            ClientMsg::QuestStage { .. } => C2sKind::QuestStage,
+            ClientMsg::RefState { .. } => C2sKind::RefState,
+            ClientMsg::ActivateRequest { .. } => C2sKind::ActivateRequest,
+            ClientMsg::PickupRequest { .. } => C2sKind::PickupRequest,
         }
     }
 
@@ -1181,6 +1242,53 @@ impl ClientMsg {
                 out.extend_from_slice(&days_passed.to_le_bytes());
                 out.extend_from_slice(&timescale.to_le_bytes());
                 out.extend_from_slice(&weather_form_id.to_le_bytes());
+            }
+            ClientMsg::QuestStage {
+                quest_form_id,
+                quest_plugin_index,
+                stage,
+            } => {
+                out.extend_from_slice(&quest_form_id.to_le_bytes());
+                out.extend_from_slice(&quest_plugin_index.to_le_bytes());
+                out.extend_from_slice(&stage.to_le_bytes());
+            }
+            ClientMsg::RefState {
+                ref_form_id,
+                ref_plugin_index,
+                enabled,
+                deleted,
+                lock_level,
+                open_state,
+                pos,
+            } => {
+                if !pos.iter().all(|v| v.is_finite() && v.abs() <= CIPC_MAX_COORD) {
+                    return Err(IpcError::BadFloat);
+                }
+                let flags = u8::from(*enabled) | (u8::from(*deleted) << 1);
+                out.extend_from_slice(&ref_form_id.to_le_bytes());
+                out.extend_from_slice(&ref_plugin_index.to_le_bytes());
+                out.push(flags);
+                out.push(*lock_level);
+                out.extend_from_slice(&open_state.to_le_bytes());
+                for v in pos {
+                    out.extend_from_slice(&v.to_le_bytes());
+                }
+            }
+            ClientMsg::ActivateRequest {
+                ref_form_id,
+                ref_plugin_index,
+                kind,
+            } => {
+                out.extend_from_slice(&ref_form_id.to_le_bytes());
+                out.extend_from_slice(&ref_plugin_index.to_le_bytes());
+                out.extend_from_slice(&kind.to_le_bytes());
+            }
+            ClientMsg::PickupRequest {
+                ref_form_id,
+                ref_plugin_index,
+            } => {
+                out.extend_from_slice(&ref_form_id.to_le_bytes());
+                out.extend_from_slice(&ref_plugin_index.to_le_bytes());
             }
         }
         if out.len() > CIPC_MAX_PAYLOAD {
@@ -1600,6 +1708,54 @@ impl ClientMsg {
                     weather_form_id,
                 }
             }
+            C2sKind::QuestStage => {
+                let quest_form_id = r.u32()?;
+                let quest_plugin_index = r.u32()?;
+                let stage = r.u16()?;
+                ClientMsg::QuestStage {
+                    quest_form_id,
+                    quest_plugin_index,
+                    stage,
+                }
+            }
+            C2sKind::RefState => {
+                let ref_form_id = r.u32()?;
+                let ref_plugin_index = r.u32()?;
+                let flags = r.u8()?;
+                let lock_level = r.u8()?;
+                let open_state = r.u16()?;
+                let pos = [r.f32()?, r.f32()?, r.f32()?];
+                if !pos.iter().all(|v| v.is_finite() && v.abs() <= CIPC_MAX_COORD) {
+                    return Err(IpcError::BadFloat);
+                }
+                ClientMsg::RefState {
+                    ref_form_id,
+                    ref_plugin_index,
+                    enabled: (flags & 1) != 0,
+                    deleted: (flags & 2) != 0,
+                    lock_level,
+                    open_state,
+                    pos,
+                }
+            }
+            C2sKind::ActivateRequest => {
+                let ref_form_id = r.u32()?;
+                let ref_plugin_index = r.u32()?;
+                let kind = r.u32()?;
+                ClientMsg::ActivateRequest {
+                    ref_form_id,
+                    ref_plugin_index,
+                    kind,
+                }
+            }
+            C2sKind::PickupRequest => {
+                let ref_form_id = r.u32()?;
+                let ref_plugin_index = r.u32()?;
+                ClientMsg::PickupRequest {
+                    ref_form_id,
+                    ref_plugin_index,
+                }
+            }
         };
         r.finish()?;
         Ok(msg)
@@ -1634,6 +1790,9 @@ impl SidecarMsg {
             SidecarMsg::HitRequest { .. } => S2cKind::HitRequest,
             SidecarMsg::HealthUpdate { .. } => S2cKind::HealthUpdate,
             SidecarMsg::Death { .. } => S2cKind::Death,
+            SidecarMsg::RefState { .. } => S2cKind::RefState,
+            SidecarMsg::ActivateRequest { .. } => S2cKind::ActivateRequest,
+            SidecarMsg::PickupRequest { .. } => S2cKind::PickupRequest,
         }
     }
 
@@ -2044,6 +2203,45 @@ impl SidecarMsg {
                 out.extend_from_slice(&target_net_id.to_le_bytes());
                 out.extend_from_slice(&killer_id.to_le_bytes());
                 out.extend_from_slice(&tick.to_le_bytes());
+            }
+            SidecarMsg::RefState {
+                ref_form_id,
+                ref_plugin_index,
+                enabled,
+                deleted,
+                lock_level,
+                open_state,
+                pos,
+            } => {
+                let flags = u8::from(*enabled) | (u8::from(*deleted) << 1);
+                out.extend_from_slice(&ref_form_id.to_le_bytes());
+                out.extend_from_slice(&ref_plugin_index.to_le_bytes());
+                out.push(flags);
+                out.push(*lock_level);
+                out.extend_from_slice(&open_state.to_le_bytes());
+                for &v in pos {
+                    out.extend_from_slice(&clamp_coord(v).to_le_bytes());
+                }
+            }
+            SidecarMsg::ActivateRequest {
+                requester_player_id,
+                ref_form_id,
+                ref_plugin_index,
+                kind,
+            } => {
+                out.extend_from_slice(&requester_player_id.to_le_bytes());
+                out.extend_from_slice(&ref_form_id.to_le_bytes());
+                out.extend_from_slice(&ref_plugin_index.to_le_bytes());
+                out.extend_from_slice(&kind.to_le_bytes());
+            }
+            SidecarMsg::PickupRequest {
+                requester_player_id,
+                ref_form_id,
+                ref_plugin_index,
+            } => {
+                out.extend_from_slice(&requester_player_id.to_le_bytes());
+                out.extend_from_slice(&ref_form_id.to_le_bytes());
+                out.extend_from_slice(&ref_plugin_index.to_le_bytes());
             }
         }
         if out.len() > CIPC_MAX_PAYLOAD {
@@ -2462,6 +2660,48 @@ impl SidecarMsg {
                     target_net_id,
                     killer_id,
                     tick,
+                }
+            }
+            S2cKind::RefState => {
+                let ref_form_id = r.u32()?;
+                let ref_plugin_index = r.u32()?;
+                let flags = r.u8()?;
+                let lock_level = r.u8()?;
+                let open_state = r.u16()?;
+                let pos = [r.f32()?, r.f32()?, r.f32()?];
+                if !pos.iter().all(|v| v.is_finite() && v.abs() <= CIPC_MAX_COORD) {
+                    return Err(IpcError::BadFloat);
+                }
+                SidecarMsg::RefState {
+                    ref_form_id,
+                    ref_plugin_index,
+                    enabled: (flags & 1) != 0,
+                    deleted: (flags & 2) != 0,
+                    lock_level,
+                    open_state,
+                    pos,
+                }
+            }
+            S2cKind::ActivateRequest => {
+                let requester_player_id = r.u32()?;
+                let ref_form_id = r.u32()?;
+                let ref_plugin_index = r.u32()?;
+                let kind = r.u32()?;
+                SidecarMsg::ActivateRequest {
+                    requester_player_id,
+                    ref_form_id,
+                    ref_plugin_index,
+                    kind,
+                }
+            }
+            S2cKind::PickupRequest => {
+                let requester_player_id = r.u32()?;
+                let ref_form_id = r.u32()?;
+                let ref_plugin_index = r.u32()?;
+                SidecarMsg::PickupRequest {
+                    requester_player_id,
+                    ref_form_id,
+                    ref_plugin_index,
                 }
             }
         };

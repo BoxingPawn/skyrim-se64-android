@@ -91,6 +91,13 @@ enum Se64CoopLifeState64 {
 #define SE64_COOP_OFF_CHARCTRL_STEP_DT     0x088u /* bhkCharacterController::stepInfo.deltaTime (float) */
 #define SE64_COOP_VT_OFF_ANIM_NOTIFY       0x008u /* IAnimationGraphManagerHolder(+0x38)::NotifyAnimationGraph */
 
+/* TESDataHandler & TESObjectCELL verified array/set offsets (GOG 1.6.1179.0) */
+#define SE64_COOP_OFF_DH_QUEST_ARRAY       0x0748u /* TESDataHandler::formArrays[0x4D] (BSTArray<TESQuest*>) */
+#define SE64_COOP_OFF_CELL_REFS_CAP        0x0094u /* TESObjectCELL::references (+0x90) BSTSet::capacity */
+#define SE64_COOP_OFF_CELL_REFS_DATA       0x00b0u /* TESObjectCELL::references (+0x90) BSTSet::entries (16B/slot) */
+#define SE64_COOP_OFF_REFRLOCK_LEVEL       0x0000u /* REFR_LOCK::baseLevel (int8_t) */
+#define SE64_COOP_OFF_REFRLOCK_FLAGS       0x0010u /* REFR_LOCK::flags (uint8_t; bit 0 = kLocked) */
+
 /* ==============================================================================================
  * 3. Verified Original-Engine Callable Entry Points (GOG 1.6.1179.0 RVAs & VAs)
  * ============================================================================================== */
@@ -166,6 +173,11 @@ enum Se64CoopLifeState64 {
 #define SE64_COOP_RVA_FN_UNEQUIP_OBJECT             UINT32_C(0x006cc240) /* bool (EquipMgr*, Actor*, Obj*, Extra*, u32 cnt, Slot*, bool q, bool force, bool snd, bool apply, Slot* repl) */
 #define SE64_COOP_RVA_PAP_QUEST_SET_STAGE           UINT32_C(0x00a48aa0)
 #define SE64_COOP_RVA_FN_QUEST_SET_STAGE            UINT32_C(0x003c9e40) /* bool (TESQuest*, uint16_t stage) */
+#define SE64_COOP_RVA_FN_REFR_GET_OPEN_STATE        UINT32_C(0x001d4880) /* u32 (TESObjectREFR*) */
+#define SE64_COOP_RVA_PAP_REFR_SET_OPEN             UINT32_C(0x00a323f0) /* void (0, 0, TESObjectREFR*, bool open) */
+#define SE64_COOP_RVA_FN_REFR_GET_LOCK              UINT32_C(0x002fab90) /* REFR_LOCK* (TESObjectREFR*) */
+#define SE64_COOP_RVA_PAP_REFR_LOCK                 UINT32_C(0x00a2f3a0) /* void (0, 0, TESObjectREFR*, bool lock, bool asOwner) */
+#define SE64_COOP_RVA_FN_REFR_ACTIVATE              UINT32_C(0x002eaa50) /* bool (REFR*, REFR* act, 0, 0, 1, bool defaultOnly) */
 
 /* 3.4 Bonus: Animation Graph & SaveLoadManager */
 #define SE64_COOP_RVA_PAP_DEBUG_SEND_ANIM_EVENT     UINT32_C(0x00a08ec0)
@@ -260,6 +272,11 @@ static const Se64WhCodePin64 SE64_COOP_HOOK_PINS64[] = {
     { UINT64_C(0x1406cc240), 128u, "bd5195744916d5a675579704cb931d59e56947e9d2a6c662e2a5bbb4dc2632ea", "ActorEquipManager_UnequipObject_prolog" },
     { UINT64_C(0x140a48aa0), 128u, "bbc4a802eb3f9e2c6af666046eac46ef8c5f47f29738f86899f1247639713ac6", "Papyrus_Quest_SetCurrentStageID_prolog" },
     { UINT64_C(0x1403c9e40),  79u, "a97d18ceb2fd8d01bfd682d5b44b508278fcd3646c3bd938a99739fece6fd3ee", "TESQuest_SetStage" },
+    { UINT64_C(0x1401d4880),  32u, "81a0403d9262c8f8a23865e054448715267e551bcc05e62649278d1ba9b85564", "TESObjectREFR_GetOpenState_prolog" },
+    { UINT64_C(0x140a323f0),  32u, "a86e59bdd315ea6b6520320108a783c233daf19d0be28421368be1b6d7296f97", "Papyrus_REFR_SetOpen_prolog" },
+    { UINT64_C(0x1402fab90),  32u, "3546e053aa6d6c2907ca87703688e35f329c13c53985f625953184ca38b2170c", "TESObjectREFR_GetLock_prolog" },
+    { UINT64_C(0x140a2f3a0),  32u, "e075c0b1bd8d73e114ec54710412d1ce9851cbebdc61784c51f81bd9fe179875", "Papyrus_REFR_Lock_prolog" },
+    { UINT64_C(0x1402eaa50),  32u, "658f5df4fee51bc58bb00f1fb2910421068df1425366fb9447324a41e540d9ef", "TESObjectREFR_ActivateRef_prolog" },
 
     /* 4. Bonus: Singletons, Animation Graph & SaveLoadManager (12 pins) */
     { UINT64_C(0x140a0e680),   8u, "827b20d7a13f1329472c0d09b0bec6c469d4a66ee751e4a5139eba1e1bb01454", "Papyrus_Game_GetPlayer" },
@@ -340,6 +357,11 @@ static const Se64CoopCallDesc64 SE64_COOP_CALL_DESCS64[] = {
     { SE64_COOP_VA(SE64_COOP_RVA_FN_EQUIP_OBJECT),          10u, 0x0u, 0u, SE64_COOP_CAT_PUPPET_SYNC,   "ActorEquipManager::EquipObject",   "void(RCX=Mgr*, RDX=Actor*, R8=Obj*, R9=Extra*, +20=cnt, +28=Slot*, +30=q, +38=force, +40=snd, +48=now)" },
     { SE64_COOP_VA(SE64_COOP_RVA_FN_UNEQUIP_OBJECT),        11u, 0x0u, 1u, SE64_COOP_CAT_PUPPET_SYNC,   "ActorEquipManager::UnequipObject", "bool(RCX=Mgr*, RDX=Actor*, R8=Obj*, R9=Extra*, +20=cnt, +28=Slot*, +30=q, +38=force, +40=snd, +48=now, +50=repl)" },
     { SE64_COOP_VA(SE64_COOP_RVA_FN_QUEST_SET_STAGE),        2u, 0x0u, 1u, SE64_COOP_CAT_PUPPET_SYNC,   "TESQuest::SetStage",               "bool AL(RCX=TESQuest*, DX=uint16_t stage)" },
+    { SE64_COOP_VA(SE64_COOP_RVA_FN_REFR_GET_OPEN_STATE),    1u, 0x0u, 1u, SE64_COOP_CAT_PUPPET_SYNC,   "TESObjectREFR::GetOpenState",      "u32 EAX(RCX=REFR*)" },
+    { SE64_COOP_VA(SE64_COOP_RVA_PAP_REFR_SET_OPEN),         4u, 0x0u, 0u, SE64_COOP_CAT_PUPPET_SYNC,   "Papyrus::REFR::SetOpen",           "void(RCX=0, RDX=0, R8=REFR*, R9B=bool open)" },
+    { SE64_COOP_VA(SE64_COOP_RVA_FN_REFR_GET_LOCK),          1u, 0x0u, 1u, SE64_COOP_CAT_PUPPET_SYNC,   "TESObjectREFR::GetLock",           "REFR_LOCK* RAX(RCX=REFR*)" },
+    { SE64_COOP_VA(SE64_COOP_RVA_PAP_REFR_LOCK),             5u, 0x0u, 0u, SE64_COOP_CAT_PUPPET_SYNC,   "Papyrus::REFR::Lock",              "void(RCX=0, RDX=0, R8=REFR*, R9B=bool lock, +20=bool asOwner)" },
+    { SE64_COOP_VA(SE64_COOP_RVA_FN_REFR_ACTIVATE),          6u, 0x0u, 1u, SE64_COOP_CAT_PUPPET_SYNC,   "TESObjectREFR::ActivateRef",       "bool AL(RCX=REFR*, RDX=act*, R8=0, R9=0, +20=1, +28=defaultOnly)" },
     { SE64_COOP_VA(SE64_COOP_RVA_FN_NOTIFY_ANIM_GRAPH),      2u, 0x0u, 1u, SE64_COOP_CAT_ANIM_SAVELOAD, "IAnimGraphMgrHolder::NotifyGraph", "bool AL(RCX=REFR+0x38, RDX=const BSFixedString*)" },
     { SE64_COOP_VA(SE64_COOP_RVA_FN_SET_GRAPH_VAR_FLOAT),    3u, 0x4u, 1u, SE64_COOP_CAT_ANIM_SAVELOAD, "IAnimGraphMgrHolder::SetVarFloat", "bool AL(RCX=REFR+0x38, RDX=const BSFixedString*, XMM2=float)" },
     { SE64_COOP_VA(SE64_COOP_RVA_FN_SET_GRAPH_VAR_INT),      3u, 0x0u, 1u, SE64_COOP_CAT_ANIM_SAVELOAD, "IAnimGraphMgrHolder::SetVarInt",   "bool AL(RCX=REFR+0x38, RDX=const BSFixedString*, R8D=int32_t)" },
@@ -1258,6 +1280,100 @@ static inline int se64_coop_call_unequip_object(
     call.iargs[8]  = play_sounds ? 1u : 0u;
     call.iargs[9]  = 0u; /* applyNow */
     call.iargs[10] = 0u; /* slotToReplace */
+    return se64_coop_guest_call64(c, &call, NULL);
+}
+
+/* TESObjectREFR::GetOpenState (0x1401d4880): returns 0=none, 1=open, 2=opening, 3=closed, 4=closing. */
+static inline int se64_coop_call_get_open_state(
+    SeCpu *c, uint64_t refr_va, uint32_t *state_out
+) {
+    if (!c || !refr_va || !state_out) return SE64_WH_ERR_ARG;
+    *state_out = 0u;
+    Se64CoopWin64Call64 call;
+    memset(&call, 0, sizeof(call));
+    call.va        = SE64_COOP_VA(SE64_COOP_RVA_FN_REFR_GET_OPEN_STATE);
+    call.arg_count = 1u;
+    call.iargs[0]  = refr_va;
+    uint64_t rax = 0u;
+    int rc = se64_coop_guest_call64(c, &call, &rax);
+    if (rc != SE64_WH_OK) return rc;
+    *state_out = (uint32_t)(rax & 0xffffffffu);
+    return SE64_WH_OK;
+}
+
+/* Papyrus_REFR_SetOpen (0x140a323f0): VM-independent door/activator open/close + animation. */
+static inline int se64_coop_call_set_open(SeCpu *c, uint64_t refr_va, int open) {
+    if (!c || !refr_va) return SE64_WH_ERR_ARG;
+    Se64CoopWin64Call64 call;
+    memset(&call, 0, sizeof(call));
+    call.va        = SE64_COOP_VA(SE64_COOP_RVA_PAP_REFR_SET_OPEN);
+    call.arg_count = 4u;
+    call.iargs[0]  = 0u;
+    call.iargs[1]  = 0u;
+    call.iargs[2]  = refr_va;
+    call.iargs[3]  = open ? 1u : 0u;
+    return se64_coop_guest_call64(c, &call, NULL);
+}
+
+/* TESObjectREFR::GetLock (0x1402fab90): reads REFR_LOCK* -> locked bit (+0x10 & 1) & baseLevel (+0x00). */
+static inline int se64_coop_call_get_lock(
+    SeCpu *c, uint64_t refr_va, uint8_t *locked_out, uint8_t *level_out
+) {
+    if (!c || !refr_va) return SE64_WH_ERR_ARG;
+    if (locked_out) *locked_out = 0u;
+    if (level_out)  *level_out  = 0u;
+    Se64CoopWin64Call64 call;
+    memset(&call, 0, sizeof(call));
+    call.va        = SE64_COOP_VA(SE64_COOP_RVA_FN_REFR_GET_LOCK);
+    call.arg_count = 1u;
+    call.iargs[0]  = refr_va;
+    uint64_t lock_va = 0u;
+    int rc = se64_coop_guest_call64(c, &call, &lock_va);
+    if (rc != SE64_WH_OK) return rc;
+    if (!lock_va) return SE64_WH_OK;
+    uint8_t flags = 0u, raw_lvl = 0u;
+    if (!se64_wh_try_load_u8(c, lock_va + SE64_COOP_OFF_REFRLOCK_FLAGS, &flags) ||
+        !se64_wh_try_load_u8(c, lock_va + SE64_COOP_OFF_REFRLOCK_LEVEL, &raw_lvl)) {
+        return SE64_WH_ERR_MEMORY;
+    }
+    uint8_t is_locked = (flags & 1u) ? 1u : 0u;
+    int8_t signed_lvl = (int8_t)raw_lvl;
+    uint8_t lvl = is_locked ? ((signed_lvl > 0) ? (uint8_t)signed_lvl : 1u) : 0u;
+    if (locked_out) *locked_out = is_locked;
+    if (level_out)  *level_out  = lvl;
+    return SE64_WH_OK;
+}
+
+/* Papyrus_REFR_Lock (0x140a2f3a0): VM-independent lock/unlock + change flag. */
+static inline int se64_coop_call_set_lock(SeCpu *c, uint64_t refr_va, int lock) {
+    if (!c || !refr_va) return SE64_WH_ERR_ARG;
+    Se64CoopWin64Call64 call;
+    memset(&call, 0, sizeof(call));
+    call.va        = SE64_COOP_VA(SE64_COOP_RVA_PAP_REFR_LOCK);
+    call.arg_count = 5u;
+    call.iargs[0]  = 0u;
+    call.iargs[1]  = 0u;
+    call.iargs[2]  = refr_va;
+    call.iargs[3]  = lock ? 1u : 0u;
+    call.iargs[4]  = 0u; /* asOwner = false */
+    return se64_coop_guest_call64(c, &call, NULL);
+}
+
+/* TESObjectREFR::ActivateRef (0x1402eaa50): triggers activator/lever/door default activation. */
+static inline int se64_coop_call_activate_ref(
+    SeCpu *c, uint64_t refr_va, uint64_t activator_va, int default_only
+) {
+    if (!c || !refr_va || !activator_va) return SE64_WH_ERR_ARG;
+    Se64CoopWin64Call64 call;
+    memset(&call, 0, sizeof(call));
+    call.va        = SE64_COOP_VA(SE64_COOP_RVA_FN_REFR_ACTIVATE);
+    call.arg_count = 6u;
+    call.iargs[0]  = refr_va;
+    call.iargs[1]  = activator_va;
+    call.iargs[2]  = 0u;
+    call.iargs[3]  = 0u;
+    call.iargs[4]  = 1u; /* count = 1 */
+    call.iargs[5]  = default_only ? 1u : 0u;
     return se64_coop_guest_call64(c, &call, NULL);
 }
 

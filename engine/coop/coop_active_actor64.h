@@ -206,6 +206,9 @@ typedef struct Se64CoopActiveStats64 {
     uint64_t world_time_applies;
     uint64_t quest_stages_applied;
     uint64_t quest_stages_deduped;
+    uint64_t ref_states_applied;
+    uint64_t activates_applied;
+    uint64_t pickups_applied;
     uint64_t call_errors;
 } Se64CoopActiveStats64;
 
@@ -1702,6 +1705,294 @@ static inline int se64_coop_active_apply_quest_stage64(Se64CoopActiveWorld64 *ac
     }
     se64_act_quest_dedup_record_(act, quest_form_id, target_stage);
     ++act->stats.quest_stages_applied;
+    return SE64_COOP_ACT_OK;
+}
+
+/* ==============================================================================================
+ * 9b. Shared World-Object Sync: Doors, Locks, Activators & World Pickups
+ * ============================================================================================== */
+
+/* Skyrim SE base-form FormTypes eligible for world-ref sync (never ACHR/NPCs/statics). */
+static inline int se64_act_is_pickupable_base_type_(uint8_t bt) {
+    switch (bt) {
+    case 0x1au: /* ARMO */
+    case 0x1bu: /* BOOK */
+    case 0x1eu: /* INGR */
+    case 0x20u: /* MISC */
+    case 0x29u: /* WEAP */
+    case 0x2au: /* AMMO */
+    case 0x2du: /* KEYM */
+    case 0x2eu: /* ALCH */
+    case 0x34u: /* SLGM */
+        return 1;
+    default:
+        return 0;
+    }
+}
+
+static inline int se64_act_is_syncable_ref_base_type_(uint8_t bt) {
+    if (bt == 0x1du /* DOOR */ || bt == 0x18u /* ACTI */ || bt == 0x1cu /* CONT */) return 1;
+    return se64_act_is_pickupable_base_type_(bt);
+}
+
+/* Safely validate a non-actor TESObjectREFR (FormType == 0x3d) and read its base FormType. */
+static inline int se64_act_validate_world_refr_(
+    SeCpu *c, uint64_t refr_va, uint8_t *base_type_out
+) {
+    if (!c || c->error != SE_OK || !refr_va) return SE64_WH_ERR_ARG;
+    uint8_t ftype = 0u;
+    if (!se64_wh_try_load_u8(c, refr_va + SE64_WH_OFF_FORM_TYPE, &ftype)) {
+        return SE64_WH_ERR_MEMORY;
+    }
+    if (ftype != SE64_WH_FORMTYPE_REFR) return SE64_WH_ERR_BAD_TYPE;
+    uint64_t base_va = 0u;
+    uint8_t  btype   = 0u;
+    if (!se64_wh_try_load_u64(c, refr_va + SE64_WH_OFF_REFR_BASE_FORM, &base_va) || !base_va ||
+        !se64_wh_try_load_u8(c, base_va + SE64_WH_OFF_FORM_TYPE, &btype)) {
+        return SE64_WH_ERR_MEMORY;
+    }
+    if (base_type_out) *base_type_out = btype;
+    return SE64_WH_OK;
+}
+
+/* Read live enabled/deleted/lock_level/open_state/pos of a validated world TESObjectREFR. */
+static inline int se64_coop_active_read_ref_state64(
+    SeCpu *c,
+    uint64_t refr_va,
+    uint8_t base_type,
+    uint8_t *enabled_out,
+    uint8_t *deleted_out,
+    uint8_t *lock_level_out,
+    uint16_t *open_state_out,
+    float pos_out[3]
+) {
+    if (!c || !refr_va) return SE64_WH_ERR_ARG;
+    uint32_t fflags = 0u;
+    float p[3] = { 0.0f, 0.0f, 0.0f };
+    if (!se64_wh_try_load_u32(c, refr_va + SE64_WH_OFF_FORM_FLAGS, &fflags) ||
+        !se64_wh_try_load_f32(c, refr_va + SE64_WH_OFF_REFR_POSITION + 0u, &p[0]) ||
+        !se64_wh_try_load_f32(c, refr_va + SE64_WH_OFF_REFR_POSITION + 4u, &p[1]) ||
+        !se64_wh_try_load_f32(c, refr_va + SE64_WH_OFF_REFR_POSITION + 8u, &p[2])) {
+        return SE64_WH_ERR_MEMORY;
+    }
+    uint8_t deleted = (fflags & SE64_COOP_FORMFLAG_DELETED) ? 1u : 0u;
+    uint8_t enabled = ((fflags & SE64_COOP_FORMFLAG_DISABLED) == 0u && !deleted) ? 1u : 0u;
+    uint8_t lock_lvl = 0u;
+    uint16_t os16 = 0u;
+
+    if (c->dispatch && enabled && !deleted) {
+        if (base_type == 0x1du /* DOOR */ || base_type == 0x1cu /* CONT */) {
+            uint8_t is_lck = 0u, lvl = 0u;
+            if (se64_coop_call_get_lock(c, refr_va, &is_lck, &lvl) == SE64_WH_OK) {
+                lock_lvl = is_lck ? (lvl ? lvl : 1u) : 0u;
+            }
+        }
+        if (base_type == 0x1du /* DOOR */ || base_type == 0x18u /* ACTI */) {
+            uint32_t os = 0u;
+            if (se64_coop_call_get_open_state(c, refr_va, &os) == SE64_WH_OK && os <= 4u) {
+                os16 = (uint16_t)os;
+            }
+        }
+    }
+
+    if (enabled_out)    *enabled_out    = enabled;
+    if (deleted_out)    *deleted_out    = deleted;
+    if (lock_level_out) *lock_level_out = lock_lvl;
+    if (open_state_out) *open_state_out = os16;
+    if (pos_out) {
+        pos_out[0] = isfinite(p[0]) ? p[0] : 0.0f;
+        pos_out[1] = isfinite(p[1]) ? p[1] : 0.0f;
+        pos_out[2] = isfinite(p[2]) ? p[2] : 0.0f;
+    }
+    return SE64_WH_OK;
+}
+
+/* Guest/Peer: apply authoritative RefState (enabled/disabled, lock, door/activator open state). */
+static inline int se64_coop_active_apply_ref_state64(
+    Se64CoopActiveWorld64 *act,
+    SeCpu *c,
+    const Se64WhPlayerPose64 *local_pose,
+    uint32_t ref_form_id,
+    uint8_t enabled,
+    uint8_t deleted,
+    uint8_t lock_level,
+    uint16_t open_state
+) {
+    (void)local_pose;
+    if (!act || !c || ref_form_id == 0u || ref_form_id == UINT32_C(0x00000014)) {
+        return SE64_COOP_ACT_ERR_ARG;
+    }
+    if (!act->enabled) return SE64_COOP_ACT_ERR_DISABLED;
+    if (!c->dispatch) return SE64_COOP_ACT_ERR_NO_DISPATCH;
+    int prc = se64_coop_active_verify_pins64(act, c);
+    if (prc != SE64_COOP_ACT_OK) return prc;
+
+    uint64_t refr_va = 0u;
+    if (se64_wh_lookup_form64(c, ref_form_id, &refr_va) != SE64_WH_OK || !refr_va) {
+        return SE64_COOP_ACT_ERR_BAD_STATE;
+    }
+    uint8_t base_type = 0u;
+    if (se64_act_validate_world_refr_(c, refr_va, &base_type) != SE64_WH_OK ||
+        !se64_act_is_syncable_ref_base_type_(base_type)) {
+        return SE64_COOP_ACT_ERR_BAD_STATE;
+    }
+
+    uint32_t fflags = 0u;
+    if (!se64_wh_try_load_u32(c, refr_va + SE64_WH_OFF_FORM_FLAGS, &fflags)) {
+        return SE64_COOP_ACT_ERR_BAD_STATE;
+    }
+    uint8_t cur_deleted  = (fflags & SE64_COOP_FORMFLAG_DELETED) ? 1u : 0u;
+    uint8_t cur_disabled = (fflags & SE64_COOP_FORMFLAG_DISABLED) ? 1u : 0u;
+    int mutated = 0;
+
+    if ((deleted || !enabled) && !cur_disabled && !cur_deleted) {
+        if (se64_coop_call_disable(c, refr_va) == SE64_WH_OK) {
+            mutated = 1;
+        } else {
+            ++act->stats.call_errors;
+        }
+    } else if (enabled && !deleted && cur_disabled && !cur_deleted) {
+        if (se64_coop_call_enable(c, refr_va) == SE64_WH_OK) {
+            mutated = 1;
+        } else {
+            ++act->stats.call_errors;
+        }
+    }
+
+    if (enabled && !deleted && !cur_deleted) {
+        if (base_type == 0x1du /* DOOR */ || base_type == 0x1cu /* CONT */) {
+            uint8_t cur_locked = 0u;
+            if (se64_coop_call_get_lock(c, refr_va, &cur_locked, NULL) == SE64_WH_OK) {
+                uint8_t want_locked = (lock_level > 0u) ? 1u : 0u;
+                if (cur_locked != want_locked) {
+                    if (se64_coop_call_set_lock(c, refr_va, want_locked ? 1 : 0) == SE64_WH_OK) {
+                        mutated = 1;
+                    } else {
+                        ++act->stats.call_errors;
+                    }
+                }
+            }
+        }
+        if ((base_type == 0x1du /* DOOR */ || base_type == 0x18u /* ACTI */) &&
+            open_state >= 1u && open_state <= 4u) {
+            uint32_t cur_os = 0u;
+            if (se64_coop_call_get_open_state(c, refr_va, &cur_os) == SE64_WH_OK &&
+                cur_os >= 1u && cur_os <= 4u) {
+                int cur_open  = (cur_os == 1u || cur_os == 2u) ? 1 : 0;
+                int want_open = (open_state == 1u || open_state == 2u) ? 1 : 0;
+                if (cur_open != want_open) {
+                    if (se64_coop_call_set_open(c, refr_va, want_open) == SE64_WH_OK) {
+                        mutated = 1;
+                    } else {
+                        ++act->stats.call_errors;
+                    }
+                }
+            }
+        }
+    }
+
+    if (mutated) ++act->stats.ref_states_applied;
+    return SE64_COOP_ACT_OK;
+}
+
+/* Authority: apply guest ActivateRequest (kind: 1=open, 2=close, 3=unlock, 4=activate)
+ * and return resulting RefState fields for authoritative durable delta broadcast. */
+static inline int se64_coop_active_apply_activate_request64(
+    Se64CoopActiveWorld64 *act,
+    SeCpu *c,
+    const Se64WhPlayerPose64 *local_pose,
+    uint32_t ref_form_id,
+    uint32_t kind,
+    uint8_t *out_enabled,
+    uint8_t *out_deleted,
+    uint8_t *out_lock_level,
+    uint16_t *out_open_state,
+    float out_pos[3]
+) {
+    if (!act || !c || ref_form_id == 0u || ref_form_id == UINT32_C(0x00000014)) {
+        return SE64_COOP_ACT_ERR_ARG;
+    }
+    if (!act->enabled) return SE64_COOP_ACT_ERR_DISABLED;
+    if (!c->dispatch) return SE64_COOP_ACT_ERR_NO_DISPATCH;
+    int prc = se64_coop_active_verify_pins64(act, c);
+    if (prc != SE64_COOP_ACT_OK) return prc;
+
+    uint64_t refr_va = 0u;
+    if (se64_wh_lookup_form64(c, ref_form_id, &refr_va) != SE64_WH_OK || !refr_va) {
+        return SE64_COOP_ACT_ERR_BAD_STATE;
+    }
+    uint8_t base_type = 0u;
+    if (se64_act_validate_world_refr_(c, refr_va, &base_type) != SE64_WH_OK ||
+        !se64_act_is_syncable_ref_base_type_(base_type)) {
+        return SE64_COOP_ACT_ERR_BAD_STATE;
+    }
+
+    int rc = SE64_WH_OK;
+    if (kind == 1u || kind == 2u) {
+        rc = se64_coop_call_set_open(c, refr_va, (kind == 1u) ? 1 : 0);
+    } else if (kind == 3u) {
+        rc = se64_coop_call_set_lock(c, refr_va, 0);
+    } else if (kind == 4u) {
+        uint64_t act_va = (local_pose && local_pose->player_va) ? local_pose->player_va : 0u;
+        if (act_va) rc = se64_coop_call_activate_ref(c, refr_va, act_va, 1);
+    } else {
+        return SE64_COOP_ACT_ERR_ARG;
+    }
+    if (rc != SE64_WH_OK) {
+        ++act->stats.call_errors;
+        return SE64_COOP_ACT_ERR_ENGINE_CALL;
+    }
+    ++act->stats.activates_applied;
+    (void)se64_coop_active_read_ref_state64(
+        c, refr_va, base_type, out_enabled, out_deleted, out_lock_level, out_open_state, out_pos
+    );
+    return SE64_COOP_ACT_OK;
+}
+
+/* Authority: apply guest PickupRequest -> disable world item reference so it vanishes for all peers. */
+static inline int se64_coop_active_apply_pickup_request64(
+    Se64CoopActiveWorld64 *act,
+    SeCpu *c,
+    const Se64WhPlayerPose64 *local_pose,
+    uint32_t ref_form_id,
+    float out_pos[3]
+) {
+    (void)local_pose;
+    if (!act || !c || ref_form_id == 0u || ref_form_id == UINT32_C(0x00000014)) {
+        return SE64_COOP_ACT_ERR_ARG;
+    }
+    if (!act->enabled) return SE64_COOP_ACT_ERR_DISABLED;
+    if (!c->dispatch) return SE64_COOP_ACT_ERR_NO_DISPATCH;
+    int prc = se64_coop_active_verify_pins64(act, c);
+    if (prc != SE64_COOP_ACT_OK) return prc;
+
+    uint64_t refr_va = 0u;
+    if (se64_wh_lookup_form64(c, ref_form_id, &refr_va) != SE64_WH_OK || !refr_va) {
+        return SE64_COOP_ACT_ERR_BAD_STATE;
+    }
+    uint8_t base_type = 0u;
+    if (se64_act_validate_world_refr_(c, refr_va, &base_type) != SE64_WH_OK ||
+        !se64_act_is_pickupable_base_type_(base_type)) {
+        return SE64_COOP_ACT_ERR_BAD_STATE;
+    }
+
+    if (out_pos) {
+        out_pos[0] = out_pos[1] = out_pos[2] = 0.0f;
+        (void)se64_wh_try_load_f32(c, refr_va + SE64_WH_OFF_REFR_POSITION + 0u, &out_pos[0]);
+        (void)se64_wh_try_load_f32(c, refr_va + SE64_WH_OFF_REFR_POSITION + 4u, &out_pos[1]);
+        (void)se64_wh_try_load_f32(c, refr_va + SE64_WH_OFF_REFR_POSITION + 8u, &out_pos[2]);
+    }
+    uint32_t fflags = 0u;
+    if (!se64_wh_try_load_u32(c, refr_va + SE64_WH_OFF_FORM_FLAGS, &fflags)) {
+        return SE64_COOP_ACT_ERR_BAD_STATE;
+    }
+    if ((fflags & (SE64_COOP_FORMFLAG_DISABLED | SE64_COOP_FORMFLAG_DELETED)) == 0u) {
+        if (se64_coop_call_disable(c, refr_va) != SE64_WH_OK) {
+            ++act->stats.call_errors;
+            return SE64_COOP_ACT_ERR_ENGINE_CALL;
+        }
+        ++act->stats.pickups_applied;
+    }
     return SE64_COOP_ACT_OK;
 }
 

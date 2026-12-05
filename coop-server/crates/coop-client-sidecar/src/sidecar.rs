@@ -1158,6 +1158,75 @@ async fn handle_client_msg(
                 let _ = session.send_world(m, st.lease_epoch).await;
             }
         }
+        ClientMsg::QuestStage {
+            quest_form_id,
+            quest_plugin_index,
+            stage,
+        } => {
+            let is_auth = st.authority_id == st.local_player_id && st.local_player_id != 0;
+            if is_auth && quest_form_id != 0 {
+                let m: Msg = pb::QuestStage {
+                    quest: Some(pb::FormRef { form_id: quest_form_id, plugin_index: quest_plugin_index }),
+                    stage: stage as u32,
+                    delta_seq: 0,
+                }
+                .into();
+                let _ = session.send_world(m, st.lease_epoch).await;
+            }
+        }
+        ClientMsg::RefState {
+            ref_form_id,
+            ref_plugin_index,
+            enabled,
+            deleted,
+            lock_level,
+            open_state,
+            pos,
+        } => {
+            let is_auth = st.authority_id == st.local_player_id && st.local_player_id != 0;
+            if is_auth && ref_form_id != 0 {
+                let m: Msg = pb::RefState {
+                    r#ref: Some(pb::FormRef { form_id: ref_form_id, plugin_index: ref_plugin_index }),
+                    enabled,
+                    deleted,
+                    lock_level: lock_level as u32,
+                    open_state: open_state as u32,
+                    pos: Some(pb::Vec3 { x: pos[0], y: pos[1], z: pos[2] }),
+                }
+                .into();
+                let _ = session.send_world(m, st.lease_epoch).await;
+            }
+        }
+        ClientMsg::ActivateRequest {
+            ref_form_id,
+            ref_plugin_index,
+            kind,
+        } => {
+            let is_auth = st.authority_id == st.local_player_id && st.local_player_id != 0;
+            if !is_auth && ref_form_id != 0 {
+                let m: Msg = pb::ActivateRequest {
+                    r#ref: Some(pb::FormRef { form_id: ref_form_id, plugin_index: ref_plugin_index }),
+                    kind,
+                    requester: st.local_player_id,
+                }
+                .into();
+                let _ = session.send_world(m, 0).await;
+            }
+        }
+        ClientMsg::PickupRequest {
+            ref_form_id,
+            ref_plugin_index,
+        } => {
+            let is_auth = st.authority_id == st.local_player_id && st.local_player_id != 0;
+            if !is_auth && ref_form_id != 0 {
+                let m: Msg = pb::PickupRequest {
+                    world_ref: Some(pb::FormRef { form_id: ref_form_id, plugin_index: ref_plugin_index }),
+                    requester: st.local_player_id,
+                }
+                .into();
+                let _ = session.send_world(m, 0).await;
+            }
+        }
     }
     ClientAction::Continue
 }
@@ -1281,7 +1350,7 @@ async fn handle_server_msg(
                 }
             }
         }
-        m @ (Msg::QuestStage(_) | Msg::WorldTime(_)) => {
+        m @ (Msg::QuestStage(_) | Msg::WorldTime(_) | Msg::RefState(_)) => {
             if forward_world_delta(client_tx, env.delta_seq, m) {
                 st.stats.world_deltas_rx += 1;
                 total_stats.world_deltas_rx += 1;
@@ -1611,6 +1680,31 @@ async fn handle_server_msg(
                 },
             );
         }
+        Msg::ActivateRequest(a) => {
+            let rf = a.r#ref.unwrap_or_default();
+            let req_pid = if a.requester != 0 { a.requester } else { env.sender_player_id };
+            send_ipc(
+                client_tx,
+                SidecarMsg::ActivateRequest {
+                    requester_player_id: req_pid,
+                    ref_form_id: rf.form_id,
+                    ref_plugin_index: rf.plugin_index,
+                    kind: a.kind,
+                },
+            );
+        }
+        Msg::PickupRequest(p) => {
+            let rf = p.world_ref.unwrap_or_default();
+            let req_pid = if p.requester != 0 { p.requester } else { env.sender_player_id };
+            send_ipc(
+                client_tx,
+                SidecarMsg::PickupRequest {
+                    requester_player_id: req_pid,
+                    ref_form_id: rf.form_id,
+                    ref_plugin_index: rf.plugin_index,
+                },
+            );
+        }
         Msg::Notice(n) => {
             tracing::warn!(code = n.code, detail = %n.detail, ref_type = n.ref_type, "server notice");
         }
@@ -1650,6 +1744,27 @@ fn forward_world_delta(client_tx: &Option<mpsc::UnboundedSender<OutboundFrame>>,
                 },
             );
             true
+        }
+        Msg::RefState(rs) => {
+            let rf = rs.r#ref.unwrap_or_default();
+            let pos = rs.pos.unwrap_or_default();
+            if rf.form_id != 0 {
+                send_ipc(
+                    client_tx,
+                    SidecarMsg::RefState {
+                        ref_form_id: rf.form_id,
+                        ref_plugin_index: rf.plugin_index,
+                        enabled: rs.enabled,
+                        deleted: rs.deleted,
+                        lock_level: rs.lock_level.min(255) as u8,
+                        open_state: rs.open_state.min(u16::MAX as u32) as u16,
+                        pos: [pos.x, pos.y, pos.z],
+                    },
+                );
+                true
+            } else {
+                false
+            }
         }
         _ => false,
     }
