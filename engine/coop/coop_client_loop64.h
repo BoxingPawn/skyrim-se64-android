@@ -502,6 +502,8 @@ typedef struct Se64CoopClientLoop64 {
     uint8_t  snapshot_load_required;
     uint64_t checkpoints_uploaded;
     uint64_t snapshot_status_rx;
+    uint64_t last_auto_ckpt_ns;
+    uint64_t auto_ckpt_interval_ns;
     uint64_t spells_sent;
     uint64_t arrows_sent;
 
@@ -830,6 +832,12 @@ static inline void se64_cloop_handle_event_(Se64CoopClientLoop64 *loop,
             loop->clock_offset_us  = (int64_t)ev->u.welcome.server_time_us - (int64_t)now_us;
             loop->has_clock_offset = 1u;
         }
+        /* Wave 24: Re-sync equipment, FaceGen appearance, and current cell after every Welcome/WAN reconnect. */
+        loop->has_local_eq      = 0u;
+        loop->local_app_sent    = 0u;
+        loop->last_eq_poll_ns   = 0u;
+        loop->last_app_poll_ns  = 0u;
+        loop->last_cell_form_id = 0u;
         break;
 
     case SE64_COOP_CIPC_S2C_REMOTE_PLAYER_STATE: {
@@ -3826,9 +3834,32 @@ static inline uint32_t se64_cloop_find_aimed_npc_fid_(
 }
 
 /* Authority: cleanly despawn puppets, trigger native BGSSaveLoadManager::Save_Impl, and upload .ess. */
-static inline void se64_cloop_checkpoint_save_tick_(Se64CoopClientLoop64 *loop, SeCpu *c) {
-    if (!loop || !c || !loop->hud.is_authority || !loop->checkpoint_save_requested) return;
+static inline void se64_cloop_checkpoint_save_tick_(Se64CoopClientLoop64 *loop, SeCpu *c, uint64_t now_ns) {
+    if (!loop || !c || !loop->hud.is_authority) return;
+    /* Wave 24: Periodic persistent-world auto-checkpoint (default 300 s, env SE64_COOP_AUTO_CKPT_S, 0=off)
+     * so solo or group progress on the 24/7 Unraid server is persisted automatically. */
+    if (!loop->checkpoint_save_requested && loop->hud.welcomed && loop->active.enabled &&
+        loop->has_local_pose && !loop->revive.local_downed && now_ns > 0u &&
+        !loop->active.skip_pins_for_synthetic_test) {
+        if (loop->auto_ckpt_interval_ns == 0u) {
+            const char *ev_iv = getenv("SE64_COOP_AUTO_CKPT_S");
+            unsigned long sec = 300ul;
+            if (ev_iv && ev_iv[0] != '\0') {
+                sec = strtoul(ev_iv, NULL, 10);
+            }
+            loop->auto_ckpt_interval_ns = (sec == 0ul) ? UINT64_MAX : ((uint64_t)sec * UINT64_C(1000000000));
+            loop->last_auto_ckpt_ns = now_ns;
+        }
+        if (loop->auto_ckpt_interval_ns != UINT64_MAX &&
+            now_ns >= loop->last_auto_ckpt_ns &&
+            (now_ns - loop->last_auto_ckpt_ns) >= loop->auto_ckpt_interval_ns) {
+            loop->last_auto_ckpt_ns = now_ns;
+            loop->checkpoint_save_requested = 1u;
+        }
+    }
+    if (!loop->checkpoint_save_requested) return;
     loop->checkpoint_save_requested = 0u;
+    if (now_ns > 0u) loop->last_auto_ckpt_ns = now_ns;
     if (!se64_coop_cipc_is_connected64(&loop->ipc)) return;
     if (!loop->active.pins_ok && se64_coop_active_verify_pins64(&loop->active, c) != SE64_COOP_ACT_OK) {
         return;
@@ -4332,7 +4363,7 @@ static inline int se64_coop_client_on_present64(Se64CoopClientLoop64 *loop,
                     }
                 }
                 se64_cloop_container_menu_tick_(loop, c, &loop->last_wh_pose, now_ns);
-                se64_cloop_checkpoint_save_tick_(loop, c);
+                se64_cloop_checkpoint_save_tick_(loop, c, now_ns);
             } else {
                 loop->hit_req_count    = 0u;
                 loop->act_req_count    = 0u;

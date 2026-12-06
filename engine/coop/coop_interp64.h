@@ -32,9 +32,9 @@ extern "C" {
 #define SE64_COOP_MAX_ANIM_VARS           8u
 
 #define SE64_COOP_INTERP_DEFAULT_DELAY_US UINT64_C(35000)  /* 35 ms LAN floor (adaptive PlaybackClock) */
-#define SE64_COOP_INTERP_DEFAULT_EXTRAP_US UINT64_C(150000) /* 150 ms (matches STR cMaxExtrapolation) */
-#define SE64_COOP_INTERP_CLK_MIN_DELAY_US UINT64_C(25000)  /* 25 ms min adaptive buffer */
-#define SE64_COOP_INTERP_CLK_MAX_DELAY_US UINT64_C(120000) /* 120 ms max adaptive buffer */
+#define SE64_COOP_INTERP_DEFAULT_EXTRAP_US UINT64_C(200000) /* 200 ms WAN-tolerant extrapolation */
+#define SE64_COOP_INTERP_CLK_MIN_DELAY_US UINT64_C(25000)  /* 25 ms min adaptive buffer (snappy LAN) */
+#define SE64_COOP_INTERP_CLK_MAX_DELAY_US UINT64_C(180000) /* 180 ms max adaptive buffer (smooth WAN jitter) */
 #define SE64_COOP_INTERP_CLK_WINDOW_US    UINT64_C(1500000)/* 1.5 s sliding transit/jitter window */
 #define SE64_COOP_INTERP_CLK_SAFETY_US    UINT64_C(6000)   /* 6 ms safety margin */
 #define SE64_COOP_INTERP_CLK_SNAP_ERR_US  120000.0         /* 120 ms clock error snap threshold */

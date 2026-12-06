@@ -46,6 +46,12 @@
                 <category android:name="android.intent.category.BROWSABLE"/>
                 <data android:scheme="nxm"/>
             </intent-filter>
+            <intent-filter>
+                <action android:name="android.intent.action.VIEW"/>
+                <category android:name="android.intent.category.DEFAULT"/>
+                <category android:name="android.intent.category.BROWSABLE"/>
+                <data android:scheme="se64coop"/>
+            </intent-filter>
         </activity>
         <activity android:name="com.plum.se64.Se64Activity" android:exported="true"
             android:configChanges="keyboard|keyboardHidden|orientation|screenLayout|screenSize|smallestScreenSize|density|locale|layoutDirection|uiMode|colorMode|fontScale"

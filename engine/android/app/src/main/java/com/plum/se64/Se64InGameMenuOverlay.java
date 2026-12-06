@@ -140,6 +140,8 @@ final class Se64InGameMenuOverlay extends FrameLayout implements Closeable {
     private LinearLayout coopRecentBox;
     private long lastChatSeq = -1L;
     private String lastPartyRenderSig = "";
+    private String cachedServerHost = "";
+    private long cachedServerHostAtMs = 0L;
 
     /* Tab 1: STEUERUNG */
     private TextView gamepadDetectText;
@@ -1458,6 +1460,16 @@ final class Se64InGameMenuOverlay extends FrameLayout implements Closeable {
                 statusSb.append("  \u00B7  Rev ").append(snap.snapshotRev);
             }
         }
+        long nowHostMs = System.currentTimeMillis();
+        if (cachedServerHost.isEmpty() || nowHostMs - cachedServerHostAtMs > 5000L) {
+            cachedServerHostAtMs = nowHostMs;
+            CoopSidecarManager.CoopConfig cc = CoopSidecarManager.readCoopConfig(runDir);
+            CoopSidecarManager.ParsedInvite pi = CoopSidecarManager.parseInviteUri(cc.inviteUri);
+            cachedServerHost = (pi != null) ? (pi.host + ":" + pi.port) : "";
+        }
+        if (!cachedServerHost.isEmpty()) {
+            statusSb.append("\n\uD83D\uDD12 TLS 1.3  \u00B7  ").append(cachedServerHost);
+        }
         if (snap.pendingGrants > 0) statusSb.append(tr("\nBeute: +", "\nLoot: +")).append(snap.pendingGrants);
         if (!snap.errorText.isEmpty()) statusSb.append("\n").append(snap.errorText);
         coopStatusText.setText(statusSb.toString());
@@ -1474,7 +1486,7 @@ final class Se64InGameMenuOverlay extends FrameLayout implements Closeable {
             boolean showCkpt = snap.connState == CoopShmBridge.CONN_CONNECTED && snap.isLocalAuthority();
             coopSaveCkptBtn.setVisibility(showCkpt ? View.VISIBLE : View.GONE);
             if (showCkpt) {
-                coopSaveCkptBtn.setText(tr("WELT-CHECKPOINT SPEICHERN", "SAVE WORLD CHECKPOINT"));
+                coopSaveCkptBtn.setText(tr("WELT-CHECKPOINT SPEICHERN (AUTO 5 MIN)", "SAVE WORLD CHECKPOINT (AUTO 5 MIN)"));
             }
         }
 

@@ -97,8 +97,8 @@ pub fn build_client_config(fingerprint: &str) -> Result<quinn::ClientConfig> {
     let qc = quinn::crypto::rustls::QuicClientConfig::try_from(tls)?;
     let mut cc = quinn::ClientConfig::new(Arc::new(qc));
     let mut t = quinn::TransportConfig::default();
-    t.max_idle_timeout(Some(quinn::IdleTimeout::try_from(Duration::from_secs(5)).unwrap()));
-    t.keep_alive_interval(Some(Duration::from_millis(1000)));
+    t.max_idle_timeout(Some(quinn::IdleTimeout::try_from(Duration::from_secs(20)).unwrap()));
+    t.keep_alive_interval(Some(Duration::from_millis(3000)));
     t.datagram_receive_buffer_size(Some(512 * 1024));
     cc.transport_config(Arc::new(t));
     Ok(cc)
@@ -151,20 +151,43 @@ pub struct QuicSession {
 
 impl QuicSession {
     pub async fn connect(p: &ConnectParams) -> Result<(Self, mpsc::UnboundedReceiver<QuicEvent>), ConnectError> {
-        let addr: SocketAddr = tokio::net::lookup_host(&p.server)
+        let mut addrs: Vec<SocketAddr> = tokio::net::lookup_host(&p.server)
             .await
             .with_context(|| format!("resolve {}", p.server))?
-            .next()
-            .with_context(|| format!("no addresses for {}", p.server))?;
-        let bind: SocketAddr = if addr.is_ipv6() { "[::]:0".parse().unwrap() } else { "0.0.0.0:0".parse().unwrap() };
-        let mut endpoint = quinn::Endpoint::client(bind).context("bind UDP client socket")?;
-        endpoint.set_default_client_config(build_client_config(&p.fingerprint)?);
-
-        let connecting = endpoint.connect(addr, "se64coop").context("start QUIC connect")?;
-        let conn = tokio::time::timeout(Duration::from_secs(10), connecting)
-            .await
-            .context("QUIC connect timeout")?
-            .context("QUIC connect failed")?;
+            .collect();
+        if addrs.is_empty() {
+            return Err(ConnectError::Other(anyhow::anyhow!("no addresses for {}", p.server)));
+        }
+        // Prefer IPv4 first on dual-stack Android / residential ISPs, fall back to IPv6.
+        addrs.sort_by_key(|a| if a.is_ipv4() { 0u8 } else { 1u8 });
+        addrs.dedup();
+        let client_cfg = build_client_config(&p.fingerprint)?;
+        let mut last_err: Option<anyhow::Error> = None;
+        let mut connected: Option<(quinn::Endpoint, quinn::Connection)> = None;
+        for addr in addrs {
+            let bind: SocketAddr = if addr.is_ipv6() { "[::]:0".parse().unwrap() } else { "0.0.0.0:0".parse().unwrap() };
+            let mut ep = match quinn::Endpoint::client(bind) {
+                Ok(e) => e,
+                Err(e) => { last_err = Some(anyhow::anyhow!("bind UDP for {addr}: {e}")); continue; }
+            };
+            ep.set_default_client_config(client_cfg.clone());
+            let connecting = match ep.connect(addr, "se64coop") {
+                Ok(c) => c,
+                Err(e) => { last_err = Some(anyhow::anyhow!("start QUIC connect to {addr}: {e}")); continue; }
+            };
+            match tokio::time::timeout(Duration::from_secs(8), connecting).await {
+                Ok(Ok(conn)) => {
+                    connected = Some((ep, conn));
+                    break;
+                }
+                Ok(Err(e)) => { last_err = Some(anyhow::anyhow!("QUIC connect to {addr} failed: {e}")); }
+                Err(_) => { last_err = Some(anyhow::anyhow!("QUIC connect to {addr} timed out")); }
+            }
+        }
+        let (endpoint, conn) = match connected {
+            Some(pair) => pair,
+            None => return Err(ConnectError::Other(last_err.unwrap_or_else(|| anyhow::anyhow!("QUIC connect failed")))),
+        };
         let (mut send, mut recv) = conn.open_bi().await.context("open control stream")?;
 
         let cred = match &p.cred {
