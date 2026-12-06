@@ -416,6 +416,8 @@ public final class Se64ConfigStore {
         public int touchOpacity = 55; /* 25..95 percent */
         public boolean touchContextAdaptive = true;
         public boolean menuHandleAutoHide = true;
+        /** Wave 25: Native Skyrim HUD notifications, crosshair names & MessageBoxMenu instead of floating Android pills. */
+        public boolean coopNativeUiMode = true;
         public VoiceMode voiceMode = VoiceMode.VAD;
         public int voiceVadThreshold = 18; /* 5..80 percent */
         public int voiceMasterVolume = 100; /* 0..150 percent */
@@ -444,6 +446,9 @@ public final class Se64ConfigStore {
         }
         if (m.containsKey("menu_handle_autohide")) {
             cfg.menuHandleAutoHide = !"0".equals(m.get("menu_handle_autohide").trim());
+        }
+        if (m.containsKey("coop_native_ui")) {
+            cfg.coopNativeUiMode = !"0".equals(m.get("coop_native_ui").trim());
         }
         if (m.containsKey("voice_mode")) {
             cfg.voiceMode = VoiceMode.fromId(m.get("voice_mode"));
@@ -478,6 +483,7 @@ public final class Se64ConfigStore {
         int op = cfg != null ? Math.max(25, Math.min(95, cfg.touchOpacity)) : 55;
         boolean adaptive = cfg == null || cfg.touchContextAdaptive;
         boolean autoHide = cfg == null || cfg.menuHandleAutoHide;
+        boolean coopNativeUi = cfg == null || cfg.coopNativeUiMode;
         VoiceMode vmode = (cfg != null && cfg.voiceMode != null) ? cfg.voiceMode : VoiceMode.VAD;
         int vad = cfg != null ? Math.max(5, Math.min(80, cfg.voiceVadThreshold)) : 18;
         int vol = cfg != null ? Math.max(0, Math.min(150, cfg.voiceMasterVolume)) : 100;
@@ -487,6 +493,7 @@ public final class Se64ConfigStore {
                 + "touch_opacity=" + op + "\n"
                 + "touch_adaptive=" + (adaptive ? "1" : "0") + "\n"
                 + "menu_handle_autohide=" + (autoHide ? "1" : "0") + "\n"
+                + "coop_native_ui=" + (coopNativeUi ? "1" : "0") + "\n"
                 + "voice_mode=" + vmode.id + "\n"
                 + "voice_vad_threshold=" + vad + "\n"
                 + "voice_master_volume=" + vol + "\n"

@@ -97,7 +97,9 @@ enum Se64CoopCmdKind {
     SE64_COOP_CMD_FOLLOW_GROUP      = 7u, /* follow party leader through load door / leash cell */
     SE64_COOP_CMD_SAVE_CHECKPOINT   = 8u, /* authority: save clean checkpoint .ess & upload snapshot */
     SE64_COOP_CMD_REVIVE_ALLY       = 9u, /* arg1 = target_player_id (0 = auto-pick nearest downed ally) */
-    SE64_COOP_CMD_TELEPORT_TO_PLAYER = 10u /* arg1 = target_player_id (0 = auto-pick first remote partner) */
+    SE64_COOP_CMD_TELEPORT_TO_PLAYER = 10u, /* arg1 = target_player_id (0 = auto-pick first remote partner) */
+    SE64_COOP_CMD_OPEN_NATIVE_MENU   = 11u, /* open native Skyrim MessageBoxMenu Co-op menu */
+    SE64_COOP_CMD_INTERACT_PARTNER   = 12u  /* in-world A/E: revive nearby downed ally OR crosshair partner menu */
 };
 
 /* ------------------------------------------------------------------------- POD structs */

@@ -57,6 +57,20 @@ extern "C" {
 #define SE64_COOP_PENDING_GRANTS_CAP    32u
 #define SE64_COOP_PENDING_QUESTS_CAP    16u
 #define SE64_COOP_PENDING_TRADES_CAP    8u
+#define SE64_COOP_NOTIFY_RING_CAP       12u
+#define SE64_COOP_NOTIFY_MIN_GAP_NS     UINT64_C(650000000)  /* 650 ms between native Skyrim HUD toasts */
+#define SE64_COOP_INWORLD_REVIVE_DIST   280.0f               /* ~4.0 m proximity for A/E native revive */
+
+typedef struct Se64CoopNativeNotify64 {
+    char text[200];
+    char sound[48];
+} Se64CoopNativeNotify64;
+
+enum {
+    SE64_COOP_NMENU_NONE    = 0u,
+    SE64_COOP_NMENU_MAIN    = 1u,
+    SE64_COOP_NMENU_PARTNER = 2u
+};
 #define SE64_COOP_INV_JSON_FILE_NAME    "coop-inv.json"
 #define SE64_COOP_INV_PUBLISH_NS        UINT64_C(2000000000) /* 0.5 Hz when changed */
 #define SE64_COOP_TRADE_WIRE_PREFIX     "[SE64TRADE]|"
@@ -377,6 +391,29 @@ typedef struct Se64CoopClientLoop64 {
     uint64_t revive_chan_start_ns;
     uint64_t revive_channels_started;
     uint64_t revive_channels_done;
+
+    /* Wave 25: Deep native Skyrim HUD notifications, native MessageBoxMenu, in-world A/E revive & spell grant */
+    Se64CoopNativeNotify64 notify_ring[SE64_COOP_NOTIFY_RING_CAP];
+    uint32_t notify_head;
+    uint32_t notify_tail;
+    uint32_t notify_count;
+    uint64_t last_notify_ns;
+    char     last_notify_text[200];
+    uint64_t native_hud_notifies_sent;
+    uint8_t  native_menu_open_req;
+    uint8_t  native_menu_active_kind;
+    uint8_t  native_menu_btn2_is_revive;
+    uint32_t native_menu_partner_pid;
+    uint32_t native_menu_last_cb_seq;
+    uint64_t native_menu_last_open_ns;
+    uint64_t native_menus_opened;
+    uint64_t native_menu_actions;
+    uint8_t  interact_partner_req;
+    uint64_t interact_last_ns;
+    uint64_t inworld_revives_started;
+    uint8_t  revive_spell_granted;
+    uint8_t  lang_checked;
+    uint8_t  lang_is_de;
 
     /* Wave 22: One-tap Teleport-to-Partner request & counter */
     uint8_t  tp_partner_requested;
@@ -773,6 +810,97 @@ static inline void se64_cloop_recount_roster_(Se64CoopHudState *hud) {
     hud->online_count = n;
 }
 
+static inline int se64_cloop_is_german_(Se64CoopClientLoop64 *loop) {
+    if (loop && loop->lang_checked) return loop->lang_is_de ? 1 : 0;
+    const char *env = getenv("SE64_LANG");
+    if (!env || !env[0]) env = getenv("LANG");
+    if (!env || !env[0]) env = getenv("LC_ALL");
+    int is_de = 0;
+    if (env && (env[0] == 'd' || env[0] == 'D') && (env[1] == 'e' || env[1] == 'E')) {
+        is_de = 1;
+    }
+    if (loop) {
+        loop->lang_checked = 1u;
+        loop->lang_is_de   = is_de ? 1u : 0u;
+    }
+    return is_de;
+}
+
+static inline void se64_cloop_enqueue_hud_notify_(
+    Se64CoopClientLoop64 *loop, const char *text, const char *sound
+) {
+    if (!loop || !text || !text[0]) return;
+    if (loop->notify_count > 0u) {
+        uint32_t prev = (loop->notify_tail + SE64_COOP_NOTIFY_RING_CAP - 1u) % SE64_COOP_NOTIFY_RING_CAP;
+        if (strcmp(loop->notify_ring[prev].text, text) == 0) return;
+    }
+    if (loop->notify_count >= SE64_COOP_NOTIFY_RING_CAP) {
+        loop->notify_head = (loop->notify_head + 1u) % SE64_COOP_NOTIFY_RING_CAP;
+        --loop->notify_count;
+    }
+    Se64CoopNativeNotify64 *slot = &loop->notify_ring[loop->notify_tail];
+    se64_cloop_copy_str_(slot->text, sizeof(slot->text), text);
+    se64_cloop_copy_str_(slot->sound, sizeof(slot->sound), sound ? sound : "");
+    loop->notify_tail = (loop->notify_tail + 1u) % SE64_COOP_NOTIFY_RING_CAP;
+    ++loop->notify_count;
+}
+
+static inline int se64_cloop_start_ally_revive_(
+    Se64CoopClientLoop64 *loop, uint32_t want_pid, int check_proximity
+) {
+    if (!loop || loop->revive.local_downed || loop->revive_chan_active) return 0;
+    if (!loop->ipc_initialized || !se64_coop_cipc_is_connected64(&loop->ipc)) return 0;
+    uint32_t chosen_pid = 0u;
+    const char *chosen_name = "Partner";
+    float best_dsq = 1e30f;
+    for (uint32_t ri = 0u; ri < SE64_COOP_MAX_REMOTE_PLAYERS; ++ri) {
+        const Se64CoopHudMember64 *rm = &loop->hud.roster[ri];
+        if (!rm->occupied || rm->player_id == 0u || rm->player_id == loop->hud.local_player_id || !rm->downed)
+            continue;
+        if (want_pid != 0u && rm->player_id != want_pid) continue;
+        float dsq = 0.0f;
+        if (check_proximity) {
+            if (!loop->has_local_pose) continue;
+            int found_pose = 0;
+            for (uint32_t pi = 0u; pi < SE64_COOP_MAX_REMOTE_PLAYERS; ++pi) {
+                if (loop->remote_poses[pi].valid && loop->remote_poses[pi].entity_id == rm->player_id) {
+                    dsq = se64_coop_dist3_sq64(loop->last_pos, loop->remote_poses[pi].pos);
+                    found_pose = 1;
+                    break;
+                }
+            }
+            if (!found_pose || dsq > (SE64_COOP_INWORLD_REVIVE_DIST * SE64_COOP_INWORLD_REVIVE_DIST)) continue;
+        }
+        if (chosen_pid == 0u || dsq < best_dsq) {
+            best_dsq = dsq;
+            chosen_pid = rm->player_id;
+            chosen_name = rm->name[0] ? rm->name : "Partner";
+        }
+    }
+    if (chosen_pid == 0u) return 0;
+    const float *lp = loop->has_local_pose ? loop->last_pos : NULL;
+    if (se64_coop_cipc_send_revive64(&loop->ipc, (uint8_t)SE64_COOP_REVIVE_START,
+                                     chosen_pid, (uint8_t)SE64_COOP_REVIVE_METHOD_SPELL,
+                                     0.0f, lp, 0u) != SE64_COOP_CIPC_OK) {
+        return 0;
+    }
+    loop->revive_chan_active       = 1u;
+    loop->revive_chan_anim_sent    = 0u;
+    loop->revive_chan_progress_pct = 0u;
+    loop->revive_chan_target_pid   = chosen_pid;
+    loop->revive_chan_start_ns     = 0u;
+    ++loop->revive_channels_started;
+    loop->shm_dirty = 1u;
+    char nbuf[160];
+    if (se64_cloop_is_german_(loop)) {
+        snprintf(nbuf, sizeof(nbuf), "Belebe %s wieder...", chosen_name);
+    } else {
+        snprintf(nbuf, sizeof(nbuf), "Reviving %s...", chosen_name);
+    }
+    se64_cloop_enqueue_hud_notify_(loop, nbuf, "MAGRestorationCast");
+    return 1;
+}
+
 static inline int se64_cloop_parse_trade_wire_(const char *text,
                                                uint32_t *target_pid_out,
                                                uint32_t *form_id_out,
@@ -838,6 +966,16 @@ static inline void se64_cloop_handle_event_(Se64CoopClientLoop64 *loop,
         loop->last_eq_poll_ns   = 0u;
         loop->last_app_poll_ns  = 0u;
         loop->last_cell_form_id = 0u;
+        {
+            char wmsg[160];
+            const char *wn = loop->hud.world_name[0] ? loop->hud.world_name : "Co-op";
+            if (se64_cloop_is_german_(loop)) {
+                snprintf(wmsg, sizeof(wmsg), "Skyrim Co-op: Verbunden (%s)", wn);
+            } else {
+                snprintf(wmsg, sizeof(wmsg), "Skyrim Co-op: Connected (%s)", wn);
+            }
+            se64_cloop_enqueue_hud_notify_(loop, wmsg, "UIObjectiveNew");
+        }
         break;
 
     case SE64_COOP_CIPC_S2C_REMOTE_PLAYER_STATE: {
@@ -876,6 +1014,12 @@ static inline void se64_cloop_handle_event_(Se64CoopClientLoop64 *loop,
                 q->stage         = ev->u.world_delta.quest_stage;
                 loop->quest_tail = (loop->quest_tail + 1u) % SE64_COOP_PENDING_QUESTS_CAP;
                 ++loop->quest_count;
+                se64_cloop_enqueue_hud_notify_(
+                    loop,
+                    se64_cloop_is_german_(loop) ? "Co-op: Quest-Fortschritt synchronisiert"
+                                                : "Co-op: Quest progress synced",
+                    "UIObjectiveNew"
+                );
             }
         } else if (ev->u.world_delta.delta_kind == SE64_COOP_WDELTA_WORLD_TIME) {
             loop->hud.world_game_hour   = ev->u.world_delta.game_hour;
@@ -917,6 +1061,12 @@ static inline void se64_cloop_handle_event_(Se64CoopClientLoop64 *loop,
                 snprintf(msg, sizeof(msg), "\xe2\x87\x84 +%dx %s (%s)", t_cnt, iname, sname);
                 se64_cloop_push_chat_hud_(&loop->hud, ev->u.chat.sender_player_id,
                                           ev->u.chat.server_time_us, "Handel", msg);
+                {
+                    char tmsg[180];
+                    if (se64_cloop_is_german_(loop)) snprintf(tmsg, sizeof(tmsg), "%s gab dir %dx %s", sname, t_cnt, iname);
+                    else snprintf(tmsg, sizeof(tmsg), "%s gave you %dx %s", sname, t_cnt, iname);
+                    se64_cloop_enqueue_hud_notify_(loop, tmsg, "UIObjectiveNew");
+                }
             } else {
                 const char *rname = NULL;
                 (void)se64_cloop_find_slot_for_pid_(loop, t_pid, &rname);
@@ -932,6 +1082,12 @@ static inline void se64_cloop_handle_event_(Se64CoopClientLoop64 *loop,
                                   ev->u.chat.server_time_us,
                                   ev->u.chat.sender_name,
                                   ev->u.chat.text);
+        if (ev->u.chat.sender_player_id != loop->hud.local_player_id && ev->u.chat.text[0]) {
+            char cbuf[196];
+            const char *sn = ev->u.chat.sender_name[0] ? ev->u.chat.sender_name : "Partner";
+            snprintf(cbuf, sizeof(cbuf), "%s: %.150s", sn, ev->u.chat.text);
+            se64_cloop_enqueue_hud_notify_(loop, cbuf, "UIMenuFocus");
+        }
         break;
     }
 
@@ -962,14 +1118,23 @@ static inline void se64_cloop_handle_event_(Se64CoopClientLoop64 *loop,
 
     case SE64_COOP_CIPC_S2C_MEMBER_UPDATE: {
         if (ev->u.member.event_kind == SE64_COOP_MEMBER_LEAVE) {
+            char left_name[SE64_COOP_NAME_MAX] = { 0 };
             for (uint32_t i = 0u; i < SE64_COOP_MAX_REMOTE_PLAYERS; ++i) {
                 if (loop->hud.roster[i].occupied &&
                     loop->hud.roster[i].player_id == ev->u.member.player_id) {
+                    se64_cloop_copy_str_(left_name, sizeof(left_name), loop->hud.roster[i].name);
                     uint16_t rslot = loop->hud.roster[i].slot < SE64_COOP_MAX_REMOTE_PLAYERS
                                          ? loop->hud.roster[i].slot : (uint16_t)i;
                     se64_coop_active_clear_slot_targets64(&loop->active, rslot);
                     memset(&loop->hud.roster[i], 0, sizeof(loop->hud.roster[i]));
                 }
+            }
+            if (ev->u.member.player_id != 0u && ev->u.member.player_id != loop->hud.local_player_id) {
+                const char *ln = left_name[0] ? left_name : (ev->u.member.name[0] ? ev->u.member.name : "Partner");
+                char lmsg[160];
+                if (se64_cloop_is_german_(loop)) snprintf(lmsg, sizeof(lmsg), "%s hat die Welt verlassen", ln);
+                else snprintf(lmsg, sizeof(lmsg), "%s left the world", ln);
+                se64_cloop_enqueue_hud_notify_(loop, lmsg, NULL);
             }
             se64_coop_interp_remove_player64(&loop->interp, ev->u.member.player_id);
             if (ev->u.member.player_id != 0u && ev->u.member.player_id == loop->hud.authority_player_id) {
@@ -980,6 +1145,9 @@ static inline void se64_cloop_handle_event_(Se64CoopClientLoop64 *loop,
             }
         } else if (ev->u.member.slot < SE64_COOP_MAX_REMOTE_PLAYERS) {
             Se64CoopHudMember64 *m = &loop->hud.roster[ev->u.member.slot];
+            uint8_t was_occ    = m->occupied;
+            uint8_t was_downed = m->downed;
+            uint32_t prev_pid  = m->player_id;
             m->occupied  = 1u;
             m->player_id = ev->u.member.player_id;
             m->slot      = ev->u.member.slot;
@@ -988,6 +1156,31 @@ static inline void se64_cloop_handle_event_(Se64CoopClientLoop64 *loop,
             m->rtt_ms    = ev->u.member.rtt_ms;
             se64_cloop_copy_str_(m->name, sizeof(m->name), ev->u.member.name);
             se64_cloop_copy_str_(m->platform, sizeof(m->platform), ev->u.member.platform);
+            /* Wave 25: Sync partner name immediately to puppet TESNPC crosshair & emit native HUD toasts. */
+            if (ev->u.member.player_id != 0u && ev->u.member.player_id != loop->hud.local_player_id) {
+                const char *mn = m->name[0] ? m->name : "Partner";
+                (void)se64_coop_active_set_slot_name64(&loop->active, (uint16_t)ev->u.member.slot, mn);
+                if (!was_occ || prev_pid != ev->u.member.player_id) {
+                    char jmsg[160];
+                    if (se64_cloop_is_german_(loop)) snprintf(jmsg, sizeof(jmsg), "%s ist der Welt beigetreten", mn);
+                    else snprintf(jmsg, sizeof(jmsg), "%s joined the world", mn);
+                    se64_cloop_enqueue_hud_notify_(loop, jmsg, "UIMenuOK");
+                }
+                if (!was_downed && m->downed) {
+                    char dmsg[180];
+                    if (se64_cloop_is_german_(loop)) {
+                        snprintf(dmsg, sizeof(dmsg), "%s liegt am Boden! [A/E] in der Naehe zum Wiederbeleben", mn);
+                    } else {
+                        snprintf(dmsg, sizeof(dmsg), "%s is downed! Press [A/E] nearby to revive", mn);
+                    }
+                    se64_cloop_enqueue_hud_notify_(loop, dmsg, "UIQuestFailed");
+                } else if (was_downed && !m->downed && was_occ && prev_pid == ev->u.member.player_id) {
+                    char umsg[160];
+                    if (se64_cloop_is_german_(loop)) snprintf(umsg, sizeof(umsg), "%s ist wieder auf den Beinen!", mn);
+                    else snprintf(umsg, sizeof(umsg), "%s is back on their feet!", mn);
+                    se64_cloop_enqueue_hud_notify_(loop, umsg, "MAGRestorationCast");
+                }
+            }
             /* Track live authority election & lease handover (AuthorityChanged -> MemberUpdate). */
             uint8_t prev_is_auth = loop->hud.is_authority;
             if (ev->u.member.role == SE64_COOP_CIPC_ROLE_AUTHORITY && ev->u.member.player_id != 0u) {
@@ -2407,35 +2600,15 @@ static inline void se64_cloop_shm_drain_cmds_(Se64CoopClientLoop64 *loop) {
             }
             break;
         case SE64_COOP_CMD_REVIVE_ALLY: {
-            if (!loop->revive.local_downed && !loop->revive_chan_active &&
-                loop->ipc_initialized && se64_coop_cipc_is_connected64(&loop->ipc)) {
-                uint32_t want_pid = cmd.arg1;
-                uint32_t chosen_pid = 0u;
-                for (uint32_t ri = 0u; ri < SE64_COOP_MAX_REMOTE_PLAYERS; ++ri) {
-                    const Se64CoopHudMember64 *rm = &loop->hud.roster[ri];
-                    if (!rm->occupied || !rm->downed || rm->player_id == 0u ||
-                        rm->player_id == loop->hud.local_player_id) continue;
-                    if (want_pid == 0u || rm->player_id == want_pid) {
-                        chosen_pid = rm->player_id;
-                        break;
-                    }
-                }
-                if (chosen_pid != 0u) {
-                    const float *lp = loop->has_local_pose ? loop->last_pos : NULL;
-                    if (se64_coop_cipc_send_revive64(&loop->ipc, (uint8_t)SE64_COOP_REVIVE_START,
-                                                     chosen_pid,
-                                                     (uint8_t)SE64_COOP_REVIVE_METHOD_SPELL,
-                                                     0.0f, lp, 0u) == SE64_COOP_CIPC_OK) {
-                        loop->revive_chan_active       = 1u;
-                        loop->revive_chan_anim_sent    = 0u;
-                        loop->revive_chan_progress_pct = 0u;
-                        loop->revive_chan_target_pid   = chosen_pid;
-                        loop->revive_chan_start_ns     = 0u;
-                        ++loop->revive_channels_started;
-                        loop->shm_dirty = 1u;
-                    }
-                }
-            }
+            (void)se64_cloop_start_ally_revive_(loop, cmd.arg1, 0);
+            break;
+        }
+        case SE64_COOP_CMD_OPEN_NATIVE_MENU: {
+            loop->native_menu_open_req = (uint8_t)SE64_COOP_NMENU_MAIN;
+            break;
+        }
+        case SE64_COOP_CMD_INTERACT_PARTNER: {
+            loop->interact_partner_req = 1u;
             break;
         }
         default:
@@ -4564,6 +4737,15 @@ static inline int se64_coop_client_on_present64(Se64CoopClientLoop64 *loop,
                     snprintf(rmsg, sizeof(rmsg), "â %s wiederbelebt!",
                              target_name ? target_name : "Partner");
                     se64_cloop_push_chat_hud_(&loop->hud, 0u, now_ns / UINT64_C(1000), "Revive", rmsg);
+                    {
+                        char nrev[160];
+                        if (se64_cloop_is_german_(loop)) {
+                            snprintf(nrev, sizeof(nrev), "%s wiederbelebt!", target_name ? target_name : "Partner");
+                        } else {
+                            snprintf(nrev, sizeof(nrev), "Revived %s!", target_name ? target_name : "Partner");
+                        }
+                        se64_cloop_enqueue_hud_notify_(loop, nrev, "MAGRestorationCast");
+                    }
                     loop->revive_chan_active       = 0u;
                     loop->revive_chan_anim_sent    = 0u;
                     loop->revive_chan_progress_pct = 0u;
@@ -4571,6 +4753,238 @@ static inline int se64_coop_client_on_present64(Se64CoopClientLoop64 *loop,
                     ++loop->revive_channels_done;
                     loop->shm_dirty = 1u;
                 }
+            }
+        }
+    }
+
+    /* 5e. Wave 25: Deep Native Skyrim In-Game Co-op Integration
+     *     (Revive spell grant, rate-limited DebugNotification HUD toasts, in-world A/E revive &
+     *      crosshair partner interaction, and native Skyrim MessageBoxMenu Co-op command menu). */
+    if (loop->active.enabled && c && c->dispatch && loop->has_local_pose &&
+        loop->last_wh_pose.player_va != 0u && loop->active.pins_ok) {
+        int is_de = se64_cloop_is_german_(loop);
+
+        /* 5e1. Grant native SE64CoopReviveAlly ("Revive Companion") spell once per session. */
+        if (!loop->revive_spell_granted && loop->hud.welcomed && loop->active.esp.found) {
+            uint32_t spell_fid = se64_coop_esp_runtime_form_id(
+                loop->active.esp.esl_slot, SE64_COOP_ESP_SPEL_REVIVE_ALLY
+            );
+            uint64_t spell_va = 0u;
+            if (spell_fid != 0u &&
+                se64_wh_lookup_form64(c, spell_fid, &spell_va) == SE64_WH_OK && spell_va != 0u) {
+                uint8_t added = 0u;
+                if (se64_coop_call_add_spell(c, loop->last_wh_pose.player_va, spell_va, &added) == SE64_WH_OK) {
+                    loop->revive_spell_granted = 1u;
+                }
+            }
+        }
+
+        /* 5e2. Poll native Skyrim MessageBoxMenu callback result (dispatched via SE64_COOP_THUNK_MSGBOX_CB). */
+        if (loop->native_menu_active_kind != SE64_COOP_NMENU_NONE) {
+            uint32_t cur_seq = *se64_coop_msgbox_seq_ptr64_();
+            if (cur_seq != loop->native_menu_last_cb_seq) {
+                int32_t btn = *se64_coop_msgbox_btn_ptr64_();
+                uint8_t kind = loop->native_menu_active_kind;
+                uint8_t btn2_rev = loop->native_menu_btn2_is_revive;
+                loop->native_menu_last_cb_seq = cur_seq;
+                loop->native_menu_active_kind = (uint8_t)SE64_COOP_NMENU_NONE;
+                ++loop->native_menu_actions;
+
+                if (kind == SE64_COOP_NMENU_MAIN) {
+                    if (btn == 0) {
+                        loop->tp_partner_requested  = 1u;
+                        loop->tp_partner_target_pid = 0u;
+                    } else if (btn == 1) {
+                        if (loop->join_offer.target_cell_fid != 0u) {
+                            loop->join_offer.follow_requested = 1u;
+                        } else {
+                            loop->tp_partner_requested  = 1u;
+                            loop->tp_partner_target_pid = 0u;
+                        }
+                    } else if (btn == 2) {
+                        if (btn2_rev) {
+                            (void)se64_cloop_start_ally_revive_(loop, 0u, 0);
+                        } else {
+                            loop->checkpoint_save_requested = 1u;
+                            se64_cloop_enqueue_hud_notify_(
+                                loop,
+                                is_de ? "Co-op: Speichere Welt-Checkpoint..." : "Co-op: Saving world checkpoint...",
+                                "UIMenuOK"
+                            );
+                        }
+                    } else if (btn == 3 || btn == 4) {
+                        const char *ct = (btn == 3)
+                            ? (is_de ? "Hierher!" : "Over here!")
+                            : (is_de ? "Bereit!" : "Ready!");
+                        if (loop->ipc_initialized && se64_coop_cipc_is_connected64(&loop->ipc)) {
+                            (void)se64_coop_cipc_send_chat64(&loop->ipc, ct);
+                        }
+                        se64_cloop_push_chat_hud_(&loop->hud, loop->hud.local_player_id,
+                                                  now_ns / UINT64_C(1000), loop->cfg.display_name, ct);
+                        char nbuf[160];
+                        snprintf(nbuf, sizeof(nbuf), "%s: %s",
+                                 loop->cfg.display_name[0] ? loop->cfg.display_name : "You", ct);
+                        se64_cloop_enqueue_hud_notify_(loop, nbuf, "UIMenuFocus");
+                        loop->shm_dirty = 1u;
+                    }
+                } else if (kind == SE64_COOP_NMENU_PARTNER) {
+                    if (btn == 0 || btn == 1 || btn == 2) {
+                        const char *ct = (btn == 0)
+                            ? (is_de ? "Folge mir!" : "Follow me!")
+                            : (btn == 1)
+                                ? (is_de ? "Warte kurz!" : "Wait up!")
+                                : (is_de ? "Bereit!" : "Ready!");
+                        if (loop->ipc_initialized && se64_coop_cipc_is_connected64(&loop->ipc)) {
+                            (void)se64_coop_cipc_send_chat64(&loop->ipc, ct);
+                        }
+                        se64_cloop_push_chat_hud_(&loop->hud, loop->hud.local_player_id,
+                                                  now_ns / UINT64_C(1000), loop->cfg.display_name, ct);
+                        char nbuf[160];
+                        snprintf(nbuf, sizeof(nbuf), "%s: %s",
+                                 loop->cfg.display_name[0] ? loop->cfg.display_name : "You", ct);
+                        se64_cloop_enqueue_hud_notify_(loop, nbuf, "UIMenuFocus");
+                        loop->shm_dirty = 1u;
+                    } else if (btn == 3) {
+                        loop->checkpoint_save_requested = 1u;
+                        se64_cloop_enqueue_hud_notify_(
+                            loop,
+                            is_de ? "Co-op: Speichere Welt-Checkpoint..." : "Co-op: Saving world checkpoint...",
+                            "UIMenuOK"
+                        );
+                    }
+                }
+            }
+        }
+
+        /* 5e3. In-world A/E Partner Interaction (instant proximity revive if downed, else crosshair partner menu). */
+        if (loop->interact_partner_req) {
+            loop->interact_partner_req = 0u;
+            if (loop->interact_last_ns == 0u || now_ns < loop->interact_last_ns ||
+                (now_ns - loop->interact_last_ns) >= UINT64_C(800000000)) {
+                if (se64_cloop_start_ally_revive_(loop, 0u, 1)) {
+                    loop->interact_last_ns = now_ns;
+                    ++loop->inworld_revives_started;
+                } else {
+                    uint32_t xhair_h = 0u;
+                    if (se64_wh_try_load_u32(c, loop->last_wh_pose.player_va + SE64_COOP_OFF_PLAYER_ACTIVATE_TARGET,
+                                             &xhair_h) && xhair_h != 0u) {
+                        for (uint32_t pi = 0u; pi < SE64_COOP_MAX_REMOTE_PLAYERS; ++pi) {
+                            const Se64CoopActivePuppet64 *pp = &loop->active.puppets[pi];
+                            if (pp->active && pp->ref_handle != 0u && pp->ref_handle == xhair_h) {
+                                loop->interact_last_ns        = now_ns;
+                                loop->native_menu_partner_pid = pp->player_id;
+                                loop->native_menu_open_req    = (uint8_t)SE64_COOP_NMENU_PARTNER;
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        /* 5e4. Open native Skyrim MessageBoxMenu on request (Main Co-op Menu or Partner Crosshair Menu). */
+        if (loop->native_menu_open_req != SE64_COOP_NMENU_NONE &&
+            (loop->native_menu_last_open_ns == 0u || now_ns < loop->native_menu_last_open_ns ||
+             (now_ns - loop->native_menu_last_open_ns) >= UINT64_C(1200000000))) {
+            uint8_t req = loop->native_menu_open_req;
+            loop->native_menu_open_req = (uint8_t)SE64_COOP_NMENU_NONE;
+
+            const Se64CoopHudMember64 *partner = NULL;
+            int any_downed = 0;
+            uint32_t online = loop->hud.welcomed ? 1u : 0u;
+            for (uint32_t ri = 0u; ri < SE64_COOP_MAX_REMOTE_PLAYERS; ++ri) {
+                const Se64CoopHudMember64 *rm = &loop->hud.roster[ri];
+                if (!rm->occupied || rm->player_id == 0u) continue;
+                if (rm->player_id == loop->hud.local_player_id) continue;
+                ++online;
+                if (rm->downed) any_downed = 1;
+                if (!partner || (req == SE64_COOP_NMENU_PARTNER && rm->player_id == loop->native_menu_partner_pid)) {
+                    partner = rm;
+                }
+            }
+
+            char body[360];
+            const char *btns[6];
+            uint32_t nbtns = 0u;
+            uint8_t btn2_rev = 0u;
+            if (req == SE64_COOP_NMENU_PARTNER && partner) {
+                const char *pn = partner->name[0] ? partner->name : "Partner";
+                if (is_de) {
+                    snprintf(body, sizeof(body), "%s (Skyrim Co-op)\nWelt: %s | Ping: %u ms",
+                             pn, loop->hud.world_name[0] ? loop->hud.world_name : "default",
+                             (unsigned)partner->rtt_ms);
+                    btns[0] = "Ruf: Folge mir!";
+                    btns[1] = "Ruf: Warte kurz!";
+                    btns[2] = "Ruf: Bereit!";
+                    btns[3] = "Welt speichern";
+                    btns[4] = "Schliessen";
+                } else {
+                    snprintf(body, sizeof(body), "%s (Skyrim Co-op)\nWorld: %s | Ping: %u ms",
+                             pn, loop->hud.world_name[0] ? loop->hud.world_name : "default",
+                             (unsigned)partner->rtt_ms);
+                    btns[0] = "Callout: Follow me!";
+                    btns[1] = "Callout: Wait up!";
+                    btns[2] = "Callout: Ready!";
+                    btns[3] = "Save World";
+                    btns[4] = "Close";
+                }
+                nbtns = 5u;
+            } else {
+                const char *wn = loop->hud.world_name[0] ? loop->hud.world_name : "default";
+                if (partner) {
+                    const char *pn = partner->name[0] ? partner->name : "Partner";
+                    snprintf(body, sizeof(body), "Skyrim Co-op | %s (%u/4)\nPartner: %s (%u ms)",
+                             wn, (unsigned)online, pn, (unsigned)partner->rtt_ms);
+                } else {
+                    if (is_de) {
+                        snprintf(body, sizeof(body), "Skyrim Co-op | %s (%u/4)\nWarte auf Mitspieler...",
+                                 wn, (unsigned)online);
+                    } else {
+                        snprintf(body, sizeof(body), "Skyrim Co-op | %s (%u/4)\nWaiting for partner...",
+                                 wn, (unsigned)online);
+                    }
+                }
+                btn2_rev = any_downed ? 1u : 0u;
+                if (is_de) {
+                    btns[0] = "Zum Partner reisen";
+                    btns[1] = "Gruppe folgen";
+                    btns[2] = any_downed ? "Partner wiederbeleben" : "Welt speichern";
+                    btns[3] = "Ruf: Hierher!";
+                    btns[4] = "Ruf: Bereit!";
+                    btns[5] = "Schliessen";
+                } else {
+                    btns[0] = "Travel to Partner";
+                    btns[1] = "Follow Group";
+                    btns[2] = any_downed ? "Revive Partner" : "Save World";
+                    btns[3] = "Callout: Over here!";
+                    btns[4] = "Callout: Ready!";
+                    btns[5] = "Close";
+                }
+                nbtns = 6u;
+                req = (uint8_t)SE64_COOP_NMENU_MAIN;
+            }
+
+            loop->native_menu_last_cb_seq = *se64_coop_msgbox_seq_ptr64_();
+            if (se64_coop_call_create_message_box(c, body, SE64_COOP_THUNK_MSGBOX_CB, btns, nbtns) == SE64_WH_OK) {
+                loop->native_menu_active_kind    = req;
+                loop->native_menu_btn2_is_revive = btn2_rev;
+                loop->native_menu_last_open_ns   = now_ns;
+                ++loop->native_menus_opened;
+            }
+        }
+
+        /* 5e5. Drain rate-limited native Skyrim top-left HUD Notification queue. */
+        if (loop->notify_count > 0u &&
+            (loop->last_notify_ns == 0u || now_ns < loop->last_notify_ns ||
+             (now_ns - loop->last_notify_ns) >= SE64_COOP_NOTIFY_MIN_GAP_NS)) {
+            Se64CoopNativeNotify64 item = loop->notify_ring[loop->notify_head];
+            loop->notify_head = (loop->notify_head + 1u) % SE64_COOP_NOTIFY_RING_CAP;
+            --loop->notify_count;
+            const char *snd = item.sound[0] ? item.sound : NULL;
+            if (se64_coop_call_debug_notification(c, item.text, snd, 0) == SE64_WH_OK) {
+                loop->last_notify_ns = now_ns;
+                se64_cloop_copy_str_(loop->last_notify_text, sizeof(loop->last_notify_text), item.text);
+                ++loop->native_hud_notifies_sent;
             }
         }
     }

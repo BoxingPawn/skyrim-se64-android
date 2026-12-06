@@ -84,6 +84,8 @@ final class CoopOverlayView extends FrameLayout {
     private boolean active;
     private boolean chatOpen;
     private boolean menuOpen;
+    /* Wave 25: Default ON — Skyrim natively renders notifications, partner crosshair names, A/E revive & MessageBoxMenu. */
+    private boolean nativeUiMode = true;
     private long lastSeenChatSeq;
     private long lastRenderedHudSeq = -1L;
 
@@ -603,6 +605,7 @@ final class CoopOverlayView extends FrameLayout {
     @Override
     protected void onAttachedToWindow() {
         super.onAttachedToWindow();
+        applyNativeUiVisibility();
         attached = true;
         requestApplyInsets();
         if (active) startPolling();
@@ -613,6 +616,41 @@ final class CoopOverlayView extends FrameLayout {
         attached = false;
         stopPolling();
         super.onDetachedFromWindow();
+    }
+
+    void setNativeUiMode(boolean enabled) {
+        if (this.nativeUiMode == enabled) return;
+        this.nativeUiMode = enabled;
+        if (enabled) {
+            closePopovers();
+            if (tradeToastPill != null) tradeToastPill.setVisibility(View.GONE);
+        }
+        applyNativeUiVisibility();
+    }
+
+    boolean isNativeUiMode() {
+        return nativeUiMode;
+    }
+
+    boolean sendOpenNativeMenu() {
+        return shm != null && shm.sendOpenNativeMenu();
+    }
+
+    boolean sendInteractPartner() {
+        return shm != null && shm.sendInteractPartner();
+    }
+
+    private void applyNativeUiVisibility() {
+        int vis = nativeUiMode ? View.GONE : View.VISIBLE;
+        if (rosterPill != null) rosterPill.setVisibility(vis);
+        if (chatToggleBtn != null) chatToggleBtn.setVisibility(vis);
+        if (nativeUiMode) {
+            if (followGroupPill != null) followGroupPill.setVisibility(View.GONE);
+            if (reviveAllyBtn != null) reviveAllyBtn.setVisibility(View.GONE);
+            if (dlgQuickJoinPill != null) dlgQuickJoinPill.setVisibility(View.GONE);
+            if (tradeToastPill != null) tradeToastPill.setVisibility(View.GONE);
+            if (menuPopover != null) menuPopover.setVisibility(View.GONE);
+        }
     }
 
     void setActive(boolean value) {
@@ -714,14 +752,18 @@ final class CoopOverlayView extends FrameLayout {
     }
 
     private void renderSnapshot(CoopShmBridge.HudSnapshot s) {
-        renderRoster(s);
+        if (!nativeUiMode) {
+            renderRoster(s);
+            renderChat(s);
+            if (menuOpen) {
+                renderMenuPopover(s);
+            }
+        } else {
+            applyNativeUiVisibility();
+        }
         renderLeash(s);
         renderDowned(s);
-        renderChat(s);
         renderDialogue(s);
-        if (menuOpen) {
-            renderMenuPopover(s);
-        }
     }
 
     private static void appendSpan(SpannableStringBuilder sb, String text, int color, boolean bold) {

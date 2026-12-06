@@ -77,8 +77,11 @@ enum Se64CoopLifeState64 {
 #define SE64_COOP_EXTRA_TYPE_GHOST         0x1fu  /* ExtraGhost type byte */
 
 /* PlayerCharacter specific */
+#define SE64_COOP_OFF_PLAYER_ACTIVATE_TARGET 0x9c0u /* ObjectRefHandle activateTarget (0x140767060) */
 #define SE64_COOP_OFF_PLAYER_AI_DRIVEN_B   0xbe2u /* uint8_t flags; bit 3 (0x08) = kAIDriven */
 #define SE64_COOP_PLAYER_AI_DRIVEN_BIT     UINT8_C(0x08)
+/* Synthetic callback thunk inside [SE64_SKSE_THUNK_BASE, SE64_SKSE_THUNK_END) for CreateMessageBox */
+#define SE64_COOP_THUNK_MSGBOX_CB          UINT64_C(0x0000007020000060)
 
 /* TESNPC (ActorBase, FormType 0x2b) -> TESActorBaseData (+0x30) */
 #define SE64_COOP_OFF_ACTORBASE_DATA       0x30u  /* TESActorBaseData subobject */
@@ -202,6 +205,10 @@ enum Se64CoopLifeState64 {
 #define SE64_COOP_RVA_FN_BSFIXEDSTRING_DTOR         UINT32_C(0x00cee160) /* void (BSFixedString*) */
 #define SE64_COOP_RVA_FN_TESFORM_GET_NAME           UINT32_C(0x001e2bd0) /* const char* (TESForm*) */
 #define SE64_COOP_RVA_FN_SKY_SET_WEATHER            UINT32_C(0x0040e200) /* void (Sky*, TESWeather*, bool abOverride, bool abAccelerate) */
+#define SE64_COOP_RVA_FN_DEBUG_NOTIFICATION         UINT32_C(0x0097c0b0) /* void (const char* msg, const char* sound, bool cancel) */
+#define SE64_COOP_RVA_FN_CREATE_MESSAGE_BOX         UINT32_C(0x0094d000) /* void (const char* body, void(*cb)(u8), u8, u32 prio, u32 depth, ...btn, NULL) */
+#define SE64_COOP_RVA_FN_ACTOR_SET_TEAMMATE         UINT32_C(0x0068f8c0) /* void (Actor*, bool teammate, bool canDoFavor) */
+#define SE64_COOP_RVA_FN_ACTOR_ADD_SPELL            UINT32_C(0x006c34d0) /* bool (Actor*, SpellItem*) */
 
 /* Convenience VA macros */
 #define SE64_COOP_VA(rva)                           (SE64_WH_IMAGE_BASE + (uint64_t)(rva))
@@ -310,6 +317,10 @@ static const Se64WhCodePin64 SE64_COOP_HOOK_PINS64[] = {
     { UINT64_C(0x1406126e0), 128u, "0ed883096b8f4980c919c7033c5ad886728b9a88a6c77f60b0581f5d4f831c13", "BGSSaveLoadManager_Load_prolog" },
     { UINT64_C(0x140617560), 128u, "8ecacadec08f1a9a3792080751be1c5faffd67564e9d106b8617627ad0162843", "BGSSaveLoadManager_Load_Impl_prolog" },
     { UINT64_C(0x14040e200),  64u, "d0a516764bfcf8f611a31b1a6c0674f184b6fbac47c44e4362a7d5d2929d2cc4", "Sky_SetWeather_prolog" },
+    { UINT64_C(0x14097c0b0),  32u, "0b40b17974f80362a3ff048c133bbe0f8e578608e11271dfa1d6b951a7215780", "DebugNotification_prolog" },
+    { UINT64_C(0x14094d000),  32u, "d20dbf0013252611b5c1f341e4d0d9d69125711cfe343bed2d8daa67c33ea1f9", "CreateMessageBox_prolog" },
+    { UINT64_C(0x14068f8c0),  32u, "f7f33e9cc68a4e6edf866473a65a27ad9eebbb5d54f693aed5bc8e8ef046d9a2", "Actor_SetPlayerTeammate_prolog" },
+    { UINT64_C(0x1406c34d0),  32u, "41f1c9ca9b30ddfe294a8632c3f4ead153dadba7aed0859a9bca4b24cb47921d", "Actor_AddSpell_prolog" },
 };
 
 #define SE64_COOP_HOOK_PIN_COUNT \
@@ -1554,6 +1565,124 @@ static inline int se64_coop_call_sky_set_weather(
     int rc = se64_coop_guest_call64(c, &call, NULL);
     if (rc == SE64_WH_OK && changed_out) *changed_out = 1;
     return rc;
+}
+
+/* TU-local callback handshake for native Skyrim CreateMessageBox (zero _Thread_local, Gate G2 safe). */
+static inline volatile uint32_t *se64_coop_msgbox_seq_ptr64_(void) {
+    static volatile uint32_t s_seq = 0u;
+    return &s_seq;
+}
+static inline volatile int32_t *se64_coop_msgbox_btn_ptr64_(void) {
+    static volatile int32_t s_btn = -1;
+    return &s_btn;
+}
+
+static inline int se64_coop_write_cstr_scratch_(SeCpu *c, uint64_t va, const char *s, size_t max_bytes) {
+    if (!c || !va || !s || max_bytes < 2u) return 0;
+    size_t n = strlen(s);
+    if (n >= max_bytes) n = max_bytes - 1u;
+    for (size_t i = 0u; i < n; ++i) {
+        if (!se64_coop_try_store_u8(c, va + (uint64_t)i, (uint8_t)s[i])) return 0;
+    }
+    return se64_coop_try_store_u8(c, va + (uint64_t)n, 0u);
+}
+
+/* Native Skyrim top-left HUD Notification (DebugNotification @ 0x14097c0b0). */
+static inline int se64_coop_call_debug_notification(
+    SeCpu *c, const char *text, const char *sound, int cancel_if_queued
+) {
+    if (!c || !text || !text[0]) return SE64_WH_ERR_ARG;
+    const uint64_t scratch_sz = 320u;
+    if (c->r[4] < (uint64_t)0x2000u + scratch_sz) return SE64_WH_ERR_MEMORY;
+    uint64_t base = (c->r[4] - scratch_sz) & ~UINT64_C(0xf);
+    uint64_t text_va = base;
+    uint64_t sound_va = 0u;
+    if (!se64_coop_write_cstr_scratch_(c, text_va, text, 240u)) return SE64_WH_ERR_MEMORY;
+    if (sound && sound[0]) {
+        sound_va = base + 240u;
+        if (!se64_coop_write_cstr_scratch_(c, sound_va, sound, 64u)) return SE64_WH_ERR_MEMORY;
+    }
+    Se64CoopWin64Call64 call;
+    memset(&call, 0, sizeof(call));
+    call.va        = SE64_COOP_VA(SE64_COOP_RVA_FN_DEBUG_NOTIFICATION);
+    call.arg_count = 3u;
+    call.iargs[0]  = text_va;
+    call.iargs[1]  = sound_va;
+    call.iargs[2]  = cancel_if_queued ? 1u : 0u;
+    return se64_coop_guest_call_with_scratch64(c, &call, scratch_sz, NULL);
+}
+
+/* Native Skyrim multi-button MessageBoxMenu (CreateMessageBox @ 0x14094d000).
+ * Supports 1..6 buttons plus NULL terminator (12 Win64 args max). */
+static inline int se64_coop_call_create_message_box(
+    SeCpu *c, const char *body, uint64_t cb_va, const char *const *buttons, uint32_t btn_count
+) {
+    if (!c || !body || !body[0] || !buttons || btn_count == 0u || btn_count > 6u)
+        return SE64_WH_ERR_ARG;
+    const uint64_t scratch_sz = 1024u;
+    if (c->r[4] < (uint64_t)0x2000u + scratch_sz) return SE64_WH_ERR_MEMORY;
+    uint64_t base = (c->r[4] - scratch_sz) & ~UINT64_C(0xf);
+    uint64_t body_va = base;
+    if (!se64_coop_write_cstr_scratch_(c, body_va, body, 384u)) return SE64_WH_ERR_MEMORY;
+
+    Se64CoopWin64Call64 call;
+    memset(&call, 0, sizeof(call));
+    call.va        = SE64_COOP_VA(SE64_COOP_RVA_FN_CREATE_MESSAGE_BOX);
+    call.iargs[0]  = body_va;
+    call.iargs[1]  = cb_va; /* void (*cb)(uint8_t btnIdx) or 0 */
+    call.iargs[2]  = 0u;
+    call.iargs[3]  = 4u;    /* priority */
+    call.iargs[4]  = 10u;   /* depth */
+    uint64_t cur = base + 384u;
+    for (uint32_t i = 0u; i < btn_count; ++i) {
+        const char *bl = (buttons[i] && buttons[i][0]) ? buttons[i] : "OK";
+        if (!se64_coop_write_cstr_scratch_(c, cur, bl, 96u)) return SE64_WH_ERR_MEMORY;
+        call.iargs[5u + i] = cur;
+        cur += 96u;
+    }
+    call.iargs[5u + btn_count] = 0u; /* NULL terminator for varargs */
+    call.arg_count = (uint8_t)(6u + btn_count);
+    return se64_coop_guest_call_with_scratch64(c, &call, scratch_sz, NULL);
+}
+
+/* Native Actor::SetPlayerTeammate (0x14068f8c0): marks puppet as genuine Skyrim player ally. */
+static inline int se64_coop_call_set_player_teammate(
+    SeCpu *c, uint64_t actor_va, int teammate, int can_do_favor
+) {
+    if (!c || !actor_va) return SE64_WH_ERR_ARG;
+    if (se64_coop_validate_actor64(c, actor_va) != SE64_WH_OK) return SE64_WH_ERR_BAD_TYPE;
+    Se64CoopWin64Call64 call;
+    memset(&call, 0, sizeof(call));
+    call.va        = SE64_COOP_VA(SE64_COOP_RVA_FN_ACTOR_SET_TEAMMATE);
+    call.arg_count = 3u;
+    call.iargs[0]  = actor_va;
+    call.iargs[1]  = teammate ? 1u : 0u;
+    call.iargs[2]  = can_do_favor ? 1u : 0u;
+    return se64_coop_guest_call64(c, &call, NULL);
+}
+
+/* Native Actor::AddSpell (0x1406c34d0): grants SpellItem* into Actor's real Skyrim spellbook. */
+static inline int se64_coop_call_add_spell(
+    SeCpu *c, uint64_t actor_va, uint64_t spell_va, uint8_t *added_out
+) {
+    if (added_out) *added_out = 0u;
+    if (!c || !actor_va || !spell_va) return SE64_WH_ERR_ARG;
+    if (se64_coop_validate_actor64(c, actor_va) != SE64_WH_OK) return SE64_WH_ERR_BAD_TYPE;
+    uint8_t ft = 0u;
+    if (!se64_wh_try_load_u8(c, spell_va + SE64_WH_OFF_FORM_TYPE, &ft) || ft != 0x16u) {
+        return SE64_WH_ERR_BAD_TYPE;
+    }
+    Se64CoopWin64Call64 call;
+    memset(&call, 0, sizeof(call));
+    call.va        = SE64_COOP_VA(SE64_COOP_RVA_FN_ACTOR_ADD_SPELL);
+    call.arg_count = 2u;
+    call.iargs[0]  = actor_va;
+    call.iargs[1]  = spell_va;
+    uint64_t rax = 0u;
+    int rc = se64_coop_guest_call64(c, &call, &rax);
+    if (rc != SE64_WH_OK) return rc;
+    if (added_out) *added_out = (rax & 0xffu) ? 1u : 0u;
+    return SE64_WH_OK;
 }
 
 #ifdef __cplusplus

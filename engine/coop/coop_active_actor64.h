@@ -255,6 +255,8 @@ typedef struct Se64CoopActiveWorld64 {
     Se64CoopAppearanceSnapshot64 slot_target_app[SE64_COOP_MAX_REMOTE_PLAYERS];
     uint8_t                      slot_has_app[SE64_COOP_MAX_REMOTE_PLAYERS];
     uint32_t                     slot_app_ver[SE64_COOP_MAX_REMOTE_PLAYERS];
+    char                         slot_display_name[SE64_COOP_MAX_REMOTE_PLAYERS][SE64_COOP_APPEAR_NAME_CAP];
+    uint8_t                      slot_name_dirty[SE64_COOP_MAX_REMOTE_PLAYERS];
     Se64CoopPendingAnimEvt64     slot_evt_q[SE64_COOP_MAX_REMOTE_PLAYERS][SE64_COOP_ACTIVE_PENDING_EVT_CAP];
     uint8_t                      slot_evt_count[SE64_COOP_MAX_REMOTE_PLAYERS];
     Se64CoopPendingSpellCast64   slot_cast_q[SE64_COOP_MAX_REMOTE_PLAYERS][SE64_COOP_ACTIVE_PENDING_CAST_CAP];
@@ -412,6 +414,24 @@ static inline void se64_coop_active_init64(Se64CoopActiveWorld64 *act, int enabl
     se64_coop_active_anchor_init64(&act->anchor, 0);
 }
 
+/* Store roster display name for a remote player slot so Skyrim's crosshair shows their real name immediately. */
+static inline int se64_coop_active_set_slot_name64(
+    Se64CoopActiveWorld64 *act, uint16_t slot, const char *display_name
+) {
+    if (!act || slot >= SE64_COOP_MAX_REMOTE_PLAYERS || !display_name || !display_name[0])
+        return SE64_COOP_ACT_ERR_ARG;
+    char buf[SE64_COOP_APPEAR_NAME_CAP];
+    size_t n = strlen(display_name);
+    if (n >= sizeof(buf)) n = sizeof(buf) - 1u;
+    memcpy(buf, display_name, n);
+    buf[n] = '\0';
+    if (strcmp(act->slot_display_name[slot], buf) != 0) {
+        memcpy(act->slot_display_name[slot], buf, n + 1u);
+        act->slot_name_dirty[slot] = 1u;
+    }
+    return SE64_COOP_ACT_OK;
+}
+
 static inline void se64_coop_active_set_slot_appearance64(Se64CoopActiveWorld64 *act,
                                                           uint16_t slot,
                                                           uint32_t race_form_id,
@@ -452,6 +472,8 @@ static inline void se64_coop_active_clear_slot_targets64(Se64CoopActiveWorld64 *
     act->slot_app_ver[slot] = 0u;
     act->slot_evt_count[slot] = 0u;
     act->slot_cast_count[slot] = 0u;
+    act->slot_display_name[slot][0] = '\0';
+    act->slot_name_dirty[slot] = 0u;
 }
 
 static inline void se64_coop_active_set_slot_equipment64(
@@ -763,6 +785,11 @@ static inline int se64_coop_active_spawn_puppet_(Se64CoopActiveWorld64 *act,
             ++act->pvis_stats.appearance_applies;
         }
     }
+    /* Wave 25: Always apply roster display name on slot TESNPC so Skyrim crosshair shows real partner name. */
+    if (act->pvis_pins_ok && slot < SE64_COOP_MAX_REMOTE_PLAYERS && act->slot_display_name[slot][0] != '\0') {
+        (void)se64_coop_call_set_full_name(c, base_va, act->slot_display_name[slot]);
+        act->slot_name_dirty[slot] = 0u;
+    }
 
     uint64_t cell_va = local_pose->parent_cell_va;
     if (!cell_va) return SE64_COOP_ACT_ERR_BAD_STATE;
@@ -820,6 +847,8 @@ static inline int se64_coop_active_spawn_puppet_(Se64CoopActiveWorld64 *act,
     (void)se64_coop_call_set_not_show_stealth(c, refr_va, 1);
     uint8_t safety_ok = (se64_coop_actor_set_essential_bit(c, refr_va, 1) == SE64_WH_OK) ? 1u : 0u;
     (void)se64_coop_actor_set_ignore_friendly_hits(c, refr_va, 1);
+    /* Wave 25: Mark puppet as a genuine Skyrim player teammate (friendly crosshair, NPC/guard ally). */
+    (void)se64_coop_call_set_player_teammate(c, refr_va, 1, 0);
 
     memset(p, 0, sizeof(*p));
     p->active                = 1u;
@@ -920,6 +949,14 @@ static inline int se64_coop_active_sync_puppets64(
             ++act->stats.puppets_lost;
             memset(p, 0, sizeof(*p));
             continue;
+        }
+
+        /* Wave 25: Keep native Skyrim crosshair name synced whenever roster display name updates. */
+        if (act->pvis_pins_ok && s < SE64_COOP_MAX_REMOTE_PLAYERS &&
+            act->slot_name_dirty[s] && act->slot_display_name[s][0] != '\0' && p->base_npc_va != 0u) {
+            if (se64_coop_call_set_full_name(c, p->base_npc_va, act->slot_display_name[s]) == SE64_WH_OK) {
+                act->slot_name_dirty[s] = 0u;
+            }
         }
 
         /* Ensure restrained + dont-move remain armed for animation-ready puppet lock. */

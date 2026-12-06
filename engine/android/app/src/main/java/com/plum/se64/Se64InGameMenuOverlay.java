@@ -65,6 +65,7 @@ final class Se64InGameMenuOverlay extends FrameLayout implements Closeable {
     interface Host {
         void onCoopEnabled();
         void onCoopDisabled();
+        void onCoopNativeUiChanged(boolean nativeUi);
         void onTouchModeChanged(Se64ConfigStore.TouchMode mode, int opacityPct, boolean contextAdaptive);
         void onVoiceConfigChanged(Se64ConfigStore.VoiceMode mode, int vadThresholdPct, int masterVolumePct);
         void onRequestMicPermission();
@@ -124,6 +125,8 @@ final class Se64InGameMenuOverlay extends FrameLayout implements Closeable {
     private LinearLayout coopPartyBox;
     private Button coopSaveCkptBtn;
     private Button coopFollowBtn;
+    private Button coopNativeMenuBtn;
+    private Button coopNativeUiToggleBtn;
     private Button chatToggleBtn;
     private LinearLayout coopLiveChatSection;
     private LinearLayout coopChatLines;
@@ -165,6 +168,7 @@ final class Se64InGameMenuOverlay extends FrameLayout implements Closeable {
     private int curTouchOpacity = 55;
     private boolean curTouchAdaptive = true;
     private boolean curHandleAutoHide = true;
+    private boolean curCoopNativeUi = true;
     private Se64ConfigStore.VoiceMode curVoiceMode = Se64ConfigStore.VoiceMode.VAD;
     private int curVadThreshold = 18;
     private int curMasterVol = 100;
@@ -194,6 +198,7 @@ final class Se64InGameMenuOverlay extends FrameLayout implements Closeable {
         this.curTouchOpacity = ui.touchOpacity;
         this.curTouchAdaptive = ui.touchContextAdaptive;
         this.curHandleAutoHide = ui.menuHandleAutoHide;
+        this.curCoopNativeUi = ui.coopNativeUiMode;
         this.curVoiceMode = ui.voiceMode;
         this.curVadThreshold = ui.voiceVadThreshold;
         this.curMasterVol = ui.voiceMasterVolume;
@@ -492,6 +497,30 @@ final class Se64InGameMenuOverlay extends FrameLayout implements Closeable {
             }
         });
         col.addView(coopSaveCkptBtn, topLp(5));
+
+        /* Wave 25: Open native Skyrim MessageBoxMenu Co-op UI + Toggle Native In-Game Mode */
+        coopNativeMenuBtn = Se64SkyrimTheme.makePrimaryButton(ctx, density,
+                tr("\u2726 SKYRIM CO-OP MEN\u00DC IM SPIEL", "\u2726 OPEN NATIVE SKYRIM CO-OP MENU"));
+        coopNativeMenuBtn.setMinimumHeight(dp(32));
+        coopNativeMenuBtn.setMinHeight(dp(32));
+        coopNativeMenuBtn.setTextSize(TypedValue.COMPLEX_UNIT_SP, 10.0f);
+        coopNativeMenuBtn.setOnClickListener(v -> {
+            shm.sendOpenNativeMenu();
+            setMenuOpen(false);
+        });
+        col.addView(coopNativeMenuBtn, topLp(5));
+
+        coopNativeUiToggleBtn = makeCompactBtn(ctx, "");
+        coopNativeUiToggleBtn.setTextSize(TypedValue.COMPLEX_UNIT_SP, 9.8f);
+        coopNativeUiToggleBtn.setOnClickListener(v -> {
+            curCoopNativeUi = !curCoopNativeUi;
+            persistUiConfig();
+            refreshNativeUiToggleText();
+            if (host != null) host.onCoopNativeUiChanged(curCoopNativeUi);
+            updateHandleAlpha(false);
+        });
+        refreshNativeUiToggleText();
+        col.addView(coopNativeUiToggleBtn, topLp(4));
 
         /* Collapsible Chat */
         chatToggleBtn = makeCollapsibleHeader(ctx, tr("\u25B8 GRUPPEN-CHAT", "\u25B8 PARTY CHAT"));
@@ -1151,6 +1180,7 @@ final class Se64InGameMenuOverlay extends FrameLayout implements Closeable {
         cfg.touchOpacity = curTouchOpacity;
         cfg.touchContextAdaptive = curTouchAdaptive;
         cfg.menuHandleAutoHide = curHandleAutoHide;
+        cfg.coopNativeUiMode = curCoopNativeUi;
         cfg.voiceMode = curVoiceMode;
         cfg.voiceVadThreshold = curVadThreshold;
         cfg.voiceMasterVolume = curMasterVol;
@@ -1307,11 +1337,35 @@ final class Se64InGameMenuOverlay extends FrameLayout implements Closeable {
         quickMicMeterFill.setBackgroundColor(activeTx ? 0xFF4CD980 : 0xFF566B60);
     }
 
+    private void refreshNativeUiToggleText() {
+        if (coopNativeUiToggleBtn == null) return;
+        if (curCoopNativeUi) {
+            coopNativeUiToggleBtn.setText(tr(
+                    "\u2713 CO-OP UI: NATIV IM SPIEL (OVERLAY AUS)",
+                    "\u2713 CO-OP UI: NATIVE IN-GAME (HIDE OVERLAY)"));
+            coopNativeUiToggleBtn.setTextColor(Se64SkyrimTheme.STATUS_OK);
+        } else {
+            coopNativeUiToggleBtn.setText(tr(
+                    "CO-OP UI: KLASSISCHES ANDROID-OVERLAY",
+                    "CO-OP UI: CLASSIC ANDROID OVERLAY"));
+            coopNativeUiToggleBtn.setTextColor(Se64SkyrimTheme.TEXT_PRIMARY);
+        }
+    }
+
     private void updateHandleAlpha(boolean importantActivity) {
         if (menuOpen) {
+            handleBtn.setVisibility(View.VISIBLE);
             handleBtn.setAlpha(0.88f);
             return;
         }
+        /* Wave 25: In Native In-Game UI mode during Co-op, hide floating top pill completely
+         * (Select+Start / L3+R3 opens Skyrim's native Co-op menu; Select+L1 or top swipe opens drawer). */
+        if (curCoopNativeUi && CoopSidecarManager.isCoopEnabled(runDir)) {
+            handleBtn.setAlpha(0.0f);
+            handleBtn.setVisibility(View.INVISIBLE);
+            return;
+        }
+        handleBtn.setVisibility(View.VISIBLE);
         if (importantActivity) {
             lastHandlePulseMs = System.currentTimeMillis();
         }

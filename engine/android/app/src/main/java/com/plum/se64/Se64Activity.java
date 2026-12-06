@@ -65,7 +65,8 @@ public class Se64Activity extends SDLActivity {
     private CoopOverlayView coopOverlay;    /* null when solo (se64.coop absent) */
     private Se64SkseOverlayView skseOverlay; /* null unless SKSE/Prisma/SMF UI mod deployed */
     private Se64InGameMenuOverlay inGameMenu; /* unified Skyrim side-drawer menu: Co-op + Voice + Touch + Tools */
-    private boolean selectButtonHeld; /* tracks Select/Back gamepad chord for Select+L1 (menu) / Select+R1 (mic) */
+    private boolean selectButtonHeld; /* tracks Select/Back gamepad chord for Select+L1 (menu) / Select+R1 (mic) / Select+Start (native Co-op) */
+    private boolean l3ButtonHeld; /* tracks L3 for L3+R3 native Skyrim Co-op MessageBoxMenu chord */
     private Se64SkseUiShmBridge ctxShmBridge; /* lock-free live game-context telemetry for adaptive touch */
     private Se64PerfCtlBridge perfCtlBridge;  /* nt85: live color grade + ADPF/thermal/VFS telemetry */
     private int timedAutosaveMin;
@@ -635,6 +636,9 @@ public class Se64Activity extends SDLActivity {
         inGameMenu = new Se64InGameMenuOverlay(this, runDir, filesDir, new Se64InGameMenuOverlay.Host() {
             @Override public void onCoopEnabled() { initCoopIfEnabled(); }
             @Override public void onCoopDisabled() { teardownCoop(); }
+            @Override public void onCoopNativeUiChanged(boolean nativeUi) {
+                if (coopOverlay != null) coopOverlay.setNativeUiMode(nativeUi);
+            }
             @Override public void onTouchModeChanged(Se64ConfigStore.TouchMode mode, int opacityPct, boolean contextAdaptive) {
                 if (touchControls != null) {
                     touchControls.setOpacityPercent(opacityPct);
@@ -1034,6 +1038,19 @@ public class Se64Activity extends SDLActivity {
                 if (voiceEngine != null && voiceEngine.isPttHeld()) voiceEngine.setPttHeld(false);
             }
         }
+        if (keyCode == KeyEvent.KEYCODE_BUTTON_THUMBL) {
+            if (action == KeyEvent.ACTION_DOWN) l3ButtonHeld = true;
+            else if (action == KeyEvent.ACTION_UP) l3ButtonHeld = false;
+        }
+        /* Wave 25: Select+Start or L3+R3 opens Skyrim's native MessageBoxMenu Co-op UI directly in-game! */
+        if (((selectButtonHeld && keyCode == KeyEvent.KEYCODE_BUTTON_START)
+                || (l3ButtonHeld && keyCode == KeyEvent.KEYCODE_BUTTON_THUMBR))
+                && coopOverlay != null) {
+            if (action == KeyEvent.ACTION_DOWN && event.getRepeatCount() == 0) {
+                coopOverlay.sendOpenNativeMenu();
+            }
+            return true;
+        }
         if (selectButtonHeld && keyCode == KeyEvent.KEYCODE_BUTTON_L1) {
             if (action == KeyEvent.ACTION_DOWN && event.getRepeatCount() == 0 && inGameMenu != null) {
                 inGameMenu.toggleMenu();
@@ -1057,6 +1074,25 @@ public class Se64Activity extends SDLActivity {
         /* When the Side-Drawer is open, route Gamepad navigation (D-Pad / A / B / L1 / R1) to the menu */
         if (inGameMenu != null && inGameMenu.isMenuOpen() && inGameMenu.handleGamepadKey(event)) {
             return true;
+        }
+
+        /* Wave 25: In-world Activate (Gamepad A / Keyboard E) near a downed ally or aimed at partner puppet.
+         * Never consumes the key so normal doors/chests/NPCs still activate normally in Skyrim. */
+        if (coopOverlay != null
+                && action == KeyEvent.ACTION_DOWN
+                && event.getRepeatCount() == 0
+                && (keyCode == KeyEvent.KEYCODE_BUTTON_A || keyCode == KeyEvent.KEYCODE_E)
+                && (inGameMenu == null || !inGameMenu.isMenuOpen())) {
+            int blockedMenus = Se64SkseUiShmBridge.CTX_MAIN_MENU
+                    | Se64SkseUiShmBridge.CTX_LOADING
+                    | Se64SkseUiShmBridge.CTX_DIALOGUE
+                    | Se64SkseUiShmBridge.CTX_INVENTORY
+                    | Se64SkseUiShmBridge.CTX_MAP
+                    | Se64SkseUiShmBridge.CTX_LOCKPICK
+                    | Se64SkseUiShmBridge.CTX_TEXT_INPUT;
+            if (lastCtxFlags <= 0 || (lastCtxFlags & blockedMenus) == 0) {
+                coopOverlay.sendInteractPartner();
+            }
         }
 
         if (action == KeyEvent.ACTION_DOWN) {
@@ -1153,6 +1189,13 @@ public class Se64Activity extends SDLActivity {
 
     private void wireRuntime() {
         if (startupFailed) return;
+        /* Wave 25: Propagate Android system locale (DE/EN) into C11 native Skyrim Co-op HUD & menus. */
+        try {
+            String lang = java.util.Locale.getDefault().getLanguage();
+            if (lang != null && !lang.isEmpty()) {
+                android.system.Os.setenv("SE64_LANG", lang, true);
+            }
+        } catch (Throwable ignore) {}
         String nativeLibDir = getApplicationInfo().nativeLibraryDir;
         File output = new File(runDir, "native.bin");
         try {

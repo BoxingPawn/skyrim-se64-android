@@ -10286,8 +10286,18 @@ static inline void se64_skse_on_present64(Se64SkseRuntime64 *rt, SeCpu *c, uint6
 }
 
 static inline int se64_skse_dispatch64(Se64SkseRuntime64 *rt, SeCpu *c, uint64_t target) {
-    if (!rt || !c || !SE64_SKSE_IS_THUNK(target)) return -1;
-    if (!rt->enabled || !rt->pins_verified) return -1;
+    if (!c || !SE64_SKSE_IS_THUNK(target)) return -1;
+    if (target == SE64_SKSE_THUNK_COOP_MSGBOX_CB) {
+        uint8_t btn = (uint8_t)(c->r[1] & 0xffu);
+        *se64_coop_msgbox_btn_ptr64_() = (int32_t)btn;
+        *se64_coop_msgbox_seq_ptr64_() = *se64_coop_msgbox_seq_ptr64_() + 1u;
+        uint64_t ret_rip = 0u;
+        if (!se64_wh_try_load_u64(c, c->r[4], &ret_rip)) return -1;
+        c->r[4] += 8u;
+        c->rip = ret_rip;
+        return 0;
+    }
+    if (!rt || !rt->enabled || !rt->pins_verified) return -1;
     if (target == SE64_SKSE_THUNK_PAPYRUS_DISPATCH) {
         return se64_skse_handle_papyrus_dispatch64(rt, c);
     }
