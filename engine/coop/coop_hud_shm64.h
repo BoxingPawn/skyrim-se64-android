@@ -96,7 +96,8 @@ enum Se64CoopCmdKind {
     SE64_COOP_CMD_GIVE_ITEM         = 6u, /* arg0 = count (>0), arg1 = form_id, flags = target_player_id, text = item_name */
     SE64_COOP_CMD_FOLLOW_GROUP      = 7u, /* follow party leader through load door / leash cell */
     SE64_COOP_CMD_SAVE_CHECKPOINT   = 8u, /* authority: save clean checkpoint .ess & upload snapshot */
-    SE64_COOP_CMD_REVIVE_ALLY       = 9u  /* arg1 = target_player_id (0 = auto-pick nearest downed ally) */
+    SE64_COOP_CMD_REVIVE_ALLY       = 9u, /* arg1 = target_player_id (0 = auto-pick nearest downed ally) */
+    SE64_COOP_CMD_TELEPORT_TO_PLAYER = 10u /* arg1 = target_player_id (0 = auto-pick first remote partner) */
 };
 
 /* ------------------------------------------------------------------------- POD structs */

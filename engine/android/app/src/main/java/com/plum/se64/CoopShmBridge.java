@@ -50,6 +50,7 @@ public final class CoopShmBridge implements Closeable {
     public static final int CMD_FOLLOW_GROUP = 7;
     public static final int CMD_SAVE_CHECKPOINT = 8;
     public static final int CMD_REVIVE_ALLY = 9;
+    public static final int CMD_TELEPORT_TO_PLAYER = 10;
 
     public static final int MAX_MEMBERS = 4;
     public static final int WORLD_CAP = 64;
@@ -529,6 +530,10 @@ public final class CoopShmBridge implements Closeable {
 
     public boolean sendReviveAlly(long targetPlayerId) {
         return pushCommand(CMD_REVIVE_ALLY, 0, (int) targetPlayerId, null);
+    }
+
+    public boolean sendTeleportToPlayer(long targetPlayerId) {
+        return pushCommand(CMD_TELEPORT_TO_PLAYER, 0, (int) targetPlayerId, null);
     }
 
     private String readCString(MappedByteBuffer b, int offset, int cap) {

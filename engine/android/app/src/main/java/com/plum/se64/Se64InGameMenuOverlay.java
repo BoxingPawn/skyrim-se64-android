@@ -1594,20 +1594,43 @@ final class Se64InGameMenuOverlay extends FrameLayout implements Closeable {
             detailTv.setTextSize(TypedValue.COMPLEX_UNIT_SP, 9.8f);
             card.addView(detailTv, topLp(2));
 
-            if (!isLocal && m.downed && !snap.localDowned) {
+            if (!isLocal && !snap.localDowned && m.playerId != 0L) {
                 final long targetPid = m.playerId;
-                Button revBtn = makeCompactBtn(getContext(),
-                        (snap.reviveTargetId == targetPid)
-                                ? ("\u271A " + snap.reviveProgressPct + "%")
-                                : tr("\u271A WIEDERBELEBEN", "\u271A REVIVE"));
-                revBtn.setTextColor(0xFFE8FFF0);
-                revBtn.setBackground(Se64SkyrimTheme.insetBg(density, 0xFF6BE89C));
-                revBtn.setOnClickListener(v -> {
-                    if (shm.sendReviveAlly(targetPid)) {
-                        revBtn.setText(tr("\u271A ...", "\u271A ..."));
+                final String pName = m.name.isEmpty() ? ("P" + (slot + 1)) : m.name;
+                LinearLayout actRow = new LinearLayout(getContext());
+                actRow.setOrientation(LinearLayout.HORIZONTAL);
+                actRow.setGravity(Gravity.CENTER_VERTICAL);
+
+                Button tpBtn = makeCompactBtn(getContext(),
+                        tr("\u2316 Zu " + pName, "\u2316 To " + pName));
+                tpBtn.setTextSize(TypedValue.COMPLEX_UNIT_SP, 9.5f);
+                tpBtn.setTextColor(Se64SkyrimTheme.TEXT_GOLD);
+                tpBtn.setOnClickListener(v -> {
+                    if (shm.sendTeleportToPlayer(targetPid)) {
+                        tpBtn.setText(tr("\u2316 Teleport...", "\u2316 Teleporting..."));
+                        setMenuOpen(false);
                     }
                 });
-                card.addView(revBtn, topLp(4));
+                actRow.addView(tpBtn, new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f));
+
+                if (m.downed) {
+                    Button revBtn = makeCompactBtn(getContext(),
+                            (snap.reviveTargetId == targetPid)
+                                    ? ("\u271A " + snap.reviveProgressPct + "%")
+                                    : tr("\u271A WIEDERBELEBEN", "\u271A REVIVE"));
+                    revBtn.setTextSize(TypedValue.COMPLEX_UNIT_SP, 9.5f);
+                    revBtn.setTextColor(0xFFE8FFF0);
+                    revBtn.setBackground(Se64SkyrimTheme.insetBg(density, 0xFF6BE89C));
+                    revBtn.setOnClickListener(v -> {
+                        if (shm.sendReviveAlly(targetPid)) {
+                            revBtn.setText(tr("\u271A ...", "\u271A ..."));
+                        }
+                    });
+                    LinearLayout.LayoutParams rLp = new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f);
+                    rLp.leftMargin = dp(4);
+                    actRow.addView(revBtn, rLp);
+                }
+                card.addView(actRow, topLp(4));
             }
 
             /* Per-player Mute & Volume controls for remote teammates (kills same-room echo!) */

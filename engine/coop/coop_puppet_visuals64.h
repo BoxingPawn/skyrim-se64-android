@@ -42,6 +42,7 @@ extern "C" {
 
 /* FormType byte values (TESForm +0x1a) */
 enum Se64CoopPvisFormType64 {
+    SE64_PVIS_FT_TXST = 0x07u, /* BGSTextureSet (faceDetails) */
     SE64_PVIS_FT_HDPT = 0x0cu, /* BGSHeadPart */
     SE64_PVIS_FT_RACE = 0x0eu, /* TESRace */
     SE64_PVIS_FT_SPEL = 0x16u, /* SpellItem */
@@ -2100,9 +2101,10 @@ static inline int se64_coop_pvis_configure_slot_npc64(
     flag_call.iargs[2]  = 1u;
     (void)se64_coop_guest_call64(c, &flag_call, NULL);
 
-    /* 2. Clear defaultOutfit & sleepOutfit so puppet spawns nude & cleanly wears remote player's armor. */
+    /* 2. Clear defaultOutfit, sleepOutfit & faceNPC so puppet uses its own FaceData + remote armor. */
     (void)se64_coop_call_npc_set_default_outfit(c, slot_npc_va, 0u);
     (void)se64_coop_try_store_u64(c, slot_npc_va + SE64_PVIS_OFF_NPC_SLEEP_OUTFIT, 0u);
+    (void)se64_coop_try_store_u64(c, slot_npc_va + SE64_PVIS_OFF_NPC_FACE_NPC, 0u);
 
     /* 3. Race (TESNPC+0x158). */
     uint32_t eff_race_fid = app->race_form_id ? app->race_form_id : UINT32_C(0x00013746);
@@ -2128,13 +2130,28 @@ static inline int se64_coop_pvis_configure_slot_npc64(
         (void)se64_coop_try_store_u8(c, slot_npc_va + SE64_PVIS_OFF_NPC_BODY_TINT_B, app->skin_rgb[2]);
     }
 
-    /* 6. Hair Color (BGSColorForm*). */
+    /* 6. Hair Color (BGSColorForm*) & Face Details complexion (BGSTextureSet* at HeadRelatedData+0x08). */
     if (app->hair_color_form_id != 0u) {
         uint64_t hc_va = 0u;
         uint8_t cft = 0u;
         if (se64_wh_lookup_form64(c, app->hair_color_form_id, &hc_va) == SE64_WH_OK && hc_va &&
             se64_wh_try_load_u8(c, hc_va + SE64_WH_OFF_FORM_TYPE, &cft) && cft == SE64_PVIS_FT_CLFM) {
             (void)se64_coop_call_npc_set_hair_color(c, slot_npc_va, hc_va);
+        }
+    }
+    {
+        uint64_t hr_va = 0u;
+        if (se64_wh_try_load_u64(c, slot_npc_va + SE64_PVIS_OFF_NPC_HEAD_RELATED, &hr_va) && hr_va) {
+            uint64_t tx_va = 0u;
+            if (app->face_details_form_id != 0u) {
+                uint8_t tft = 0u;
+                uint64_t cand = 0u;
+                if (se64_wh_lookup_form64(c, app->face_details_form_id, &cand) == SE64_WH_OK && cand &&
+                    se64_wh_try_load_u8(c, cand + SE64_WH_OFF_FORM_TYPE, &tft) && tft == SE64_PVIS_FT_TXST) {
+                    tx_va = cand;
+                }
+            }
+            (void)se64_coop_try_store_u64(c, hr_va + 8u, tx_va);
         }
     }
 

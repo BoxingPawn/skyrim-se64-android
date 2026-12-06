@@ -378,6 +378,11 @@ typedef struct Se64CoopClientLoop64 {
     uint64_t revive_channels_started;
     uint64_t revive_channels_done;
 
+    /* Wave 22: One-tap Teleport-to-Partner request & counter */
+    uint8_t  tp_partner_requested;
+    uint32_t tp_partner_target_pid;
+    uint64_t tp_partner_applied;
+
     /* Authority nearby-NPC broadcast & combat diff cache (up to 48 high-process NPCs). */
     struct {
         uint8_t  used;
@@ -2385,6 +2390,14 @@ static inline void se64_cloop_shm_drain_cmds_(Se64CoopClientLoop64 *loop) {
             }
             loop->shm_dirty = 1u;
             break;
+        case SE64_COOP_CMD_TELEPORT_TO_PLAYER:
+            if (!loop->revive.local_downed && loop->ipc_initialized &&
+                se64_coop_cipc_is_connected64(&loop->ipc)) {
+                loop->tp_partner_target_pid = cmd.arg1;
+                loop->tp_partner_requested  = 1u;
+                loop->shm_dirty = 1u;
+            }
+            break;
         case SE64_COOP_CMD_REVIVE_ALLY: {
             if (!loop->revive.local_downed && !loop->revive_chan_active &&
                 loop->ipc_initialized && se64_coop_cipc_is_connected64(&loop->ipc)) {
@@ -4174,6 +4187,45 @@ static inline int se64_coop_client_on_present64(Se64CoopClientLoop64 *loop,
                 if (!loop->hud.is_authority) {
                     (void)se64_coop_active_apply_quest_stage64(&loop->active, c,
                                                                pq.quest_form_id, pq.stage);
+                }
+            }
+
+            /* 5b1b. Wave 22: One-tap Teleport-to-Partner (works for BOTH Authority & Guest, same cell or cross-cell!). */
+            if (loop->tp_partner_requested && !loop->revive.local_downed) {
+                loop->tp_partner_requested = 0u;
+                uint32_t want_pid = loop->tp_partner_target_pid;
+                uint32_t t_cell = 0u;
+                float    t_pos[3] = { 0.0f, 0.0f, 0.0f };
+                const char *t_name = NULL;
+                int found_target = 0;
+                for (uint32_t ri = 0u; ri < SE64_COOP_MAX_REMOTE_PLAYERS; ++ri) {
+                    const Se64CoopHudMember64 *rm = &loop->hud.roster[ri];
+                    if (!rm->occupied || rm->player_id == 0u || rm->player_id == loop->hud.local_player_id) continue;
+                    if (want_pid != 0u && rm->player_id != want_pid) continue;
+                    uint16_t thp = 0u; uint8_t tfl = 0u;
+                    if (se64_cloop_find_remote_telemetry_(loop, rm->player_id, (uint8_t)ri, &thp, &t_cell, &tfl, t_pos) &&
+                        t_cell != 0u && se64_act_pos_finite_(t_pos)) {
+                        t_name = rm->name[0] ? rm->name : NULL;
+                        found_target = 1;
+                        break;
+                    }
+                }
+                if (found_target) {
+                    /* Arrive safely 65u beside partner so characters never clip into each other. */
+                    float dst[3] = { t_pos[0] + 65.0f, t_pos[1], t_pos[2] + 4.0f };
+                    int ok_tp = 0;
+                    if (t_cell == loop->last_wh_pose.cell_form_id && loop->last_wh_pose.player_va) {
+                        ok_tp = (se64_coop_call_actor_force_position(c, loop->last_wh_pose.player_va, dst) == SE64_WH_OK);
+                    } else {
+                        ok_tp = (se64_coop_active_follow_group64(&loop->active, c, &loop->last_wh_pose, t_cell, dst) == SE64_COOP_ACT_OK);
+                    }
+                    if (ok_tp) {
+                        ++loop->tp_partner_applied;
+                        char tmsg[SE64_COOP_HUD_CHAT_TEXT_CAP];
+                        snprintf(tmsg, sizeof(tmsg), "\xe2\x8c\x96 Teleport zu %s", t_name ? t_name : "Partner");
+                        se64_cloop_push_chat_hud_(&loop->hud, 0u, now_ns / UINT64_C(1000), "Co-op", tmsg);
+                        loop->shm_dirty = 1u;
+                    }
                 }
             }
 

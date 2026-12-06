@@ -31,15 +31,15 @@ extern "C" {
 #define SE64_COOP_INTERP_RING_CAP         16u
 #define SE64_COOP_MAX_ANIM_VARS           8u
 
-#define SE64_COOP_INTERP_DEFAULT_DELAY_US UINT64_C(45000)  /* 45 ms LAN floor (adaptive PlaybackClock) */
+#define SE64_COOP_INTERP_DEFAULT_DELAY_US UINT64_C(35000)  /* 35 ms LAN floor (adaptive PlaybackClock) */
 #define SE64_COOP_INTERP_DEFAULT_EXTRAP_US UINT64_C(150000) /* 150 ms (matches STR cMaxExtrapolation) */
-#define SE64_COOP_INTERP_CLK_MIN_DELAY_US UINT64_C(35000)  /* 35 ms min adaptive buffer */
-#define SE64_COOP_INTERP_CLK_MAX_DELAY_US UINT64_C(140000) /* 140 ms max adaptive buffer */
-#define SE64_COOP_INTERP_CLK_WINDOW_US    UINT64_C(2000000)/* 2 s sliding transit/jitter window */
-#define SE64_COOP_INTERP_CLK_SAFETY_US    UINT64_C(10000)  /* 10 ms safety margin */
-#define SE64_COOP_INTERP_CLK_SNAP_ERR_US  150000.0         /* 150 ms clock error snap threshold */
-#define SE64_COOP_INTERP_CLK_FULL_ERR_US  50000.0          /* 50 ms error -> full rate steering */
-#define SE64_COOP_INTERP_CLK_MAX_RATE_ADJ 0.05             /* +-5% smooth playback rate adjustment */
+#define SE64_COOP_INTERP_CLK_MIN_DELAY_US UINT64_C(25000)  /* 25 ms min adaptive buffer */
+#define SE64_COOP_INTERP_CLK_MAX_DELAY_US UINT64_C(120000) /* 120 ms max adaptive buffer */
+#define SE64_COOP_INTERP_CLK_WINDOW_US    UINT64_C(1500000)/* 1.5 s sliding transit/jitter window */
+#define SE64_COOP_INTERP_CLK_SAFETY_US    UINT64_C(6000)   /* 6 ms safety margin */
+#define SE64_COOP_INTERP_CLK_SNAP_ERR_US  120000.0         /* 120 ms clock error snap threshold */
+#define SE64_COOP_INTERP_CLK_FULL_ERR_US  35000.0          /* 35 ms error -> full rate steering */
+#define SE64_COOP_INTERP_CLK_MAX_RATE_ADJ 0.10             /* +-10% smooth playback rate adjustment */
 #define SE64_COOP_INTERP_DEFAULT_SNAP_U   500.0f           /* ~5-7 m (Skyrim 1 m ~= 70 units) */
 #define SE64_COOP_INTERP_DEFAULT_LOD_U    1400.0f          /* 20 m (COOP-PLAN §6.10) */
 #define SE64_COOP_INTERP_MAX_COORD        1.0e6f           /* PROTOCOL.md §6 finite pos bound */
@@ -283,9 +283,32 @@ static inline void se64_coop_track_clock_add_(Se64CoopInterpTrack64 *tr,
     int64_t jitter_i = transits[p85] - min_tr;
     uint64_t jitter_us = (jitter_i > 0) ? (uint64_t)jitter_i : 0u;
 
+    /* Use median of the 4 most-recent capture deltas so idle(10Hz)->move(30Hz) drops delay immediately! */
     uint64_t snap_iv_us = default_delay_us;
-    if (n >= 2u && newest_cap > oldest_cap) {
-        snap_iv_us = (newest_cap - oldest_cap) / (uint64_t)(n - 1u);
+    if (tr->clock_sample_count >= 2u) {
+        uint64_t recent_d[4];
+        uint32_t rc = 0u;
+        uint32_t max_pairs = tr->clock_sample_count - 1u;
+        if (max_pairs > 4u) max_pairs = 4u;
+        for (uint32_t k = 0u; k < max_pairs; ++k) {
+            uint32_t i_hi = (idx + SE64_COOP_INTERP_RING_CAP - k) % SE64_COOP_INTERP_RING_CAP;
+            uint32_t i_lo = (idx + SE64_COOP_INTERP_RING_CAP - k - 1u) % SE64_COOP_INTERP_RING_CAP;
+            if (tr->clock_captures_us[i_hi] > tr->clock_captures_us[i_lo]) {
+                uint64_t dt = tr->clock_captures_us[i_hi] - tr->clock_captures_us[i_lo];
+                if (dt <= UINT64_C(500000)) recent_d[rc++] = dt;
+            }
+        }
+        if (rc > 0u) {
+            for (uint32_t a = 1u; a < rc; ++a) {
+                uint64_t kv = recent_d[a];
+                uint32_t b = a;
+                while (b > 0u && recent_d[b - 1u] > kv) { recent_d[b] = recent_d[b - 1u]; --b; }
+                recent_d[b] = kv;
+            }
+            snap_iv_us = recent_d[rc / 2u];
+        } else if (n >= 2u && newest_cap > oldest_cap) {
+            snap_iv_us = (newest_cap - oldest_cap) / (uint64_t)(n - 1u);
+        }
     }
     uint64_t target_us = snap_iv_us + jitter_us + SE64_COOP_INTERP_CLK_SAFETY_US;
     uint64_t min_d = SE64_COOP_INTERP_CLK_MIN_DELAY_US;
