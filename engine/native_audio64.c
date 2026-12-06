@@ -71,6 +71,9 @@ struct SeAudioBackend64{pthread_mutex_t gate;uint64_t base,generation,token;uint
  _Atomic uint64_t stream_opens,stream_starts,queue_submissions,xruns;
  _Atomic int32_t xrun_count_available;
  uint32_t endpoint_channels,endpoint_rate,ring_limit;
+ uint32_t aa_rapid_disconnects;
+ int aa_force_normal_perf;
+ uint64_t aa_open_ns;
  float ring[8192*6];
 #endif
 };
@@ -190,11 +193,17 @@ static int aa_buffer_bursts64(SeAudioBackend64*p,AAudioStream*s,int buffer){
  fprintf(stderr,"se64-aaudio buffer_bursts=%s burst=%d capacity=%d requested=%lld rc=%d buffer=%d previous=%d\n",v,b,cap,(long long)want,rc,now,buffer);
  return now>0?now:buffer;
 }
+static aaudio_performance_mode_t aa_want_performance64(SeAudioBackend64*p){
+ const char*v=getenv("SE64_AAUDIO_PERFORMANCE");
+ if(v&&!strcmp(v,"none"))return AAUDIO_PERFORMANCE_MODE_NONE;
+ if(v&&!strcmp(v,"low_latency"))return AAUDIO_PERFORMANCE_MODE_LOW_LATENCY;
+ return p->aa_force_normal_perf?AAUDIO_PERFORMANCE_MODE_NONE:AAUDIO_PERFORMANCE_MODE_LOW_LATENCY;
+}
 static int aa_callback_open(SeAudioBackend64*p){
  AAudioStreamBuilder*b=NULL;AAudioStream*s=NULL;
  if(p->aa.create_builder(&b)!=AAUDIO_OK||!b)return 0;
  p->aa.set_direction(b,AAUDIO_DIRECTION_OUTPUT);
- p->aa.set_performance(b,AAUDIO_PERFORMANCE_MODE_LOW_LATENCY);
+ p->aa.set_performance(b,aa_want_performance64(p));
  p->aa.set_sharing(b,AAUDIO_SHARING_MODE_SHARED);
  p->aa.set_format(b,AAUDIO_FORMAT_PCM_FLOAT);p->aa.set_rate(b,48000);
  /* Request stereo/48k for the declared logical endpoint. If Android
@@ -213,7 +222,7 @@ static int aa_callback_open(SeAudioBackend64*p){
  if(ch==6&&!p->endpoint_channels){p->aa.close(s);p->endpoint_channels=6;p->endpoint_rate=(uint32_t)rate;return aa_callback_open(p);}
  buffer=aa_buffer_bursts64(p,s,buffer);
  atomic_store_explicit(&p->endpoint_buffer_frames,(uint32_t)buffer,memory_order_release);
- p->stream=s;if(!p->endpoint_channels){p->endpoint_channels=(uint32_t)ch;p->endpoint_rate=(uint32_t)rate;}
+ p->stream=s;p->aa_open_ns=now_ns();if(!p->endpoint_channels){p->endpoint_channels=(uint32_t)ch;p->endpoint_rate=(uint32_t)rate;}
  atomic_fetch_add_explicit(&p->stream_opens,1,memory_order_relaxed);
  fprintf(stderr,"se64-aaudio opened rate=%d channels=%d format=float shared=%d performance=%d device=%d buffer=%d\n",rate,ch,p->aa.get_sharing(s),p->aa.get_performance(s),p->aa.get_device(s),p->aa.get_buffer_frames(s));
  return 1;
@@ -229,7 +238,17 @@ static void*aa_service(void*arg){
  while(!atomic_load_explicit(&p->service_stop,memory_order_acquire)){
   int err=atomic_exchange_explicit(&p->callback_error,0,memory_order_acq_rel);
   if(err&&p->stream){
-   fprintf(stderr,"se64-aaudio disconnected error=%d; reopening on service thread\n",err);
+   uint64_t lived_ns=p->aa_open_ns?now_ns()-p->aa_open_ns:0;
+   if(lived_ns<30000000000ull)p->aa_rapid_disconnects++;
+   else p->aa_rapid_disconnects=1;
+   fprintf(stderr,"se64-aaudio disconnected error=%d lived_ms=%llu rapid=%u; reopening on service thread\n",err,(unsigned long long)(lived_ns/1000000ull),p->aa_rapid_disconnects);
+   if(!p->aa_force_normal_perf&&p->aa_rapid_disconnects>=2){
+    const char*perf_env=getenv("SE64_AAUDIO_PERFORMANCE");
+    if(!perf_env||strcmp(perf_env,"low_latency")){
+     p->aa_force_normal_perf=1;
+     fprintf(stderr,"se64-aaudio fallback performance=NONE after %u rapid disconnects\n",p->aa_rapid_disconnects);
+    }
+   }
    atomic_store_explicit(&p->healthy,0,memory_order_release);p->aa.stop(p->stream);p->aa.close(p->stream);p->stream=NULL;started=0;
    /* close has quiesced the callback. Discard stale queued audio as consumer;
     * producer write_frame is never reset or modified by this thread. */
@@ -274,6 +293,7 @@ static int aa_callback_init(SeAudioBackend64*p){
  /* These atomics are required to be lock-free on the actual target. */
  if(!atomic_is_lock_free(&p->read_frame)||!atomic_is_lock_free(&p->callback_error))return 0;
  p->ready=p->initial_ok=0;p->endpoint_channels=p->endpoint_rate=0;
+ p->aa_rapid_disconnects=0;p->aa_force_normal_perf=0;p->aa_open_ns=0;
  atomic_store(&p->service_stop,0);atomic_store(&p->want_running,0);atomic_store(&p->healthy,0);atomic_store(&p->callback_error,0);
  atomic_store(&p->read_frame,0);atomic_store(&p->write_frame,0);atomic_store(&p->clear_epoch,0);
  atomic_store(&p->stream_opens,0);atomic_store(&p->stream_starts,0);atomic_store(&p->queue_submissions,0);atomic_store(&p->xruns,0);atomic_store(&p->xrun_count_available,0);

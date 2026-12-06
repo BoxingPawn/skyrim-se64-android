@@ -274,7 +274,38 @@ public class Se64LauncherActivity extends Activity {
     private void handleIncomingNxmIntent(Intent intent) {
         if (intent == null || intent.getData() == null) return;
         Uri u = intent.getData();
-        if (!"nxm".equalsIgnoreCase(u.getScheme())) return;
+        String scheme = u.getScheme();
+        if ("se64coop".equalsIgnoreCase(scheme)) {
+            final String raw = u.toString();
+            intent.setData(null);
+            final String err = CoopSidecarManager.validateInviteUri(raw);
+            if (err != null) {
+                mainHandler.post(() -> setStatus(tr("Ung\u00FCltiger Co-op Link: ", "Invalid Co-op link: ") + err, COL_TEXT_GOLD));
+                return;
+            }
+            CoopSidecarManager.ParsedInvite pi = CoopSidecarManager.parseInviteUri(raw);
+            File rd = runDir;
+            if (rd == null) return;
+            CoopSidecarManager.CoopConfig existing = CoopSidecarManager.readCoopConfig(rd);
+            final String nextUri = raw.trim();
+            final String nextName = !existing.displayName.isEmpty() ? existing.displayName : "Dovahkiin";
+            try {
+                CoopSidecarManager.writeCoopConfig(rd, nextUri, nextName, true);
+                java.util.List<String> rec = new java.util.ArrayList<>(Se64ConfigStore.readRecentCoopServers(rd));
+                rec.remove(nextUri);
+                rec.add(0, nextUri);
+                Se64ConfigStore.saveRecentCoopServers(rd, rec);
+
+                final String hostDisp = pi != null ? (pi.host + ":" + pi.port) : "Co-op";
+                mainHandler.post(() -> setStatus(
+                        tr("\uD83D\uDD12 Co-op Server gespeichert: ", "\uD83D\uDD12 Co-op server saved: ") + hostDisp,
+                        COL_TEXT_GOLD));
+            } catch (Throwable t) {
+                mainHandler.post(() -> setStatus(tr("Co-op Speichern fehlgeschlagen", "Failed to save Co-op link"), COL_TEXT_GOLD));
+            }
+            return;
+        }
+        if (!"nxm".equalsIgnoreCase(scheme)) return;
         final String raw = u.toString();
         intent.setData(null);
         mainHandler.post(() -> {

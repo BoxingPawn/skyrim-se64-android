@@ -481,6 +481,78 @@ static inline int32_t se64_skse_mapped_keycode64(uint32_t key, uint32_t device) 
     }
     return (int32_t)key;
 }
+static inline uint32_t se64_skse_keycode_to_gamepad_mask64(int32_t kc) {
+    switch (kc) {
+        case 266: return 0x0001u; case 267: return 0x0002u; case 268: return 0x0004u; case 269: return 0x0008u;
+        case 270: return 0x0010u; case 271: return 0x0020u; case 272: return 0x0040u; case 273: return 0x0080u;
+        case 274: return 0x0100u; case 275: return 0x0200u; case 276: return 0x1000u; case 277: return 0x2000u;
+        case 278: return 0x4000u; case 279: return 0x8000u; case 280: return 0x0009u; case 281: return 0x000au;
+        default: return 0xFFu;
+    }
+}
+static inline int se64_skse_controlmap_revlookup64(
+    SeCpu *c, uint32_t key, uint32_t device, uint32_t context, char *out, size_t out_sz
+) {
+    if (!out || !out_sz || key == 0xFFu || device > 3u || context >= SE64_SKSE_CONTROLMAP_NUM_CONTEXTS) return 0;
+    uint64_t cm = 0u, ctx = 0u, data = 0u; uint32_t size = 0u;
+    if (!se64_wh_try_load_u64(c, SE64_SKSE_VA_CONTROL_MAP, &cm) || !cm) return 0;
+    if (!se64_wh_try_load_u64(c, cm + SE64_SKSE_OFF_CONTROLMAP_CONTEXTS + 8u * context, &ctx) || !ctx) return 0;
+    const uint64_t arr = ctx + 0x18u * device;
+    if (!se64_wh_try_load_u64(c, arr, &data) || !data || !se64_wh_try_load_u32(c, arr + 0x10u, &size) || size > 512u) return 0;
+    for (uint32_t k = 0u; k < size; ++k) {
+        uint64_t ev = 0u; uint32_t ek = 0u;
+        const uint64_t e = data + 0x18u * (uint64_t)k;
+        if (!se64_wh_try_load_u32(c, e + 8u, &ek) || ek != key) continue;
+        if (!se64_wh_try_load_u64(c, e, &ev) || !ev) continue;
+        if (se64_skse_read_cstr64(c, ev, out, out_sz) > 0 && out[0]) return 1;
+    }
+    return 0;
+}
+
+/* Process-wide last gamepad/keyboard SKSE keycode edges (no _Thread_local: Gate G2 compliant). */
+static int32_t  se64_skse_last_down_kc64 = -1;
+static int32_t  se64_skse_last_up_kc64   = -1;
+static uint32_t se64_skse_last_xpad_bits64 = 0u;
+
+static inline int32_t se64_skse_xpad_bit_to_kc64(uint32_t mask) {
+    /* Bits 0..15: XINPUT wButtons; 16=LT, 17=RT; 18..21=LeftStick U/D/L/R -> DPAD U/D/L/R */
+    static const struct { uint32_t bit; int32_t kc; } kMap[20] = {
+        { 0x1000u, 276 }, { 0x2000u, 277 }, { 0x4000u, 278 }, { 0x8000u, 279 }, /* A B X Y */
+        { 0x0100u, 274 }, { 0x0200u, 275 }, { 0x0040u, 272 }, { 0x0080u, 273 }, /* LB RB L3 R3 */
+        { 0x0010u, 270 }, { 0x0020u, 271 },                                      /* START BACK */
+        { 0x0001u, 266 }, { 0x0002u, 267 }, { 0x0004u, 268 }, { 0x0008u, 269 }, /* DPAD U D L R */
+        { (1u << 16), 280 }, { (1u << 17), 281 },                                /* LT RT */
+        { (1u << 18), 266 }, { (1u << 19), 267 }, { (1u << 20), 268 }, { (1u << 21), 269 } /* LS U D L R */
+    };
+    for (unsigned i = 0u; i < 20u; ++i) {
+        if (mask & kMap[i].bit) return kMap[i].kc;
+    }
+    return -1;
+}
+
+static inline void se64_skse_note_xinput_bytes64(const uint8_t out[16]) {
+    if (!out) return;
+    uint32_t bits = (uint32_t)out[4] | ((uint32_t)out[5] << 8);
+    if (out[6] >= 30u) bits |= (1u << 16);
+    if (out[7] >= 30u) bits |= (1u << 17);
+    int16_t lx = (int16_t)((uint16_t)out[8]  | ((uint16_t)out[9]  << 8));
+    int16_t ly = (int16_t)((uint16_t)out[10] | ((uint16_t)out[11] << 8));
+    if (ly >  16000) bits |= (1u << 18);
+    if (ly < -16000) bits |= (1u << 19);
+    if (lx < -16000) bits |= (1u << 20);
+    if (lx >  16000) bits |= (1u << 21);
+    uint32_t prev = __atomic_exchange_n(&se64_skse_last_xpad_bits64, bits, __ATOMIC_ACQ_REL);
+    uint32_t pressed  = bits & ~prev;
+    uint32_t released = prev & ~bits;
+    if (pressed) {
+        int32_t kc = se64_skse_xpad_bit_to_kc64(pressed);
+        if (kc > 0) __atomic_store_n(&se64_skse_last_down_kc64, kc, __ATOMIC_RELEASE);
+    }
+    if (released) {
+        int32_t kc = se64_skse_xpad_bit_to_kc64(released);
+        if (kc > 0) __atomic_store_n(&se64_skse_last_up_kc64, kc, __ATOMIC_RELEASE);
+    }
+}
 
 static inline int se64_skse_scaleform_handle_gfx_call64(Se64SkseScaleformCtx64 *sf, SeCpu *c) {
     /* Win64: RCX = this (GFxFunctionHandler*), RDX = Params* */
@@ -567,15 +639,33 @@ static inline int se64_skse_scaleform_handle_gfx_call64(Se64SkseScaleformCtx64 *
         }
         case SE64_SKSE_GFXM_GET_LAST_CONTROL: {
             if (retval_va) {
-                const char *ctrl = (st && st->last_control[0]) ? st->last_control : "";
+                int is_down = (argc >= 1u && args_va) ? (se64_skse_gfx_read_number64(c, args_va, 1.0) != 0.0) : 1;
+                int32_t kc = __atomic_load_n(is_down ? &se64_skse_last_down_kc64 : &se64_skse_last_up_kc64, __ATOMIC_ACQUIRE);
+                char ctrl_buf[64] = {0};
+                if (kc >= 266 && kc <= 281) {
+                    uint32_t mask = se64_skse_keycode_to_gamepad_mask64(kc);
+                    static const uint32_t kCtxs[4] = { 3u, 4u, 1u, 0u }; /* ItemMenu, Inventory, MenuMode, Gameplay */
+                    for (unsigned ci = 0u; ci < 4u && !ctrl_buf[0]; ++ci) {
+                        (void)se64_skse_controlmap_revlookup64(c, mask, 2u, kCtxs[ci], ctrl_buf, sizeof(ctrl_buf));
+                    }
+                } else if (kc >= 1 && kc <= 255) {
+                    static const uint32_t kCtxs[4] = { 3u, 4u, 1u, 0u };
+                    for (unsigned ci = 0u; ci < 4u && !ctrl_buf[0]; ++ci) {
+                        (void)se64_skse_controlmap_revlookup64(c, (uint32_t)kc, 0u, kCtxs[ci], ctrl_buf, sizeof(ctrl_buf));
+                    }
+                }
+                const char *ctrl = ctrl_buf[0] ? ctrl_buf : ((st && st->last_control[0]) ? st->last_control : "");
                 (void)se64_skse_gfx_write_string64(sf, c, retval_va, ctrl);
             }
             break;
         }
         case SE64_SKSE_GFXM_GET_LAST_KEYCODE: {
             if (retval_va) {
-                double kc = st ? (double)st->last_keycode : -1.0;
-                (void)se64_skse_gfx_write_number64(c, retval_va, kc);
+                int is_down = (argc >= 1u && args_va) ? (se64_skse_gfx_read_number64(c, args_va, 1.0) != 0.0) : 1;
+                int32_t kc = __atomic_load_n(is_down ? &se64_skse_last_down_kc64 : &se64_skse_last_up_kc64, __ATOMIC_ACQUIRE);
+                if (kc <= 0 && st && st->last_keycode > 0u) kc = (int32_t)st->last_keycode;
+                if (kc <= 0) kc = -1;
+                (void)se64_skse_gfx_write_number64(c, retval_va, (double)kc);
             }
             break;
         }

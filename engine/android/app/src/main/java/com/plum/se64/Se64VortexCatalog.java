@@ -1270,6 +1270,28 @@ public final class Se64VortexCatalog {
             prof.enabledModIds.add(mod.id);
         }
         ensurePluginPref(prof, "SE64Coop.esp", true, PluginGroup.COOP);
+
+        /* Fast path: if SE64Coop.esp is already deployed in Mods/ with identical bytes and no
+         * profile deploy is pending, avoid a full re-deploy (critical on low-storage devices that
+         * run pre-deployed Hub packs without 27 GB duplicate copies under ModStaging/). */
+        File deployedCoop = new File(new File(runDir, "Mods"), "SE64Coop.esp");
+        if (!prof.needsDeploy && deployedCoop.isFile() && deployedCoop.length() == data.length) {
+            DeployedFileRecord rec = state.manifest.get("se64coop.esp");
+            if (rec == null) {
+                rec = new DeployedFileRecord();
+                rec.modId = mod.id;
+                rec.relPath = "SE64Coop.esp";
+                rec.size = deployedCoop.length();
+                rec.mtime = deployedCoop.lastModified();
+                state.manifest.put("se64coop.esp", rec);
+            }
+            syncPluginOrderList(runDir, state, collectActiveDeployedPluginFiles(runDir, state));
+            writeNativeOverlayFiles(runDir, state, state.manifest.size());
+            save(runDir, state);
+            DeployResult fastRes = new DeployResult();
+            fastRes.skippedUnchanged = 1;
+            return fastRes;
+        }
         return deployActiveProfile(runDir, state, null);
     }
 
@@ -2231,7 +2253,26 @@ public final class Se64VortexCatalog {
             if (modId == null || rawRel == null) continue;
             File src = safeResolveChild(modFilesDir(runDir, modId), rawRel);
             File dst = safeResolveChild(modsDir, rel);
-            if (src == null || dst == null || !src.isFile()) continue;
+            if (src == null || dst == null || !src.isFile()) {
+                /* Preserve pre-deployed files (e.g. Hub pack extracted directly into Mods/ on
+                 * low-storage devices without duplicate ModStaging/ copies) so deploying a single
+                 * mod never drops existing deployed plugins or assets from deploy-manifest.json. */
+                if (dst != null && dst.isFile()) {
+                    DeployedFileRecord keep = state.manifest.get(low);
+                    if (keep != null) {
+                        nextManifest.put(low, keep);
+                    } else {
+                        DeployedFileRecord rec = new DeployedFileRecord();
+                        rec.modId = modId;
+                        rec.relPath = rel;
+                        rec.size = dst.length();
+                        rec.mtime = dst.lastModified();
+                        nextManifest.put(low, rec);
+                    }
+                    res.skippedUnchanged++;
+                }
+                continue;
+            }
 
             ensureCanonicalParentDirs(modsDir, rel, verifiedCanonDirs);
             File dstParent = dst.getParentFile();

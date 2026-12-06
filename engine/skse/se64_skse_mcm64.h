@@ -15,6 +15,7 @@
 #define SE64_SKSE_MCM64_H
 
 #include "se64_skse_storage64.h"
+#include <dirent.h>
 #include <pthread.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -141,6 +142,26 @@ static inline void se64_mcm_parse_ini_unlocked64(Se64McmMod64 *m, const char *pa
     free(raw);
 }
 
+static inline Se64McmMod64 *se64_mcm_get_or_load_unlocked64(
+    Se64McmStore64 *st, const char *mod_name, int force_reload
+);
+
+static inline void se64_mcm_preload_dir_unlocked64(Se64McmStore64 *st, const char *base_dir) {
+    DIR *d = opendir(base_dir);
+    if (!d) return;
+    struct dirent *de;
+    while ((de = readdir(d)) != NULL) {
+        if (de->d_name[0] == '.') continue;
+        char probe[1024];
+        snprintf(probe, sizeof(probe), "%s/%s/settings.ini", base_dir, de->d_name);
+        struct stat sb;
+        if (stat(probe, &sb) == 0) {
+            (void)se64_mcm_get_or_load_unlocked64(st, de->d_name, 0);
+        }
+    }
+    closedir(d);
+}
+
 static inline int se64_mcm_init64(Se64McmStore64 *st, const char *run_dir) {
     if (!st) return -1;
     memset(st, 0, sizeof(*st));
@@ -154,6 +175,16 @@ static inline int se64_mcm_init64(Se64McmStore64 *st, const char *run_dir) {
     st->mods = (Se64McmMod64 *)calloc(SE64_MCM_MAX_MODS, sizeof(Se64McmMod64));
     if (!st->mods) return -1;
     st->initialized = 1u;
+    /* Preload all MCM Helper Config/<Mod>/settings.ini so MCM_ConfigBase.GetModSetting*
+     * resolves settings (e.g. SkyUI_SE iSearchKey/gamepad controls) even when the script
+     * ModName property differs from the Config folder name or lies beyond slot 24. */
+    char cfg_dir[1024];
+    pthread_mutex_lock(&st->mu);
+    snprintf(cfg_dir, sizeof(cfg_dir), "%s/Mods/MCM/Config", st->run_dir);
+    se64_mcm_preload_dir_unlocked64(st, cfg_dir);
+    snprintf(cfg_dir, sizeof(cfg_dir), "%s/Data/MCM/Config", st->run_dir);
+    se64_mcm_preload_dir_unlocked64(st, cfg_dir);
+    pthread_mutex_unlock(&st->mu);
     return 0;
 }
 

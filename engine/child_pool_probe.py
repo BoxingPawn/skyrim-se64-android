@@ -827,14 +827,17 @@ static int child_stdio_wide(SeCpu*c,uint64_t thunk,unsigned service,const char*n
 static int child_crtheap(SeCpu*c,uint64_t thunk,const char*name,int(*helper)(SeCpu*,SeCrt*,SeHeap*)){
  SeExecutionTurn*turn=c->execution_context;
  if(!child_dispatch_armed||!turn||!turn->held){c->rip=thunk;return c->error=SE_TARGET;}
- uint64_t pc=c->rip,a0=c->r[1],a1=c->r[2];int rc=helper(c,&crt,&heap);static unsigned logs;
+ SeHeap*h=turn->space?turn->space:(main_guest_turn.space?main_guest_turn.space:&heap);
+ SeCrt*rt=(turn!=&main_guest_turn&&child_process_crt)?child_process_crt:&crt;
+ uint64_t pc=c->rip,a0=c->r[1],a1=c->r[2];int rc=helper(c,rt,h);static unsigned logs;
  if(logs++<16||rc)fprintf(stderr,"original_%s callsite=0x%llx arg0=0x%llx arg1=0x%llx result=0x%llx status=%d\n",name,(unsigned long long)pc,(unsigned long long)a0,(unsigned long long)a1,(unsigned long long)c->r[0],rc);
  return rc;
 }
 static int child_heaponly(SeCpu*c,uint64_t thunk,const char*name,int(*helper)(SeCpu*,SeHeap*)){
  SeExecutionTurn*turn=c->execution_context;
  if(!child_dispatch_armed||!turn||!turn->held){c->rip=thunk;return c->error=SE_TARGET;}
- uint64_t pc=c->rip,a0=c->r[1];int rc=helper(c,&heap);static unsigned logs;
+ SeHeap*h=turn->space?turn->space:(main_guest_turn.space?main_guest_turn.space:&heap);
+ uint64_t pc=c->rip,a0=c->r[1];int rc=helper(c,h);static unsigned logs;
  if(logs++<16||rc)fprintf(stderr,"original_%s callsite=0x%llx arg0=0x%llx result=0x%llx status=%d\n",name,(unsigned long long)pc,(unsigned long long)a0,(unsigned long long)c->r[0],rc);
  return rc;
 }

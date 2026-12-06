@@ -568,6 +568,7 @@ public final class Se64VortexModTabController {
     }
 
     public void installAndEnableCoopEsp() {
+        if (!initialLoadDone) return;
         try (InputStream in = host.openBundledCoopEsp()) {
             Se64VortexCatalog.DeployResult dr =
                     Se64VortexCatalog.ensureCoopModStagedAndEnabled(runDir, state, in);
