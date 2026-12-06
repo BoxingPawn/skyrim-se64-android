@@ -205,6 +205,7 @@ typedef struct Se64CoopActiveStats64 {
     uint64_t npc_health_updates_applied;
     uint64_t npc_deaths_applied;
     uint64_t world_time_applies;
+    uint64_t weather_applies;
     uint64_t quest_stages_applied;
     uint64_t quest_stages_deduped;
     uint64_t ref_states_applied;
@@ -242,6 +243,10 @@ typedef struct Se64CoopActiveWorld64 {
 
     uint32_t slot_race_form_id[SE64_COOP_MAX_REMOTE_PLAYERS];
     uint8_t  slot_is_female[SE64_COOP_MAX_REMOTE_PLAYERS];
+    uint8_t  slot_downed[SE64_COOP_MAX_REMOTE_PLAYERS];
+    uint8_t  facegen_hold_active;
+    uint8_t  facegen_hold_prev;
+    uint64_t facegen_hold_until_ns;
 
     /* Per-slot visuals targets (set from S2C 0x91..0x94, applied on live puppet 3D). */
     Se64CoopEquipmentSnapshot64  slot_target_eq[SE64_COOP_MAX_REMOTE_PLAYERS];
@@ -766,13 +771,19 @@ static inline int se64_coop_active_spawn_puppet_(Se64CoopActiveWorld64 *act,
         (void)se64_wh_try_load_u64(c, cell_va + SE64_WH_OFF_CELL_WORLDSPACE, &ws_va);
     }
 
-    /* Temporarily disable prebaked FaceGen head lookup during CreateRefAtLocation (same as STR). */
-    uint8_t prev_preproc = 1u;
-    int have_preproc = act->pvis_pins_ok
-                           ? se64_wh_try_load_u8(c, SE64_PVIS_VA_USE_FACEGEN_PREPROC, &prev_preproc)
-                           : 0;
-    if (have_preproc) {
-        (void)se64_coop_try_store_u8(c, SE64_PVIS_VA_USE_FACEGEN_PREPROC, 0u);
+    /* Hold bUseFaceGenPreprocessedHeads=0 across spawn & async Load3D until 3D attaches (2s cap). */
+    if (act->pvis_pins_ok) {
+        if (!act->facegen_hold_active) {
+            uint8_t prev_preproc = 1u;
+            if (se64_wh_try_load_u8(c, SE64_PVIS_VA_USE_FACEGEN_PREPROC, &prev_preproc)) {
+                act->facegen_hold_prev   = prev_preproc;
+                act->facegen_hold_active = 1u;
+            }
+        }
+        if (act->facegen_hold_active) {
+            (void)se64_coop_try_store_u8(c, SE64_PVIS_VA_USE_FACEGEN_PREPROC, 0u);
+            act->facegen_hold_until_ns = now_ns + UINT64_C(2000000000);
+        }
     }
 
     float rot[3] = { rpose->rot_x, 0.0f, se64_coop_wrap_pi64(rpose->rot_z) };
@@ -780,10 +791,6 @@ static inline int se64_coop_active_spawn_puppet_(Se64CoopActiveWorld64 *act,
     int rc = se64_coop_call_place_at_location(
         c, base_va, rpose->pos, rot, cell_va, ws_va, 0, &out_handle
     );
-
-    if (have_preproc) {
-        (void)se64_coop_try_store_u8(c, SE64_PVIS_VA_USE_FACEGEN_PREPROC, prev_preproc);
-    }
 
     if (rc != SE64_WH_OK || out_handle == 0u) {
         ++act->stats.puppets_spawn_failed;
@@ -812,6 +819,7 @@ static inline int se64_coop_active_spawn_puppet_(Se64CoopActiveWorld64 *act,
     uint8_t dmove_ok = (se64_coop_call_set_dont_move(c, refr_va, 1) == SE64_WH_OK) ? 1u : 0u;
     (void)se64_coop_call_set_not_show_stealth(c, refr_va, 1);
     uint8_t safety_ok = (se64_coop_actor_set_essential_bit(c, refr_va, 1) == SE64_WH_OK) ? 1u : 0u;
+    (void)se64_coop_actor_set_ignore_friendly_hits(c, refr_va, 1);
 
     memset(p, 0, sizeof(*p));
     p->active                = 1u;
@@ -1011,6 +1019,18 @@ static inline int se64_coop_active_sync_puppets64(
                 (void)se64_coop_pvis_apply_puppet_anim64(c, p->refr_va, &p->anim, rp, now_ns);
                 p->last_anim_ns = now_ns;
             }
+            /* Authoritative downed bleedout pose from roster state (even if U0 bool_mask lagged). */
+            {
+                uint8_t want_down = act->slot_downed[s] ? 1u : 0u;
+                if (want_down != p->anim.last_bleeding_out) {
+                    uint8_t ok_bl = 0u;
+                    (void)se64_coop_call_notify_anim_graph(
+                        c, p->refr_va, want_down ? "BleedoutStart" : "BleedoutStop", &ok_bl
+                    );
+                    p->anim.last_bleeding_out = want_down;
+                    ++p->anim.events_fired;
+                }
+            }
 
             for (uint8_t ei = 0u; ei < act->slot_evt_count[s]; ++ei) {
                 const Se64CoopPendingAnimEvt64 *ev = &act->slot_evt_q[s][ei];
@@ -1045,6 +1065,22 @@ static inline int se64_coop_active_sync_puppets64(
                 ++p->anim.events_fired;
             }
             act->slot_cast_count[s] = 0u;
+        }
+    }
+
+    /* Release bUseFaceGenPreprocessedHeads hold once all active puppets have 3D attached or 2s elapsed. */
+    if (act->facegen_hold_active && act->pvis_pins_ok) {
+        int any_waiting_3d = 0;
+        for (uint16_t s = 0u; s < SE64_COOP_MAX_REMOTE_PLAYERS; ++s) {
+            if (act->puppets[s].active && act->puppets[s].refr_va &&
+                se64_coop_pvis_get_current_3d64(c, act->puppets[s].refr_va) == 0u) {
+                any_waiting_3d = 1;
+                break;
+            }
+        }
+        if (!any_waiting_3d || (now_ns > 0u && now_ns >= act->facegen_hold_until_ns)) {
+            (void)se64_coop_try_store_u8(c, SE64_PVIS_VA_USE_FACEGEN_PREPROC, act->facegen_hold_prev);
+            act->facegen_hold_active = 0u;
         }
     }
 
@@ -2355,6 +2391,10 @@ static inline int se64_coop_active_tick64(
 
 static inline void se64_coop_active_shutdown64(Se64CoopActiveWorld64 *act, SeCpu *c) {
     if (!act) return;
+    if (act->facegen_hold_active && c && act->pvis_pins_ok) {
+        (void)se64_coop_try_store_u8(c, SE64_PVIS_VA_USE_FACEGEN_PREPROC, act->facegen_hold_prev);
+        act->facegen_hold_active = 0u;
+    }
     (void)se64_coop_active_despawn_all_for_save64(act, c);
     (void)se64_coop_active_restore_all_npcs64(act, c);
     (void)se64_coop_active_anchor_restore64(&act->anchor, c);

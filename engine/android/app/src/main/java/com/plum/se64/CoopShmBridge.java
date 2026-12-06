@@ -49,6 +49,7 @@ public final class CoopShmBridge implements Closeable {
     public static final int CMD_GIVE_ITEM = 6;
     public static final int CMD_FOLLOW_GROUP = 7;
     public static final int CMD_SAVE_CHECKPOINT = 8;
+    public static final int CMD_REVIVE_ALLY = 9;
 
     public static final int MAX_MEMBERS = 4;
     public static final int WORLD_CAP = 64;
@@ -127,6 +128,8 @@ public final class CoopShmBridge implements Closeable {
     static final int OFF_JOIN_OFFER_CELL_ID = 3940;
     static final int OFF_JOIN_OFFER_LEAD_NAME = 3944;
     static final int OFF_SNAPSHOT_REV = 3972;
+    static final int OFF_REVIVE_TARGET_ID = 3976;
+    static final int OFF_REVIVE_PROGRESS_PCT = 3980;
 
     /* Byte offsets inside Se64CoopCmdShm */
     static final int CMD_OFF_MAGIC = 0;
@@ -151,7 +154,15 @@ public final class CoopShmBridge implements Closeable {
         public int healthPct = HP_UNKNOWN;
         public int statusFlags;
         public String name = "";
+        public int bearingOctant;
         public int distanceM = DIST_UNKNOWN;
+
+        private static final String[] ARROWS = {
+            "", "↑", "↗", "→", "↘", "↓", "↙", "←", "↖"
+        };
+        public String bearingArrow() {
+            return (bearingOctant >= 1 && bearingOctant <= 8) ? ARROWS[bearingOctant] : "";
+        }
 
         public boolean hasTelemetry() { return (statusFlags & MFLAG_HAS_TELEMETRY) != 0; }
         public boolean sameCell() { return (statusFlags & MFLAG_SAME_CELL) != 0; }
@@ -218,6 +229,8 @@ public final class CoopShmBridge implements Closeable {
         public long joinOfferCellId;
         public String joinOfferLeadName = "";
         public long snapshotRev;
+        public long reviveTargetId;
+        public int reviveProgressPct;
 
         public boolean isLocalAuthority() {
             return localPlayerId != 0L && authorityId == localPlayerId;
@@ -349,6 +362,7 @@ public final class CoopShmBridge implements Closeable {
                 m.healthPct = u8(b.get(base + 10));
                 m.statusFlags = u8(b.get(base + 11));
                 m.name = readCString(b, base + 12, NAME_CAP);
+                m.bearingOctant = u8(b.get(base + 37));
                 m.distanceM = u16(b.getShort(base + 38));
             }
 
@@ -394,6 +408,8 @@ public final class CoopShmBridge implements Closeable {
             long joinOfferCellId = u32(b.getInt(OFF_JOIN_OFFER_CELL_ID));
             String joinOfferLeadName = readCString(b, OFF_JOIN_OFFER_LEAD_NAME, NAME_CAP);
             long snapshotRev = u32(b.getInt(OFF_SNAPSHOT_REV));
+            long reviveTargetId = u32(b.getInt(OFF_REVIVE_TARGET_ID));
+            int reviveProgressPct = clamp(u8(b.get(OFF_REVIVE_PROGRESS_PCT)), 0, 100);
 
             fenceRead = memFence; /* acquire barrier before re-reading seq */
             int s2 = b.getInt(HUD_OFF_SEQ);
@@ -430,6 +446,8 @@ public final class CoopShmBridge implements Closeable {
                 out.joinOfferCellId = joinOfferCellId;
                 out.joinOfferLeadName = joinOfferLeadName;
                 out.snapshotRev = snapshotRev;
+                out.reviveTargetId = reviveTargetId;
+                out.reviveProgressPct = reviveProgressPct;
                 return true;
             }
         }
@@ -507,6 +525,10 @@ public final class CoopShmBridge implements Closeable {
 
     public boolean sendSaveCheckpoint() {
         return pushCommand(CMD_SAVE_CHECKPOINT, 0, 0, null);
+    }
+
+    public boolean sendReviveAlly(long targetPlayerId) {
+        return pushCommand(CMD_REVIVE_ALLY, 0, (int) targetPlayerId, null);
     }
 
     private String readCString(MappedByteBuffer b, int offset, int cap) {

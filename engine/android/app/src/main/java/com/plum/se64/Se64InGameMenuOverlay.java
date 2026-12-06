@@ -101,6 +101,8 @@ final class Se64InGameMenuOverlay extends FrameLayout implements Closeable {
     /* Unobtrusive top-center handle + invisible edge-swipe strip */
     private final FrameLayout topSwipeZone;
     private final TextView handleBtn;
+    private final TextView reviveQuickBtn;
+    private long reviveQuickTargetId = 0L;
     private float swipeStartY;
     private boolean swipeTriggered;
 
@@ -204,7 +206,7 @@ final class Se64InGameMenuOverlay extends FrameLayout implements Closeable {
         topSwipeZone.setClickable(true);
         topSwipeZone.setFocusable(false);
         topSwipeZone.setOnTouchListener((v, ev) -> handleTopEdgeTouch(ev));
-        LayoutParams szLp = new LayoutParams(dp(180), dp(34));
+        LayoutParams szLp = new LayoutParams(dp(240), dp(34));
         szLp.gravity = Gravity.TOP | Gravity.CENTER_HORIZONTAL;
         addView(topSwipeZone, szLp);
 
@@ -223,6 +225,25 @@ final class Se64InGameMenuOverlay extends FrameLayout implements Closeable {
         hLp.gravity = Gravity.TOP | Gravity.CENTER_HORIZONTAL;
         hLp.topMargin = dp(2);
         topSwipeZone.addView(handleBtn, hLp);
+
+        /* 1b. Unobtrusive glowing emerald Ally Revive quick-action pill (GONE unless ally downed) */
+        reviveQuickBtn = new TextView(context);
+        reviveQuickBtn.setTextColor(0xFFE8FFF0);
+        reviveQuickBtn.setTypeface(Typeface.SERIF, Typeface.BOLD);
+        reviveQuickBtn.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f);
+        reviveQuickBtn.setGravity(Gravity.CENTER);
+        reviveQuickBtn.setPadding(dp(14), dp(6), dp(14), dp(6));
+        reviveQuickBtn.setBackground(Se64SkyrimTheme.insetBg(density, 0xFF6BE89C));
+        reviveQuickBtn.setVisibility(View.GONE);
+        reviveQuickBtn.setOnClickListener(v -> {
+            if (reviveQuickTargetId != 0L && shm.sendReviveAlly(reviveQuickTargetId)) {
+                reviveQuickBtn.setText(tr("\u271A Belebe wieder...", "\u271A Reviving..."));
+            }
+        });
+        LayoutParams rqLp = new LayoutParams(LayoutParams.WRAP_CONTENT, LayoutParams.WRAP_CONTENT);
+        rqLp.gravity = Gravity.TOP | Gravity.CENTER_HORIZONTAL;
+        rqLp.topMargin = dp(44);
+        addView(reviveQuickBtn, rqLp);
 
         /* 2. Soft transparent scrim (game stays clearly visible on the right!) */
         scrimView = new View(context);
@@ -1317,6 +1338,8 @@ final class Se64InGameMenuOverlay extends FrameLayout implements Closeable {
         }
 
         if (!enabled) {
+            reviveQuickTargetId = 0L;
+            reviveQuickBtn.setVisibility(View.GONE);
             handleBtn.setText(tr("\u25C7 MEN\u00DC", "\u25C7 MENU"));
             handleBtn.setBackground(Se64SkyrimTheme.medallionBg(density, false));
             updateHandleAlpha(false);
@@ -1345,9 +1368,55 @@ final class Se64InGameMenuOverlay extends FrameLayout implements Closeable {
         long unreadChat = (hasHud && (!menuOpen || activeTab != 0) && snap.chatTotalSeq > lastChatSeq)
                 ? (snap.chatTotalSeq - lastChatSeq) : 0L;
 
+        CoopShmBridge.Member nearestRemote = null;
+        CoopShmBridge.Member downedAlly = null;
+        if (hasHud && snap.connState == CoopShmBridge.CONN_CONNECTED) {
+            for (int i = 0; i < CoopShmBridge.MAX_MEMBERS; i++) {
+                CoopShmBridge.Member m = snap.members[i];
+                if (!m.online) continue;
+                boolean isLoc = (snap.localPlayerId != 0 && m.playerId == snap.localPlayerId)
+                        || (snap.localSlot >= 0 && snap.localSlot < CoopShmBridge.MAX_MEMBERS && m.slot == snap.localSlot);
+                if (isLoc) continue;
+                if (m.hasDistance() && (nearestRemote == null || m.distanceM < nearestRemote.distanceM)) {
+                    nearestRemote = m;
+                }
+                if (!snap.localDowned && m.downed) {
+                    if (snap.reviveTargetId != 0L && m.playerId == snap.reviveTargetId) {
+                        downedAlly = m;
+                    } else if (downedAlly == null || (m.hasDistance() && (!downedAlly.hasDistance() || m.distanceM < downedAlly.distanceM))) {
+                        downedAlly = m;
+                    }
+                }
+            }
+        }
+        if (downedAlly == null) {
+            reviveQuickTargetId = 0L;
+            reviveQuickBtn.setVisibility(View.GONE);
+        } else {
+            reviveQuickTargetId = downedAlly.playerId;
+            String dName = downedAlly.name.isEmpty() ? ("P" + (downedAlly.slot + 1)) : downedAlly.name;
+            reviveQuickBtn.setVisibility(View.VISIBLE);
+            if (snap.reviveTargetId == downedAlly.playerId) {
+                reviveQuickBtn.setText("\u271A " + dName + " \u2026 " + snap.reviveProgressPct + "%");
+            } else {
+                String loc = "";
+                if (downedAlly.hasDistance()) {
+                    String arr = downedAlly.bearingArrow();
+                    loc = arr.isEmpty() ? (" (" + downedAlly.distanceM + "m)") : (" (" + arr + " " + downedAlly.distanceM + "m)");
+                }
+                reviveQuickBtn.setText(tr("\u271A " + dName + " wiederbeleben" + loc, "\u271A Revive " + dName + loc));
+            }
+        }
+
         if (hasHud && snap.connState == CoopShmBridge.CONN_CONNECTED) {
             StringBuilder badge = new StringBuilder("\u25C7 CO-OP ");
             badge.append(Math.max(1, activeCount)).append("/4");
+            if (nearestRemote != null && nearestRemote.hasDistance()) {
+                String arr = nearestRemote.bearingArrow();
+                badge.append(" \u00B7 ");
+                if (!arr.isEmpty()) badge.append(arr).append(' ');
+                badge.append(nearestRemote.distanceM).append('m');
+            }
             if (anySpeaking) badge.append(" \uD83C\uDF99");
             else if (ve != null && ve.isMuted() && curVoiceMode != Se64ConfigStore.VoiceMode.OFF) badge.append(" \uD83D\uDD07");
             if (unreadChat > 0L) badge.append(" \uD83D\uDCAC").append(unreadChat);
@@ -1417,8 +1486,8 @@ final class Se64InGameMenuOverlay extends FrameLayout implements Closeable {
             boolean sm = ve != null && ve.isSlotMuted(m.slot);
             int sv = ve != null ? ve.getSlotVolumePct(m.slot) : 100;
             sig.append(m.slot).append(':').append(m.name).append(':').append(m.healthPct)
-                    .append(':').append(m.distanceM).append(':').append(m.statusFlags)
-                    .append(':').append(m.downed ? 1 : 0).append(':').append(spk ? 1 : 0)
+                    .append(':').append(m.bearingOctant).append(':').append(m.distanceM).append(':').append(m.statusFlags)
+                    .append(':').append(m.downed ? 1 : 0).append(':').append(snap.reviveTargetId == m.playerId ? snap.reviveProgressPct : -1).append(':').append(spk ? 1 : 0)
                     .append(':').append(sm ? 1 : 0).append(':').append(sv).append('|');
         }
         String newSig = sig.toString();
@@ -1508,7 +1577,12 @@ final class Se64InGameMenuOverlay extends FrameLayout implements Closeable {
             else detail.append("Online");
             if (m.rttMs > 0) detail.append(" \u00B7 ").append(m.rttMs).append(" ms");
             if (!isLocal) {
-                if (m.hasDistance()) detail.append(" \u00B7 ").append(m.distanceM).append(" m");
+                if (m.hasDistance()) {
+                    String arr = m.bearingArrow();
+                    detail.append(" \u00B7 ");
+                    if (!arr.isEmpty()) detail.append(arr).append(' ');
+                    detail.append(m.distanceM).append(" m");
+                }
                 else if (m.hasTelemetry() && !m.sameCell()) detail.append(m.inInterior() ? tr(" \u00B7 Innen", " \u00B7 Interior") : tr(" \u00B7 Fern", " \u00B7 Far"));
             }
             if (m.sneaking()) detail.append(tr(" \u00B7 Fl\u00FCstert", " \u00B7 Whisper"));
@@ -1519,6 +1593,22 @@ final class Se64InGameMenuOverlay extends FrameLayout implements Closeable {
             detailTv.setTextColor(m.downed ? Se64SkyrimTheme.STATUS_ERR : Se64SkyrimTheme.TEXT_MUTED);
             detailTv.setTextSize(TypedValue.COMPLEX_UNIT_SP, 9.8f);
             card.addView(detailTv, topLp(2));
+
+            if (!isLocal && m.downed && !snap.localDowned) {
+                final long targetPid = m.playerId;
+                Button revBtn = makeCompactBtn(getContext(),
+                        (snap.reviveTargetId == targetPid)
+                                ? ("\u271A " + snap.reviveProgressPct + "%")
+                                : tr("\u271A WIEDERBELEBEN", "\u271A REVIVE"));
+                revBtn.setTextColor(0xFFE8FFF0);
+                revBtn.setBackground(Se64SkyrimTheme.insetBg(density, 0xFF6BE89C));
+                revBtn.setOnClickListener(v -> {
+                    if (shm.sendReviveAlly(targetPid)) {
+                        revBtn.setText(tr("\u271A ...", "\u271A ..."));
+                    }
+                });
+                card.addView(revBtn, topLp(4));
+            }
 
             /* Per-player Mute & Volume controls for remote teammates (kills same-room echo!) */
             if (!isLocal && ve != null && slot >= 0 && slot < Se64VoiceEngine.MAX_SLOTS) {

@@ -93,6 +93,8 @@ final class CoopOverlayView extends FrameLayout {
     private final TextView chatToggleBtn;
     private final TextView dlgQuickJoinPill;
     private final TextView followGroupPill;
+    private final TextView reviveAllyBtn;
+    private long reviveAllyTargetId = 0L;
     private final LinearLayout downedRow;
     private final TextView downedPill;
     private final TextView giveUpBtn;
@@ -279,6 +281,27 @@ final class CoopOverlayView extends FrameLayout {
         followLp.gravity = Gravity.END;
         followLp.topMargin = dp(6);
         topRightBox.addView(followGroupPill, followLp);
+
+        /* Interactive Ally Revive Pill (shown whenever a remote teammate is downed) */
+        reviveAllyBtn = new TextView(context);
+        reviveAllyBtn.setTextColor(0xFFE8FFF0);
+        reviveAllyBtn.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f);
+        reviveAllyBtn.setTypeface(Typeface.create("sans-serif-medium", Typeface.BOLD));
+        reviveAllyBtn.setGravity(Gravity.CENTER);
+        reviveAllyBtn.setMinHeight(dp(36));
+        reviveAllyBtn.setPadding(dp(12), dp(6), dp(12), dp(6));
+        reviveAllyBtn.setBackground(pillBg(0xEE18472A, 0xFF6BE89C, 10));
+        reviveAllyBtn.setVisibility(View.GONE);
+        reviveAllyBtn.setOnClickListener(v -> {
+            if (reviveAllyTargetId != 0L && shm.sendReviveAlly(reviveAllyTargetId)) {
+                reviveAllyBtn.setText(tr("\u271A Belebe wieder...", "\u271A Reviving..."));
+            }
+        });
+        LinearLayout.LayoutParams revLp = new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT);
+        revLp.gravity = Gravity.END;
+        revLp.topMargin = dp(6);
+        topRightBox.addView(reviveAllyBtn, revLp);
 
         /* Downed / Bleedout row (GONE unless local player is downed) */
         downedRow = new LinearLayout(context);
@@ -803,7 +826,9 @@ final class CoopOverlayView extends FrameLayout {
 
             if (!isLocal) {
                 if (m.hasDistance()) {
-                    appendSpan(sb, " \u00B7 " + m.distanceM + "m", COL_TEXT_MUTED, false);
+                    String arr = m.bearingArrow();
+                    String dirDist = arr.isEmpty() ? (" \u00B7 " + m.distanceM + "m") : (" \u00B7 " + arr + " " + m.distanceM + "m");
+                    appendSpan(sb, dirDist, arr.isEmpty() ? COL_TEXT_MUTED : COL_TEXT_GOLD, false);
                 } else if (m.hasTelemetry() && !m.sameCell()) {
                     appendSpan(sb, m.inInterior()
                             ? tr(" \u00B7 Innenraum", " \u00B7 Interior")
@@ -886,7 +911,9 @@ final class CoopOverlayView extends FrameLayout {
             }
             if (!isLocal) {
                 if (m.hasDistance()) {
-                    appendSpan(line, " \u00B7 " + m.distanceM + tr("m entfernt", "m away"), COL_TEXT_MUTED, false);
+                    String arr = m.bearingArrow();
+                    String pfx = arr.isEmpty() ? " \u00B7 " : (" \u00B7 " + arr + " ");
+                    appendSpan(line, pfx + m.distanceM + tr("m entfernt", "m away"), COL_TEXT_MUTED, false);
                 } else if (m.hasTelemetry() && !m.sameCell()) {
                     appendSpan(line, m.inInterior()
                             ? tr(" \u00B7 Innenraum", " \u00B7 Interior")
@@ -955,13 +982,52 @@ final class CoopOverlayView extends FrameLayout {
             downedRow.setVisibility(View.GONE);
             downedPill.setVisibility(View.GONE);
             giveUpBtn.setVisibility(View.GONE);
-            return;
+        } else {
+            downedRow.setVisibility(View.VISIBLE);
+            downedPill.setVisibility(View.VISIBLE);
+            giveUpBtn.setVisibility(View.VISIBLE);
+            downedPill.setText(tr("\u2620 AM BODEN ", "\u2620 DOWNED ") + s.bleedoutSecondsLeft + "s");
+            giveUpBtn.setText(tr("Aufgeben", "Give Up"));
         }
-        downedRow.setVisibility(View.VISIBLE);
-        downedPill.setVisibility(View.VISIBLE);
-        giveUpBtn.setVisibility(View.VISIBLE);
-        downedPill.setText(tr("\u2620 AM BODEN ", "\u2620 DOWNED ") + s.bleedoutSecondsLeft + "s");
-        giveUpBtn.setText(tr("Aufgeben", "Give Up"));
+        /* Find any downed remote ally so local player can tap once to channel a 3s revive. */
+        CoopShmBridge.Member downedAlly = null;
+        if (!s.localDowned && s.connState == CoopShmBridge.CONN_CONNECTED) {
+            for (int i = 0; i < CoopShmBridge.MAX_MEMBERS; i++) {
+                CoopShmBridge.Member m = s.members[i];
+                if (!m.online || !m.downed) continue;
+                boolean isLocal = (s.localPlayerId != 0 && m.playerId == s.localPlayerId)
+                        || (s.localSlot >= 0 && s.localSlot < CoopShmBridge.MAX_MEMBERS && m.slot == s.localSlot);
+                if (isLocal) continue;
+                if (s.reviveTargetId != 0L && m.playerId == s.reviveTargetId) {
+                    downedAlly = m;
+                    break;
+                }
+                if (downedAlly == null || (m.hasDistance() && (!downedAlly.hasDistance() || m.distanceM < downedAlly.distanceM))) {
+                    downedAlly = m;
+                }
+            }
+        }
+        if (downedAlly == null) {
+            reviveAllyTargetId = 0L;
+            reviveAllyBtn.setVisibility(View.GONE);
+        } else {
+            reviveAllyTargetId = downedAlly.playerId;
+            String dName = downedAlly.name.isEmpty() ? ("P" + (downedAlly.slot + 1)) : downedAlly.name;
+            reviveAllyBtn.setVisibility(View.GONE); /* Owned by Se64InGameMenuOverlay top-center pill */
+            if (s.reviveTargetId == downedAlly.playerId) {
+                reviveAllyBtn.setBackground(pillBg(0xEE1F6138, 0xFFFFE082, 10));
+                reviveAllyBtn.setText("\u271A " + dName + " \u2026 " + s.reviveProgressPct + "%");
+            } else {
+                reviveAllyBtn.setBackground(pillBg(0xEE18472A, 0xFF6BE89C, 10));
+                String loc = "";
+                if (downedAlly.hasDistance()) {
+                    String arr = downedAlly.bearingArrow();
+                    loc = arr.isEmpty() ? (" (" + downedAlly.distanceM + "m)") : (" (" + arr + " " + downedAlly.distanceM + "m)");
+                }
+                reviveAllyBtn.setText(tr("\u271A " + dName + " wiederbeleben" + loc,
+                        "\u271A Revive " + dName + loc));
+            }
+        }
     }
 
     private void renderChat(CoopShmBridge.HudSnapshot s) {

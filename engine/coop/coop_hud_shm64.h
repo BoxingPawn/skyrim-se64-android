@@ -95,7 +95,8 @@ enum Se64CoopCmdKind {
     SE64_COOP_CMD_LEAVE_COOP        = 5u, /* clean disconnect from co-op session */
     SE64_COOP_CMD_GIVE_ITEM         = 6u, /* arg0 = count (>0), arg1 = form_id, flags = target_player_id, text = item_name */
     SE64_COOP_CMD_FOLLOW_GROUP      = 7u, /* follow party leader through load door / leash cell */
-    SE64_COOP_CMD_SAVE_CHECKPOINT   = 8u  /* authority: save clean checkpoint .ess & upload snapshot */
+    SE64_COOP_CMD_SAVE_CHECKPOINT   = 8u, /* authority: save clean checkpoint .ess & upload snapshot */
+    SE64_COOP_CMD_REVIVE_ALLY       = 9u  /* arg1 = target_player_id (0 = auto-pick nearest downed ally) */
 };
 
 /* ------------------------------------------------------------------------- POD structs */
@@ -110,7 +111,7 @@ typedef struct Se64CoopHudMember {
     uint8_t  health_pct;                   /* 0..100 when HAS_TELEMETRY; 255 = unknown */
     uint8_t  status_flags;                 /* SE64_COOP_MFLAG_* bitmask */
     char     name[SE64_COOP_HUD_NAME_CAP]; /* NUL-terminated UTF-8 */
-    uint8_t  pad1;
+    uint8_t  bearing_octant;               /* 0=unknown, 1..8 = N/NE/E/SE/S/SW/W/NW rel to local yaw */
     uint16_t distance_m;                   /* meters when HAS_DISTANCE; 0xFFFF = unknown */
 } Se64CoopHudMember;
 
@@ -188,7 +189,10 @@ typedef struct Se64CoopHudShm {
     char              join_offer_lead_name[SE64_COOP_HUD_NAME_CAP]; /* @ 3944 (25 B) */
     uint8_t           join_offer_pad1[3];                    /* @ 3969 */
     uint32_t          snapshot_rev;                          /* @ 3972 */
-    uint8_t           reserved_tail[120];                    /* @ 3976..4095 */
+    uint32_t          revive_target_id;                      /* @ 3976: active revive channel target pid (0=idle) */
+    uint8_t           revive_progress_pct;                   /* @ 3980: 0..100 */
+    uint8_t           revive_pad[3];                         /* @ 3981..3983 */
+    uint8_t           reserved_tail[112];                    /* @ 3984..4095 */
 } Se64CoopHudShm;
 
 typedef struct Se64CoopCmdEntry {
@@ -218,6 +222,7 @@ _Static_assert(sizeof(Se64CoopHudMember)  == 40u,   "Se64CoopHudMember ABI size"
 _Static_assert(offsetof(Se64CoopHudMember, health_pct)   == 10u, "HudMember.health_pct offset");
 _Static_assert(offsetof(Se64CoopHudMember, status_flags) == 11u, "HudMember.status_flags offset");
 _Static_assert(offsetof(Se64CoopHudMember, name)         == 12u, "HudMember.name offset");
+_Static_assert(offsetof(Se64CoopHudMember, bearing_octant) == 37u, "HudMember.bearing_octant offset");
 _Static_assert(offsetof(Se64CoopHudMember, distance_m)   == 38u, "HudMember.distance_m offset");
 _Static_assert(sizeof(Se64CoopHudChoice)  == 132u,  "Se64CoopHudChoice ABI size");
 _Static_assert(sizeof(Se64CoopHudChatMsg) == 196u,  "Se64CoopHudChatMsg ABI size");
@@ -233,6 +238,8 @@ _Static_assert(offsetof(Se64CoopHudShm, join_offer_active)    == 3936u, "HudShm.
 _Static_assert(offsetof(Se64CoopHudShm, join_offer_cell_id)   == 3940u, "HudShm.join_offer_cell_id offset");
 _Static_assert(offsetof(Se64CoopHudShm, join_offer_lead_name) == 3944u, "HudShm.join_offer_lead_name offset");
 _Static_assert(offsetof(Se64CoopHudShm, snapshot_rev)         == 3972u, "HudShm.snapshot_rev offset");
+_Static_assert(offsetof(Se64CoopHudShm, revive_target_id)     == 3976u, "HudShm.revive_target_id offset");
+_Static_assert(offsetof(Se64CoopHudShm, revive_progress_pct)  == 3980u, "HudShm.revive_progress_pct offset");
 
 _Static_assert(offsetof(Se64CoopHudPayload, world_name)        == 16u,   "world_name offset");
 _Static_assert(offsetof(Se64CoopHudPayload, error_text)        == 80u,   "error_text offset");
@@ -333,11 +340,12 @@ static inline int se64_coop_hud_shm_header_valid(const Se64CoopHudShm *shm) {
         && shm->struct_size == SE64_COOP_HUD_SHM_SIZE;
 }
 
-/* Single-writer seqlock publish (with backward-compatible tail extension). Returns 1 on success, 0 on bad args. */
-static inline int se64_coop_hud_shm_write_ext(
+/* Single-writer seqlock publish (with backward-compatible tail extension + revive channel). */
+static inline int se64_coop_hud_shm_write_ext2(
     Se64CoopHudShm *shm, const Se64CoopHudPayload *src, uint64_t now_ms,
     uint8_t join_offer_active, uint32_t join_offer_cell_id,
-    const char *join_offer_lead_name, uint32_t snapshot_rev
+    const char *join_offer_lead_name, uint32_t snapshot_rev,
+    uint32_t revive_target_id, uint8_t revive_progress_pct
 ) {
     if (!shm || !src) return 0;
     if (!se64_coop_hud_shm_header_valid(shm)) {
@@ -356,7 +364,9 @@ static inline int se64_coop_hud_shm_write_ext(
     shm->join_offer_cell_id = join_offer_cell_id;
     se64_coop_shm_copy_utf8(shm->join_offer_lead_name, sizeof(shm->join_offer_lead_name),
                             join_offer_lead_name ? join_offer_lead_name : "");
-    shm->snapshot_rev       = snapshot_rev;
+    shm->snapshot_rev        = snapshot_rev;
+    shm->revive_target_id    = revive_target_id;
+    shm->revive_progress_pct = (revive_progress_pct > 100u) ? 100u : revive_progress_pct;
 
     /* Enforce hard NUL-termination & bounds inside the shared snapshot. */
     shm->payload.world_name[SE64_COOP_HUD_WORLD_CAP - 1u] = '\0';
@@ -395,10 +405,20 @@ static inline int se64_coop_hud_shm_write_ext(
     return 1;
 }
 
+static inline int se64_coop_hud_shm_write_ext(
+    Se64CoopHudShm *shm, const Se64CoopHudPayload *src, uint64_t now_ms,
+    uint8_t join_offer_active, uint32_t join_offer_cell_id,
+    const char *join_offer_lead_name, uint32_t snapshot_rev
+) {
+    return se64_coop_hud_shm_write_ext2(shm, src, now_ms,
+                                        join_offer_active, join_offer_cell_id,
+                                        join_offer_lead_name, snapshot_rev, 0u, 0u);
+}
+
 static inline int se64_coop_hud_shm_write(
     Se64CoopHudShm *shm, const Se64CoopHudPayload *src, uint64_t now_ms
 ) {
-    return se64_coop_hud_shm_write_ext(shm, src, now_ms, 0u, 0u, NULL, 0u);
+    return se64_coop_hud_shm_write_ext2(shm, src, now_ms, 0u, 0u, NULL, 0u, 0u, 0u);
 }
 
 /* Lock-free seqlock snapshot reader.

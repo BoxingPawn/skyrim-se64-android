@@ -48,6 +48,9 @@ extern "C" {
 #define SE64_COOP_FORMFLAG_PERSISTENT      UINT32_C(0x00000400) /* bit 10 */
 #define SE64_COOP_FORMFLAG_DISABLED        UINT32_C(0x00000800) /* bit 11 */
 #define SE64_COOP_FORMFLAG_IGNORED         UINT32_C(0x00004000) /* bit 14 */
+#define SE64_COOP_FORMFLAG_IGNORE_FRIENDLY UINT32_C(0x00100000) /* bit 20 (Actor.IsIgnoringFriendlyHits 0x140a466b0) */
+#define SE64_COOP_OFF_SKY_OVERRIDE_WEATHER 0x60u  /* Sky::overrideWeather */
+#define SE64_COOP_FT_WEATHER               UINT8_C(0x36) /* FormType::Weather (WTHR = 54) */
 
 /* ActorState1 (+0xc8) lifeState values ((s1 & 0x01e00000) >> 21) */
 enum Se64CoopLifeState64 {
@@ -198,6 +201,7 @@ enum Se64CoopLifeState64 {
 #define SE64_COOP_RVA_FN_BSFIXEDSTRING_CTOR         UINT32_C(0x00cee0a0) /* BSFixedString* (BSFixedString*, const char*) */
 #define SE64_COOP_RVA_FN_BSFIXEDSTRING_DTOR         UINT32_C(0x00cee160) /* void (BSFixedString*) */
 #define SE64_COOP_RVA_FN_TESFORM_GET_NAME           UINT32_C(0x001e2bd0) /* const char* (TESForm*) */
+#define SE64_COOP_RVA_FN_SKY_SET_WEATHER            UINT32_C(0x0040e200) /* void (Sky*, TESWeather*, bool abOverride, bool abAccelerate) */
 
 /* Convenience VA macros */
 #define SE64_COOP_VA(rva)                           (SE64_WH_IMAGE_BASE + (uint64_t)(rva))
@@ -305,6 +309,7 @@ static const Se64WhCodePin64 SE64_COOP_HOOK_PINS64[] = {
     { UINT64_C(0x140611fa0), 128u, "8306f22c8163bc51a33de322fda191c0e43ec9fe95a44d847b47cc3e113152e6", "BGSSaveLoadManager_Save_Impl_prolog" },
     { UINT64_C(0x1406126e0), 128u, "0ed883096b8f4980c919c7033c5ad886728b9a88a6c77f60b0581f5d4f831c13", "BGSSaveLoadManager_Load_prolog" },
     { UINT64_C(0x140617560), 128u, "8ecacadec08f1a9a3792080751be1c5faffd67564e9d106b8617627ad0162843", "BGSSaveLoadManager_Load_Impl_prolog" },
+    { UINT64_C(0x14040e200),  64u, "d0a516764bfcf8f611a31b1a6c0674f184b6fbac47c44e4362a7d5d2929d2cc4", "Sky_SetWeather_prolog" },
 };
 
 #define SE64_COOP_HOOK_PIN_COUNT \
@@ -1495,6 +1500,60 @@ static inline int se64_coop_call_save_game(
     if (rc != SE64_WH_OK) return rc;
     if (ok_out) *ok_out = (rax & 0xffu) ? 1u : 0u;
     return SE64_WH_OK;
+}
+
+/* Set/clear Actor::IgnoreFriendlyHits (TESForm::formFlags +0x10 bit 20, verified @ 0x140a466b0). */
+static inline int se64_coop_actor_set_ignore_friendly_hits(SeCpu *c, uint64_t actor_va, int ignore) {
+    if (!c || !actor_va) return SE64_WH_ERR_ARG;
+    if (se64_coop_validate_actor64(c, actor_va) != SE64_WH_OK) return SE64_WH_ERR_BAD_TYPE;
+    uint32_t fflags = 0u;
+    if (!se64_wh_try_load_u32(c, actor_va + SE64_WH_OFF_FORM_FLAGS, &fflags)) {
+        return SE64_WH_ERR_MEMORY;
+    }
+    uint32_t next = ignore ? (fflags | SE64_COOP_FORMFLAG_IGNORE_FRIENDLY)
+                           : (fflags & ~SE64_COOP_FORMFLAG_IGNORE_FRIENDLY);
+    if (next != fflags && !se64_coop_try_store_u32(c, actor_va + SE64_WH_OFF_FORM_FLAGS, next)) {
+        return SE64_WH_ERR_MEMORY;
+    }
+    return SE64_WH_OK;
+}
+
+/* Sky::SetWeather (0x14040e200): sync authority TESWeather* onto guest Sky singleton (no-op if unchanged). */
+static inline int se64_coop_call_sky_set_weather(
+    SeCpu *c, uint32_t weather_form_id, int ab_override, int ab_accelerate, int *changed_out
+) {
+    if (changed_out) *changed_out = 0;
+    if (!c) return SE64_WH_ERR_ARG;
+    if (weather_form_id == 0u) return SE64_WH_OK;
+    uint64_t sky_va = 0u;
+    if (!se64_wh_try_load_u64(c, SE64_WH_VA_SKY, &sky_va)) return SE64_WH_ERR_MEMORY;
+    if (!sky_va) return SE64_WH_ERR_NULL_SINGLETON;
+    uint64_t weather_va = 0u;
+    if (se64_wh_lookup_form64(c, weather_form_id, &weather_va) != SE64_WH_OK || !weather_va) {
+        return SE64_WH_ERR_NOT_FOUND;
+    }
+    uint8_t wft = 0u;
+    if (!se64_wh_try_load_u8(c, weather_va + SE64_WH_OFF_FORM_TYPE, &wft) ||
+        wft != SE64_COOP_FT_WEATHER) {
+        return SE64_WH_ERR_BAD_TYPE;
+    }
+    uint64_t cur_w = 0u, ovr_w = 0u;
+    (void)se64_wh_try_load_u64(c, sky_va + SE64_WH_OFF_SKY_CURRENT_WEATHER, &cur_w);
+    (void)se64_wh_try_load_u64(c, sky_va + SE64_COOP_OFF_SKY_OVERRIDE_WEATHER, &ovr_w);
+    if (cur_w == weather_va && (!ab_override || ovr_w == weather_va)) {
+        return SE64_WH_OK;
+    }
+    Se64CoopWin64Call64 call;
+    memset(&call, 0, sizeof(call));
+    call.va        = SE64_COOP_VA(SE64_COOP_RVA_FN_SKY_SET_WEATHER);
+    call.arg_count = 4u;
+    call.iargs[0]  = sky_va;
+    call.iargs[1]  = weather_va;
+    call.iargs[2]  = ab_override ? 1u : 0u;
+    call.iargs[3]  = ab_accelerate ? 1u : 0u;
+    int rc = se64_coop_guest_call64(c, &call, NULL);
+    if (rc == SE64_WH_OK && changed_out) *changed_out = 1;
+    return rc;
 }
 
 #ifdef __cplusplus

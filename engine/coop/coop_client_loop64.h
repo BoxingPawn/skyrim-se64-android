@@ -369,6 +369,15 @@ typedef struct Se64CoopClientLoop64 {
     float    pending_wt_timescale;
     uint32_t pending_wt_weather;
 
+    /* Wave 21: Interactive 3s ally revive channel state */
+    uint8_t  revive_chan_active;
+    uint8_t  revive_chan_anim_sent;
+    uint8_t  revive_chan_progress_pct;
+    uint32_t revive_chan_target_pid;
+    uint64_t revive_chan_start_ns;
+    uint64_t revive_channels_started;
+    uint64_t revive_channels_done;
+
     /* Authority nearby-NPC broadcast & combat diff cache (up to 48 high-process NPCs). */
     struct {
         uint8_t  used;
@@ -1683,9 +1692,10 @@ static inline void se64_cloop_fill_member_telemetry_(const Se64CoopClientLoop64 
                                                      int is_local,
                                                      int is_bg3_speaker) {
     if (!loop || !dm) return;
-    dm->health_pct   = (uint8_t)SE64_COOP_HUD_HP_UNKNOWN;
-    dm->status_flags = 0u;
-    dm->distance_m   = (uint16_t)SE64_COOP_HUD_DIST_UNKNOWN;
+    dm->health_pct     = (uint8_t)SE64_COOP_HUD_HP_UNKNOWN;
+    dm->status_flags   = 0u;
+    dm->bearing_octant = 0u;
+    dm->distance_m     = (uint16_t)SE64_COOP_HUD_DIST_UNKNOWN;
 
     if (is_local) {
         if (loop->has_local_pose) {
@@ -1742,6 +1752,17 @@ static inline void se64_cloop_fill_member_telemetry_(const Se64CoopClientLoop64 
             if (isfinite(dist_u) && dist_u >= 0.0f) {
                 uint32_t dist_m = (uint32_t)((dist_u / 70.0f) + 0.5f);
                 dm->distance_m = (dist_m > 65534u) ? (uint16_t)65534u : (uint16_t)dist_m;
+            }
+            float dx = r_pos[0] - loop->last_pos[0];
+            float dy = r_pos[1] - loop->last_pos[1];
+            if (isfinite(dx) && isfinite(dy) && (dx * dx + dy * dy) > 1.0f && isfinite(loop->last_wh_pose.angle[2])) {
+                /* Skyrim yaw: 0=+Y (North), +pi/2=+X (East), clockwise. rel=0 -> straight ahead (1=up). */
+                float rel = atan2f(dx, dy) - loop->last_wh_pose.angle[2];
+                const float two_pi = 6.2831853071795864769f;
+                while (rel < 0.0f)     rel += two_pi;
+                while (rel >= two_pi)  rel -= two_pi;
+                unsigned oct = (unsigned)((rel * (8.0f / two_pi)) + 0.5f) & 7u;
+                dm->bearing_octant = (uint8_t)(oct + 1u); /* 1..8 */
             }
         }
     } else if (dm->downed) {
@@ -1924,9 +1945,11 @@ static inline void se64_cloop_shm_publish_(Se64CoopClientLoop64 *loop, uint64_t 
     if (loop->join_offer.pending && loop->join_offer.lead_player_id != 0u) {
         (void)se64_cloop_find_slot_for_pid_(loop, loop->join_offer.lead_player_id, &jo_lead);
     }
-    if (se64_coop_hud_shm_write_ext(loop->hud_shm, &p, now_ns / UINT64_C(1000000),
-                                    jo_active, jo_cell, jo_lead ? jo_lead : "",
-                                    (uint32_t)loop->snapshot_rev)) {
+    if (se64_coop_hud_shm_write_ext2(loop->hud_shm, &p, now_ns / UINT64_C(1000000),
+                                     jo_active, jo_cell, jo_lead ? jo_lead : "",
+                                     (uint32_t)loop->snapshot_rev,
+                                     loop->revive_chan_active ? loop->revive_chan_target_pid : 0u,
+                                     loop->revive_chan_active ? loop->revive_chan_progress_pct : 0u)) {
         loop->last_shm_pub_ns    = now_ns;
         loop->shm_dirty          = 0u;
         ++loop->shm_hud_writes;
@@ -2362,6 +2385,38 @@ static inline void se64_cloop_shm_drain_cmds_(Se64CoopClientLoop64 *loop) {
             }
             loop->shm_dirty = 1u;
             break;
+        case SE64_COOP_CMD_REVIVE_ALLY: {
+            if (!loop->revive.local_downed && !loop->revive_chan_active &&
+                loop->ipc_initialized && se64_coop_cipc_is_connected64(&loop->ipc)) {
+                uint32_t want_pid = cmd.arg1;
+                uint32_t chosen_pid = 0u;
+                for (uint32_t ri = 0u; ri < SE64_COOP_MAX_REMOTE_PLAYERS; ++ri) {
+                    const Se64CoopHudMember64 *rm = &loop->hud.roster[ri];
+                    if (!rm->occupied || !rm->downed || rm->player_id == 0u ||
+                        rm->player_id == loop->hud.local_player_id) continue;
+                    if (want_pid == 0u || rm->player_id == want_pid) {
+                        chosen_pid = rm->player_id;
+                        break;
+                    }
+                }
+                if (chosen_pid != 0u) {
+                    const float *lp = loop->has_local_pose ? loop->last_pos : NULL;
+                    if (se64_coop_cipc_send_revive64(&loop->ipc, (uint8_t)SE64_COOP_REVIVE_START,
+                                                     chosen_pid,
+                                                     (uint8_t)SE64_COOP_REVIVE_METHOD_SPELL,
+                                                     0.0f, lp, 0u) == SE64_COOP_CIPC_OK) {
+                        loop->revive_chan_active       = 1u;
+                        loop->revive_chan_anim_sent    = 0u;
+                        loop->revive_chan_progress_pct = 0u;
+                        loop->revive_chan_target_pid   = chosen_pid;
+                        loop->revive_chan_start_ns     = 0u;
+                        ++loop->revive_channels_started;
+                        loop->shm_dirty = 1u;
+                    }
+                }
+            }
+            break;
+        }
         default:
             break;
         }
@@ -4092,6 +4147,19 @@ static inline int se64_coop_client_on_present64(Se64CoopClientLoop64 *loop,
         if (loop->skip_pins_for_synthetic_test) {
             loop->active.skip_pins_for_synthetic_test = 1u;
         }
+        for (uint32_t di = 0u; di < SE64_COOP_MAX_REMOTE_PLAYERS; ++di) {
+            uint8_t dn = 0u;
+            if (loop->remote_poses[di].valid && loop->remote_poses[di].entity_id != 0u) {
+                for (uint32_t rj = 0u; rj < SE64_COOP_MAX_REMOTE_PLAYERS; ++rj) {
+                    if (loop->hud.roster[rj].occupied &&
+                        loop->hud.roster[rj].player_id == loop->remote_poses[di].entity_id) {
+                        dn = loop->hud.roster[rj].downed ? 1u : 0u;
+                        break;
+                    }
+                }
+            }
+            loop->active.slot_downed[di] = dn;
+        }
         (void)se64_coop_active_tick64(&loop->active, c, &loop->last_wh_pose,
                                       loop->hud.is_authority ? 1 : 0,
                                       loop->remote_poses, loop->npc_poses, now_ns);
@@ -4246,7 +4314,7 @@ static inline int se64_coop_client_on_present64(Se64CoopClientLoop64 *loop,
                     --loop->death_count;
                     (void)se64_coop_active_apply_death64(&loop->active, c, &loop->last_wh_pose, t_net);
                 }
-                /* Guest: apply authoritative WorldTime to Calendar globals (drift-gated). */
+                /* Guest: apply authoritative WorldTime + Weather to Calendar & Sky singletons. */
                 if (loop->pending_world_time) {
                     int wt_changed = 0;
                     if (se64_coop_calendar_apply_world_time(c, loop->pending_wt_hour,
@@ -4254,6 +4322,13 @@ static inline int se64_coop_client_on_present64(Se64CoopClientLoop64 *loop,
                                                             loop->pending_wt_timescale,
                                                             &wt_changed) == SE64_WH_OK && wt_changed) {
                         ++loop->active.stats.world_time_applies;
+                    }
+                    if (loop->pending_wt_weather != 0u && loop->active.pins_ok) {
+                        int w_changed = 0;
+                        if (se64_coop_call_sky_set_weather(c, loop->pending_wt_weather, 1, 1,
+                                                           &w_changed) == SE64_WH_OK && w_changed) {
+                            ++loop->active.stats.weather_applies;
+                        }
                     }
                     loop->pending_world_time = 0u;
                 }
@@ -4348,6 +4423,72 @@ static inline int se64_coop_client_on_present64(Se64CoopClientLoop64 *loop,
                                                (uint8_t)SE64_COOP_REVIVE_METHOD_SPELL,
                                                0.0f, p, 0u);
             loop->shm_dirty = 1u;
+        }
+        /* Wave 21: Active 3.0s ally revive channel tick (ReviveStart -> 3s cast -> ReviveDone). */
+        if (loop->revive_chan_active) {
+            if (loop->revive_chan_start_ns == 0u) loop->revive_chan_start_ns = now_ns;
+            int target_still_downed = 0;
+            const char *target_name = NULL;
+            for (uint32_t ri = 0u; ri < SE64_COOP_MAX_REMOTE_PLAYERS; ++ri) {
+                const Se64CoopHudMember64 *rm = &loop->hud.roster[ri];
+                if (rm->occupied && rm->player_id == loop->revive_chan_target_pid) {
+                    target_still_downed = rm->downed ? 1 : 0;
+                    target_name = rm->name[0] ? rm->name : NULL;
+                    break;
+                }
+            }
+            if (!ipc_conn || loop->revive.local_downed || !target_still_downed) {
+                if (ipc_conn) {
+                    const float *p = loop->has_local_pose ? loop->last_pos : NULL;
+                    (void)se64_coop_cipc_send_revive64(&loop->ipc, (uint8_t)SE64_COOP_REVIVE_CANCEL,
+                                                       loop->revive_chan_target_pid,
+                                                       (uint8_t)SE64_COOP_REVIVE_METHOD_SPELL,
+                                                       0.0f, p, 0u);
+                }
+                if (loop->revive_chan_anim_sent && c && c->dispatch && loop->has_local_pose && loop->last_wh_pose.player_va) {
+                    uint8_t ok_st = 0u;
+                    (void)se64_coop_call_notify_anim_graph(c, loop->last_wh_pose.player_va, "MLh_SpellAimedStop", &ok_st);
+                }
+                loop->revive_chan_active       = 0u;
+                loop->revive_chan_anim_sent    = 0u;
+                loop->revive_chan_progress_pct = 0u;
+                loop->revive_chan_target_pid   = 0u;
+                loop->shm_dirty = 1u;
+            } else {
+                if (!loop->revive_chan_anim_sent && c && c->dispatch && loop->has_local_pose && loop->last_wh_pose.player_va) {
+                    uint8_t ok_ca = 0u;
+                    (void)se64_coop_call_notify_anim_graph(c, loop->last_wh_pose.player_va, "MLh_SpellAimedStart", &ok_ca);
+                    loop->revive_chan_anim_sent = 1u;
+                }
+                uint64_t el_ms = (now_ns >= loop->revive_chan_start_ns)
+                                     ? ((now_ns - loop->revive_chan_start_ns) / UINT64_C(1000000)) : 0u;
+                uint8_t pct = (el_ms >= 3000u) ? 100u : (uint8_t)((el_ms * 100u) / 3000u);
+                if (pct != loop->revive_chan_progress_pct) {
+                    loop->revive_chan_progress_pct = pct;
+                    loop->shm_dirty = 1u;
+                }
+                if (el_ms >= 3000u) {
+                    const float *p = loop->has_local_pose ? loop->last_pos : NULL;
+                    (void)se64_coop_cipc_send_revive64(&loop->ipc, (uint8_t)SE64_COOP_REVIVE_DONE,
+                                                       loop->revive_chan_target_pid,
+                                                       (uint8_t)SE64_COOP_REVIVE_METHOD_SPELL,
+                                                       SE64_COOP_REVIVE_DEFAULT_RESTORE_PCT, p, 0u);
+                    if (loop->revive_chan_anim_sent && c && c->dispatch && loop->has_local_pose && loop->last_wh_pose.player_va) {
+                        uint8_t ok_st = 0u;
+                        (void)se64_coop_call_notify_anim_graph(c, loop->last_wh_pose.player_va, "MLh_SpellAimedStop", &ok_st);
+                    }
+                    char rmsg[SE64_COOP_HUD_CHAT_TEXT_CAP];
+                    snprintf(rmsg, sizeof(rmsg), "â %s wiederbelebt!",
+                             target_name ? target_name : "Partner");
+                    se64_cloop_push_chat_hud_(&loop->hud, 0u, now_ns / UINT64_C(1000), "Revive", rmsg);
+                    loop->revive_chan_active       = 0u;
+                    loop->revive_chan_anim_sent    = 0u;
+                    loop->revive_chan_progress_pct = 0u;
+                    loop->revive_chan_target_pid   = 0u;
+                    ++loop->revive_channels_done;
+                    loop->shm_dirty = 1u;
+                }
+            }
         }
     }
 
