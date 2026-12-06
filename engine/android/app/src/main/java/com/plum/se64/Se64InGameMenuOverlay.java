@@ -1116,6 +1116,9 @@ final class Se64InGameMenuOverlay extends FrameLayout implements Closeable {
         if (ve != null) {
             sb.append(tr("Mikrofon: ", "Microphone: ")).append(ve.hasMicPermission() ? tr("Erteilt", "Granted") : tr("Fehlt", "Missing"))
                     .append(tr(" | Pegel: ", " | Level: ")).append(ve.getLocalMicLevelPct()).append(" %\n");
+            sb.append(tr("Voice-Pakete: TX=", "Voice Packets: TX=")).append(ve.getTxFrames())
+                    .append(" | RX=").append(ve.getRxFrames())
+                    .append(tr(" | Fehler=", " | Bad=")).append(ve.getRxBadPackets()).append('\n');
         }
         sb.append("Lip-Sync SHM: ").append(lipFile.isFile() ? (tr("Aktiv (", "Active (") + lipFile.length() + " B)") : tr("Bereit", "Ready"))
                 .append(" | Port: ").append(portFile.isFile() ? "OK" : "-");

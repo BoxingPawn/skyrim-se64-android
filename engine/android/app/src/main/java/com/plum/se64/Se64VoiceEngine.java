@@ -8,7 +8,6 @@ import android.media.AudioRecord;
 import android.media.AudioTrack;
 import android.media.MediaRecorder;
 import android.media.audiofx.AcousticEchoCanceler;
-import android.media.audiofx.AutomaticGainControl;
 import android.media.audiofx.NoiseSuppressor;
 import android.os.Process;
 import android.util.Log;
@@ -28,10 +27,11 @@ import java.util.Arrays;
 /**
  * SE64 Co-op 3D Proximity Voice Chat Engine (Android).
  *
- * <p>Pure-Java 16 kHz mono IMA-ADPCM capture + 3D stereo proximity mixer with hardware
- * AEC/NS/AGC, zero external C libraries, zero overhead when solo (started only when
+ * <p>Pure-Java 16 kHz mono IMA-ADPCM capture + voice conditioning + 3D stereo proximity mixer
+ * with hardware AEC/NS, zero external C libraries, zero overhead when solo (started only when
  * {@code se64.coop} is active). Communicates over localhost UDP with {@code coop-client-sidecar}
- * using the {@code CVHB} / {@code CVTX} / {@code CVRX} wire format.
+ * using the exact {@code CVHB} (4 B) / {@code CVTX} (14 B + payload) / {@code CVRX} (20 B + payload)
+ * wire format defined in {@code coop-client-sidecar/src/voice.rs}.
  */
 public final class Se64VoiceEngine implements Closeable {
     private static final String TAG = "se64-voice";
@@ -39,6 +39,11 @@ public final class Se64VoiceEngine implements Closeable {
     public static final int SAMPLE_RATE = 16000;
     public static final int FRAME_SAMPLES = 640; /* 40 ms @ 16 kHz */
     public static final int ADPCM_FRAME_BYTES = 4 + (FRAME_SAMPLES / 2); /* 324 bytes */
+    public static final int CVTX_HEADER_BYTES = 14;
+    public static final int CVRX_HEADER_BYTES = 20;
+    public static final int MAX_VOICE_PAYLOAD = 640;
+    public static final int DIST_UNKNOWN_DM = 0xFFFF;
+    public static final float UNKNOWN_DIST_FALLBACK_M = 2.0f;
     public static final int MAX_SLOTS = 4;
 
     public static final int FLAG_WHISPER = 0x01;
@@ -48,7 +53,7 @@ public final class Se64VoiceEngine implements Closeable {
     private static final byte[] MAGIC_TX = {'C', 'V', 'T', 'X'};
     private static final byte[] MAGIC_RX = {'C', 'V', 'R', 'X'};
 
-    /* ==================== Pure-Java DSP Core (HOST JDK Testable) ==================== */
+    /* ==================== Pure-Java DSP & Wire Core (HOST JDK Testable) ==================== */
 
     public static final class Dsp {
         private static final int[] INDEX_TABLE = {
@@ -70,6 +75,11 @@ public final class Se64VoiceEngine implements Closeable {
         public static final class AdpcmState {
             public int predictor;
             public int index;
+
+            public void reset() {
+                predictor = 0;
+                index = 0;
+            }
         }
 
         public static final class LipFeatures {
@@ -85,13 +95,135 @@ public final class Se64VoiceEngine implements Closeable {
             public float lowpassAlpha; /* 0.15 (far/muffled) .. 1.0 (close/clear) */
         }
 
+        /** Decoded {@code CVRX} packet metadata + payload slice offsets. */
+        public static final class CvrxHeader {
+            public int slot;
+            public int seq;
+            public int codec;
+            public int flags;
+            public int rms;
+            public int lipOpen;
+            public int lipRound;
+            public int lipFric;
+            public boolean sameCell;
+            public float pan;
+            public float distMeters;
+            public boolean distUnknown;
+            public int payloadOffset;
+            public int payloadLen;
+        }
+
+        /**
+         * Lightweight handheld mic conditioner:
+         * <ul>
+         *   <li>1-pole ~85 Hz high-pass filter removes DC offset and case/fan rumble.</li>
+         *   <li>Speech-gated smooth auto-leveler gently lifts quiet arm's-length handheld mics
+         *       (up to +14 dB) without pumping quiet room noise.</li>
+         *   <li>Soft knee limiter prevents harsh digital clipping on loud shouts.</li>
+         * </ul>
+         */
+        public static final class MicConditioner {
+            private static final float HP_ALPHA = 0.967f; /* ~85 Hz @ 16 kHz */
+            private static final float TARGET_RMS = 0.14f;
+            private static final float SPEECH_GATE_RMS = 0.008f;
+            private static final float MIN_GAIN = 0.5f;
+            private static final float MAX_GAIN = 5.0f; /* +14 dB */
+
+            private float hpPrevIn;
+            private float hpPrevOut;
+            private float smoothGain = 1.6f;
+
+            public void reset() {
+                hpPrevIn = 0f;
+                hpPrevOut = 0f;
+                smoothGain = 1.6f;
+            }
+
+            /** Processes {@code pcm[0..count)} in place; returns normalized peak (0..1). */
+            public float processInPlace(short[] pcm, int count) {
+                if (count <= 0) return 0f;
+                float prevIn = hpPrevIn;
+                float prevOut = hpPrevOut;
+                double sumSq = 0.0;
+                float[] hp = new float[count];
+                for (int i = 0; i < count; i++) {
+                    float x = pcm[i] / 32768.0f;
+                    float y = x - prevIn + HP_ALPHA * prevOut;
+                    prevIn = x;
+                    prevOut = y;
+                    hp[i] = y;
+                    sumSq += (double) y * y;
+                }
+                hpPrevIn = prevIn;
+                hpPrevOut = prevOut;
+
+                float rms = (float) Math.sqrt(sumSq / count);
+                float desiredGain;
+                if (rms > SPEECH_GATE_RMS) {
+                    desiredGain = TARGET_RMS / Math.max(rms, 0.004f);
+                    desiredGain = Math.max(MIN_GAIN, Math.min(MAX_GAIN, desiredGain));
+                } else {
+                    /* Slowly drift back toward moderate baseline gain in silence (no noise pumping) */
+                    desiredGain = Math.min(smoothGain, 1.6f);
+                }
+
+                float startGain = smoothGain;
+                float coeff = (desiredGain < startGain) ? 0.35f : 0.08f; /* fast duck, smooth lift */
+                float endGain = startGain + coeff * (desiredGain - startGain);
+                smoothGain = endGain;
+
+                float peak = 0f;
+                float invCount = 1.0f / count;
+                for (int i = 0; i < count; i++) {
+                    float g = startGain + (endGain - startGain) * (i * invCount);
+                    float v = softLimit(hp[i] * g);
+                    float a = Math.abs(v);
+                    if (a > peak) peak = a;
+                    int s = Math.round(v * 32767.0f);
+                    if (s > 32767) s = 32767;
+                    else if (s < -32768) s = -32768;
+                    pcm[i] = (short) s;
+                }
+                return peak;
+            }
+
+            /** Smooth soft-clipper: linear up to +/-0.80, asymptotic toward +/-0.98. */
+            public static float softLimit(float x) {
+                float ax = Math.abs(x);
+                if (ax <= 0.80f) return x;
+                float excess = ax - 0.80f;
+                float y = 0.80f + 0.18f * (excess / (excess + 0.18f));
+                return x < 0f ? -y : y;
+            }
+        }
+
         private Dsp() {}
+
+        /**
+         * Picks an initial IMA-ADPCM step index matched to the opening slope of {@code pcm}
+         * so the very first frame of a talkspurt avoids slope-overload crackle.
+         */
+        private static int estimateInitialStepIndex(short[] pcm, int count) {
+            int n = Math.min(count, 24);
+            if (n < 2) return 0;
+            long sumDiff = 0;
+            for (int i = 1; i < n; i++) {
+                sumDiff += Math.abs(pcm[i] - pcm[i - 1]);
+            }
+            int avgDiff = (int) (sumDiff / (n - 1));
+            int targetStep = Math.max(7, avgDiff);
+            int idx = 0;
+            while (idx < 88 && STEP_TABLE[idx] < targetStep) {
+                idx++;
+            }
+            return idx;
+        }
 
         /** Encodes {@code count} PCM16 samples into self-contained IMA-ADPCM frame (4B header + count/2 B). */
         public static int encodeImaAdpcm(short[] pcm, int count, AdpcmState st, byte[] out, int outOff) {
             if (count <= 0) return 0;
             int pred = pcm[0];
-            int idx = clamp(st.index, 0, 88);
+            int idx = (st.index <= 0) ? estimateInitialStepIndex(pcm, count) : clamp(st.index, 0, 88);
             out[outOff] = (byte) (pred & 0xFF);
             out[outOff + 1] = (byte) ((pred >> 8) & 0xFF);
             out[outOff + 2] = (byte) idx;
@@ -136,7 +268,7 @@ public final class Se64VoiceEngine implements Closeable {
 
         /** Decodes self-contained IMA-ADPCM frame back into {@code outPcm}. Returns sample count. */
         public static int decodeImaAdpcm(byte[] in, int inOff, int inLen, short[] outPcm) {
-            if (inLen < 4) return 0;
+            if (inLen < 4 || inOff < 0 || inOff + inLen > in.length) return 0;
             int pred = (short) ((in[inOff] & 0xFF) | ((in[inOff + 1] & 0xFF) << 8));
             int idx = clamp(in[inOff + 2] & 0xFF, 0, 88);
             int step = STEP_TABLE[idx];
@@ -162,12 +294,96 @@ public final class Se64VoiceEngine implements Closeable {
         }
 
         /**
+         * Encodes a complete {@code CVTX} UDP datagram matching {@code coop-client-sidecar/src/voice.rs}:
+         * {@code 'CVTX' | u16 seq | u8 codec | u8 flags | u8 rms | u8 lip_open | u8 lip_round | u8 lip_fric | u16 plen | payload[plen]}.
+         *
+         * @return total datagram length in bytes (14 + adpcmLen), or 0 on error.
+         */
+        public static int encodeCvtxPacket(
+                short[] pcm,
+                int count,
+                int seq,
+                int flags,
+                LipFeatures lip,
+                AdpcmState encState,
+                byte[] out
+        ) {
+            if (out == null || out.length < CVTX_HEADER_BYTES + 4 || count <= 0) return 0;
+            int adpcmLen = encodeImaAdpcm(pcm, count, encState, out, CVTX_HEADER_BYTES);
+            if (adpcmLen <= 0 || adpcmLen > MAX_VOICE_PAYLOAD) return 0;
+            out[0] = MAGIC_TX[0];
+            out[1] = MAGIC_TX[1];
+            out[2] = MAGIC_TX[2];
+            out[3] = MAGIC_TX[3];
+            out[4] = (byte) (seq & 0xFF);
+            out[5] = (byte) ((seq >> 8) & 0xFF);
+            out[6] = 0; /* codec 0 = 16 kHz mono IMA-ADPCM */
+            out[7] = (byte) (flags & 0xFF);
+            out[8] = (byte) (lip != null ? (lip.rms & 0xFF) : 0);
+            out[9] = (byte) (lip != null ? (lip.lipOpen & 0xFF) : 0);
+            out[10] = (byte) (lip != null ? (lip.lipRound & 0xFF) : 0);
+            out[11] = (byte) (lip != null ? (lip.lipFric & 0xFF) : 0);
+            out[12] = (byte) (adpcmLen & 0xFF);
+            out[13] = (byte) ((adpcmLen >> 8) & 0xFF);
+            return CVTX_HEADER_BYTES + adpcmLen;
+        }
+
+        /**
+         * Parses a {@code CVRX} UDP datagram produced by {@code coop-client-sidecar/src/voice.rs}:
+         * {@code 'CVRX' | u16 slot | u16 seq | u8 codec | u8 flags | u8 rms | u8 lip_open | u8 lip_round | u8 lip_fric | u8 same_cell | i8 pan_i8 | u16 dist_dm | u16 plen | payload[plen]}.
+         */
+        public static boolean decodeCvrxHeader(byte[] buf, int len, CvrxHeader out) {
+            if (buf == null || out == null || len < CVRX_HEADER_BYTES || len > buf.length) return false;
+            if (buf[0] != MAGIC_RX[0] || buf[1] != MAGIC_RX[1]
+                    || buf[2] != MAGIC_RX[2] || buf[3] != MAGIC_RX[3]) {
+                return false;
+            }
+            int slot = (buf[4] & 0xFF) | ((buf[5] & 0xFF) << 8);
+            if (slot < 0 || slot >= MAX_SLOTS) return false;
+            int seq = (buf[6] & 0xFF) | ((buf[7] & 0xFF) << 8);
+            int codec = buf[8] & 0xFF;
+            int flags = buf[9] & 0xFF;
+            int rms = buf[10] & 0xFF;
+            int lipOpen = buf[11] & 0xFF;
+            int lipRound = buf[12] & 0xFF;
+            int lipFric = buf[13] & 0xFF;
+            boolean sameCell = (buf[14] & 0xFF) != 0;
+            /* Signed i8 pan in [-100..+100] */
+            float pan = Math.max(-1f, Math.min(1f, ((int) buf[15]) / 100.0f));
+            int distDm = (buf[16] & 0xFF) | ((buf[17] & 0xFF) << 8);
+            int plen = (buf[18] & 0xFF) | ((buf[19] & 0xFF) << 8);
+            if (plen < 4 || plen > MAX_VOICE_PAYLOAD || CVRX_HEADER_BYTES + plen > len) {
+                return false;
+            }
+            boolean distUnknown = (distDm == DIST_UNKNOWN_DM);
+            float distM = distUnknown
+                    ? (sameCell ? UNKNOWN_DIST_FALLBACK_M : 999.0f)
+                    : (distDm / 10.0f);
+
+            out.slot = slot;
+            out.seq = seq;
+            out.codec = codec;
+            out.flags = flags;
+            out.rms = rms;
+            out.lipOpen = lipOpen;
+            out.lipRound = lipRound;
+            out.lipFric = lipFric;
+            out.sameCell = sameCell;
+            out.pan = pan;
+            out.distMeters = distM;
+            out.distUnknown = distUnknown;
+            out.payloadOffset = CVRX_HEADER_BYTES;
+            out.payloadLen = plen;
+            return true;
+        }
+
+        /**
          * Extracts lightweight real-time speech envelope + 3-band lip-sync phonemes from a
          * 16 kHz mono frame:
          * <ul>
-         *   <li>{@code lipOpen}  — overall vocal energy (jaw open: Aah / BigAah)</li>
-         *   <li>{@code lipRound} — low-frequency vowel ratio (&lt;800 Hz: Oh / Ooh / W)</li>
-         *   <li>{@code lipFric}  — high-frequency/zero-crossing fricative energy (FV / S / Sh)</li>
+         *   <li>{@code lipOpen}  -- overall vocal energy (jaw open: Aah / BigAah)</li>
+         *   <li>{@code lipRound} -- low-frequency vowel ratio (&lt;800 Hz: Oh / Ooh / W)</li>
+         *   <li>{@code lipFric}  -- high-frequency/zero-crossing fricative energy (FV / S / Sh)</li>
          * </ul>
          */
         public static void extractLipFeatures(short[] pcm, int count, LipFeatures out) {
@@ -279,14 +495,13 @@ public final class Se64VoiceEngine implements Closeable {
                 return;
             }
             float clampedPan = Math.max(-1f, Math.min(1f, pan));
-            /* Equal-power pan law: pan -1 -> (1, 0.25), 0 -> (0.707, 0.707), +1 -> (0.25, 1)
+            /* Equal-power pan law: pan -1 -> (1, 0.22), 0 -> (0.77, 0.77), +1 -> (0.22, 1)
              * Keep subtle 0.22 bleed to opposite ear so headphones feel natural in 3D space. */
             double angle = (clampedPan * 0.5 + 0.5) * (Math.PI * 0.5);
             float l = (float) Math.cos(angle);
             float r = (float) Math.sin(angle);
             l = 0.22f + 0.78f * l;
             r = 0.22f + 0.78f * r;
-            /* Normalize so center = ~1.0 */
             out.gainL = total * l;
             out.gainR = total * r;
             float distFrac = Math.min(1f, d / maxD);
@@ -300,11 +515,22 @@ public final class Se64VoiceEngine implements Closeable {
 
     /* ==================== Runtime Voice Engine ==================== */
 
+    private static final int JITTER_BUFFER_FRAMES = 6; /* 240 ms ring capacity */
+    private static final int JITTER_PREBUF_SAMPLES = FRAME_SAMPLES * 2; /* 80 ms jitter margin */
+    private static final int DECLICK_SAMPLES = 48; /* 3 ms fade-in/fade-out */
+
     private static final class RemoteVoiceSlot {
         final short[] decoded = new short[FRAME_SAMPLES];
-        final short[] queued = new short[FRAME_SAMPLES * 2];
+        final short[] queued = new short[FRAME_SAMPLES * JITTER_BUFFER_FRAMES];
         int queuedSamples;
+        boolean primed;
+        boolean fadeInPending;
+        int emptyTicks;
+        float lastOutL;
+        float lastOutR;
+        int lastSeq = -1;
         float distMeters = 999f;
+        boolean distUnknown;
         float pan;
         boolean sameCell;
         int flags;
@@ -329,6 +555,10 @@ public final class Se64VoiceEngine implements Closeable {
     private volatile boolean localTransmitting;
     private volatile boolean micPermissionGranted;
     private volatile int sidecarPort;
+    private volatile long txFrames;
+    private volatile long rxFrames;
+    private volatile long rxBadPackets;
+    private volatile int activeAudioSource = -1;
 
     private final RemoteVoiceSlot[] slots = new RemoteVoiceSlot[MAX_SLOTS];
     private final Object slotLock = new Object();
@@ -374,6 +604,10 @@ public final class Se64VoiceEngine implements Closeable {
     public int getLocalMicLevelPct() { return localMicLevelPct; }
     public boolean isLocalTransmitting() { return localTransmitting; }
     public boolean isConnectedToSidecar() { return sidecarPort > 0 && running; }
+    public long getTxFrames() { return txFrames; }
+    public long getRxFrames() { return rxFrames; }
+    public long getRxBadPackets() { return rxBadPackets; }
+    public int getActiveAudioSource() { return activeAudioSource; }
 
     public void setMode(Se64ConfigStore.VoiceMode newMode) {
         this.mode = newMode != null ? newMode : Se64ConfigStore.VoiceMode.VAD;
@@ -435,7 +669,7 @@ public final class Se64VoiceEngine implements Closeable {
     }
 
     public int adjustSlotVolumePct(int slot, int delta) {
-        if (slot < 0 || slot < 0 || slot >= MAX_SLOTS) return 100;
+        if (slot < 0 || slot >= MAX_SLOTS) return 100;
         int next = Math.max(0, Math.min(150, slots[slot].volumePct + delta));
         slots[slot].volumePct = next;
         if (next > 0 && slots[slot].muted) slots[slot].muted = false;
@@ -445,14 +679,15 @@ public final class Se64VoiceEngine implements Closeable {
     public boolean isSlotSpeaking(int slot) {
         if (slot < 0 || slot >= MAX_SLOTS) return false;
         RemoteVoiceSlot s = slots[slot];
-        return (System.currentTimeMillis() - s.lastRxMs) < 300L && s.lastRms > 10;
+        return (System.currentTimeMillis() - s.lastRxMs) < 350L && s.lastRms > 8;
     }
 
     public float getSlotLastDistanceM(int slot) {
         if (slot < 0 || slot >= MAX_SLOTS) return -1f;
         RemoteVoiceSlot s = slots[slot];
         if ((System.currentTimeMillis() - s.lastRxMs) > 2000L) return -1f;
-        return s.sameCell ? s.distMeters : -1f;
+        if (!s.sameCell || s.distUnknown) return -1f;
+        return s.distMeters;
     }
 
     public synchronized void start() {
@@ -479,7 +714,8 @@ public final class Se64VoiceEngine implements Closeable {
         txThread.setDaemon(true);
         txThread.start();
 
-        Log.i(TAG, "voice engine started mode=" + mode.id + " micPerm=" + micPermissionGranted);
+        Log.i(TAG, "voice engine started mode=" + mode.id + " vad=" + vadThresholdPct
+                + "% vol=" + masterVolumePct + "% micPerm=" + micPermissionGranted);
     }
 
     @Override
@@ -488,6 +724,7 @@ public final class Se64VoiceEngine implements Closeable {
         localTransmitting = false;
         localMicLevelPct = 0;
         sidecarPort = 0;
+        activeAudioSource = -1;
         DatagramSocket s = udpSock;
         udpSock = null;
         if (s != null) {
@@ -499,7 +736,7 @@ public final class Se64VoiceEngine implements Closeable {
         txThread = null;
         rxThread = null;
         mixThread = null;
-        Log.i(TAG, "voice engine stopped");
+        Log.i(TAG, "voice engine stopped tx=" + txFrames + " rx=" + rxFrames + " badRx=" + rxBadPackets);
     }
 
     private static void joinQuietly(Thread t) {
@@ -529,6 +766,25 @@ public final class Se64VoiceEngine implements Closeable {
         } catch (Throwable ignore) {}
     }
 
+    private boolean readFullFrame(AudioRecord rec, short[] pcm) {
+        int got = 0;
+        int emptyRetries = 0;
+        while (got < FRAME_SAMPLES && running) {
+            int n = rec.read(pcm, got, FRAME_SAMPLES - got, AudioRecord.READ_BLOCKING);
+            if (n > 0) {
+                got += n;
+                emptyRetries = 0;
+            } else if (n == 0) {
+                if (++emptyRetries > 8) return false;
+                try { Thread.sleep(5); } catch (InterruptedException e) { return false; }
+            } else {
+                Log.w(TAG, "AudioRecord.read error=" + n);
+                return false;
+            }
+        }
+        return got == FRAME_SAMPLES;
+    }
+
     private void txLoop() {
         Process.setThreadPriority(Process.THREAD_PRIORITY_AUDIO);
         InetAddress lo;
@@ -541,24 +797,37 @@ public final class Se64VoiceEngine implements Closeable {
         AudioRecord rec = null;
         AcousticEchoCanceler aec = null;
         NoiseSuppressor ns = null;
-        AutomaticGainControl agc = null;
 
         short[] pcm = new short[FRAME_SAMPLES];
-        byte[] pkt = new byte[12 + ADPCM_FRAME_BYTES];
-        System.arraycopy(MAGIC_TX, 0, pkt, 0, 4);
+        short[] preRollPcm = new short[FRAME_SAMPLES];
+        boolean hasPreRoll = false;
+        boolean inTalkspurt = false;
+
+        byte[] pkt = new byte[CVTX_HEADER_BYTES + ADPCM_FRAME_BYTES];
         Dsp.AdpcmState encState = new Dsp.AdpcmState();
         Dsp.LipFeatures lip = new Dsp.LipFeatures();
+        Dsp.LipFeatures preRollLip = new Dsp.LipFeatures();
+        Dsp.MicConditioner cond = new Dsp.MicConditioner();
         int seq = 0;
         int hangoverFrames = 0;
         long lastPortPollMs = 0L;
         long lastHbMs = 0L;
+        long lastDiagMs = 0L;
+        int lastKnownPort = 0;
 
         try {
             while (running) {
                 long now = System.currentTimeMillis();
-                if (now - lastPortPollMs >= 1000L) {
+                if (now - lastPortPollMs >= 500L) {
                     lastPortPollMs = now;
-                    sidecarPort = readSidecarPort();
+                    int p = readSidecarPort();
+                    sidecarPort = p;
+                    if (p > 0 && p != lastKnownPort) {
+                        lastKnownPort = p;
+                        lastHbMs = now;
+                        sendHeartbeat(lo, p);
+                        Log.i(TAG, "linked sidecar voice UDP port=" + p);
+                    }
                 }
                 int port = sidecarPort;
                 if (port > 0 && now - lastHbMs >= 1500L) {
@@ -569,14 +838,19 @@ public final class Se64VoiceEngine implements Closeable {
                 boolean wantMic = (mode != Se64ConfigStore.VoiceMode.OFF) && !muted && micPermissionGranted;
                 if (!wantMic) {
                     if (rec != null) {
-                        releaseFx(aec, ns, agc);
-                        aec = null; ns = null; agc = null;
+                        releaseFx(aec, ns);
+                        aec = null; ns = null;
                         releaseRecord(rec);
                         rec = null;
+                        activeAudioSource = -1;
                     }
                     localMicLevelPct = 0;
                     localTransmitting = false;
                     hangoverFrames = 0;
+                    hasPreRoll = false;
+                    inTalkspurt = false;
+                    encState.reset();
+                    cond.reset();
                     try { Thread.sleep(80); } catch (InterruptedException e) { break; }
                     continue;
                 }
@@ -588,45 +862,60 @@ public final class Se64VoiceEngine implements Closeable {
                         continue;
                     }
                     int sid = rec.getAudioSessionId();
+                    boolean aecOn = false;
+                    boolean nsOn = false;
                     try {
                         if (AcousticEchoCanceler.isAvailable()) {
                             aec = AcousticEchoCanceler.create(sid);
-                            if (aec != null) aec.setEnabled(true);
+                            if (aec != null) {
+                                aec.setEnabled(true);
+                                aecOn = aec.getEnabled();
+                            }
                         }
                     } catch (Throwable ignore) {}
                     try {
                         if (NoiseSuppressor.isAvailable()) {
                             ns = NoiseSuppressor.create(sid);
-                            if (ns != null) ns.setEnabled(true);
-                        }
-                    } catch (Throwable ignore) {}
-                    try {
-                        if (AutomaticGainControl.isAvailable()) {
-                            agc = AutomaticGainControl.create(sid);
-                            if (agc != null) agc.setEnabled(true);
+                            if (ns != null) {
+                                ns.setEnabled(true);
+                                nsOn = ns.getEnabled();
+                            }
                         }
                     } catch (Throwable ignore) {}
                     try {
                         rec.startRecording();
+                        cond.reset();
+                        encState.reset();
+                        hasPreRoll = false;
+                        inTalkspurt = false;
+                        Log.i(TAG, "AudioRecord started src=" + activeAudioSource
+                                + " rate=" + rec.getSampleRate()
+                                + " aec=" + aecOn + " ns=" + nsOn);
                     } catch (Throwable t) {
                         Log.w(TAG, "AudioRecord start failed: " + t.getMessage());
-                        releaseFx(aec, ns, agc);
-                        aec = null; ns = null; agc = null;
+                        releaseFx(aec, ns);
+                        aec = null; ns = null;
                         releaseRecord(rec);
                         rec = null;
+                        activeAudioSource = -1;
                         try { Thread.sleep(500); } catch (InterruptedException e) { break; }
                         continue;
                     }
                 }
 
-                int read = rec.read(pcm, 0, FRAME_SAMPLES);
-                if (read <= 0) {
-                    try { Thread.sleep(20); } catch (InterruptedException e) { break; }
+                if (!readFullFrame(rec, pcm)) {
+                    if (!running) break;
+                    releaseFx(aec, ns);
+                    aec = null; ns = null;
+                    releaseRecord(rec);
+                    rec = null;
+                    activeAudioSource = -1;
+                    try { Thread.sleep(100); } catch (InterruptedException e) { break; }
                     continue;
                 }
-                if (read < FRAME_SAMPLES) {
-                    Arrays.fill(pcm, read, FRAME_SAMPLES, (short) 0);
-                }
+
+                /* Condition raw handheld mic: DC/85 Hz high-pass + speech-gated auto-leveler + soft limiter */
+                float peak = cond.processInPlace(pcm, FRAME_SAMPLES);
 
                 Dsp.extractLipFeatures(pcm, FRAME_SAMPLES, lip);
                 int levelPct = Math.min(100, (lip.rms * 100) / 255);
@@ -637,7 +926,7 @@ public final class Se64VoiceEngine implements Closeable {
                     shouldSend = pttHeld;
                 } else {
                     if (levelPct >= vadThresholdPct) {
-                        hangoverFrames = 7; /* ~280 ms hangover after speech ends */
+                        hangoverFrames = 10; /* 400 ms hangover keeps sentences connected */
                         shouldSend = true;
                     } else if (hangoverFrames > 0) {
                         hangoverFrames--;
@@ -649,31 +938,63 @@ public final class Se64VoiceEngine implements Closeable {
                 localTransmitting = shouldSend;
 
                 if (shouldSend && port > 0 && udpSock != null) {
-                    int adpcmLen = Dsp.encodeImaAdpcm(pcm, FRAME_SAMPLES, encState, pkt, 12);
+                    if (!inTalkspurt) {
+                        encState.reset();
+                        /* Emit 40 ms pre-roll frame so the opening consonant is never clipped */
+                        if (hasPreRoll && mode == Se64ConfigStore.VoiceMode.VAD) {
+                            seq = (seq + 1) & 0xFFFF;
+                            int preLen = Dsp.encodeCvtxPacket(
+                                    preRollPcm, FRAME_SAMPLES, seq, 0, preRollLip, encState, pkt);
+                            if (preLen > 0) {
+                                try {
+                                    udpSock.send(new DatagramPacket(pkt, preLen, lo, port));
+                                    txFrames++;
+                                } catch (Throwable ignore) {}
+                            }
+                        }
+                        inTalkspurt = true;
+                    }
                     seq = (seq + 1) & 0xFFFF;
-                    pkt[4] = (byte) (seq & 0xFF);
-                    pkt[5] = (byte) ((seq >> 8) & 0xFF);
-                    pkt[6] = 0; /* codec 0 = IMA-ADPCM 16 kHz mono */
-                    pkt[7] = 0; /* flags populated by sidecar (SNEAKING / IN_DIALOGUE) */
-                    pkt[8] = (byte) lip.rms;
-                    pkt[9] = (byte) lip.lipOpen;
-                    pkt[10] = (byte) lip.lipRound;
-                    pkt[11] = (byte) lip.lipFric;
-                    try {
-                        udpSock.send(new DatagramPacket(pkt, 12 + adpcmLen, lo, port));
-                    } catch (Throwable ignore) {}
+                    int pktLen = Dsp.encodeCvtxPacket(pcm, FRAME_SAMPLES, seq, 0, lip, encState, pkt);
+                    if (pktLen > 0) {
+                        try {
+                            udpSock.send(new DatagramPacket(pkt, pktLen, lo, port));
+                            long tx = ++txFrames;
+                            if (tx == 1 || (now - lastDiagMs >= 5000L)) {
+                                lastDiagMs = now;
+                                Log.i(TAG, "TX ok frames=" + tx + " port=" + port
+                                        + " lvl=" + levelPct + "% peak=" + Math.round(peak * 100f)
+                                        + "% rms=" + lip.rms + " bytes=" + pktLen);
+                            }
+                        } catch (Throwable ignore) {}
+                    }
+                } else {
+                    inTalkspurt = false;
+                    System.arraycopy(pcm, 0, preRollPcm, 0, FRAME_SAMPLES);
+                    preRollLip.rms = lip.rms;
+                    preRollLip.lipOpen = lip.lipOpen;
+                    preRollLip.lipRound = lip.lipRound;
+                    preRollLip.lipFric = lip.lipFric;
+                    hasPreRoll = true;
+                    if (now - lastDiagMs >= 10000L) {
+                        lastDiagMs = now;
+                        Log.i(TAG, "mic idle port=" + port + " lvl=" + levelPct
+                                + "% peak=" + Math.round(peak * 100f) + "% vad=" + vadThresholdPct
+                                + "% tx=" + txFrames + " rx=" + rxFrames + " badRx=" + rxBadPackets);
+                    }
                 }
             }
         } finally {
-            releaseFx(aec, ns, agc);
+            releaseFx(aec, ns);
             releaseRecord(rec);
+            activeAudioSource = -1;
         }
     }
 
     private AudioRecord openAudioRecord() {
         int minBuf = AudioRecord.getMinBufferSize(
                 SAMPLE_RATE, AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT);
-        int bufSize = Math.max(minBuf * 2, FRAME_SAMPLES * 2 * 4);
+        int bufSize = Math.max(minBuf * 2, FRAME_SAMPLES * 2 * 6);
         int[] sources = {
                 MediaRecorder.AudioSource.VOICE_COMMUNICATION,
                 MediaRecorder.AudioSource.MIC
@@ -684,6 +1005,7 @@ public final class Se64VoiceEngine implements Closeable {
                         src, SAMPLE_RATE, AudioFormat.CHANNEL_IN_MONO,
                         AudioFormat.ENCODING_PCM_16BIT, bufSize);
                 if (ar.getState() == AudioRecord.STATE_INITIALIZED) {
+                    activeAudioSource = src;
                     return ar;
                 }
                 ar.release();
@@ -700,16 +1022,18 @@ public final class Se64VoiceEngine implements Closeable {
         try { rec.release(); } catch (Throwable ignore) {}
     }
 
-    private static void releaseFx(AcousticEchoCanceler aec, NoiseSuppressor ns, AutomaticGainControl agc) {
+    private static void releaseFx(AcousticEchoCanceler aec, NoiseSuppressor ns) {
         if (aec != null) { try { aec.release(); } catch (Throwable ignore) {} }
         if (ns != null) { try { ns.release(); } catch (Throwable ignore) {} }
-        if (agc != null) { try { agc.release(); } catch (Throwable ignore) {} }
     }
 
     private void rxLoop() {
         byte[] buf = new byte[1500];
         DatagramPacket dp = new DatagramPacket(buf, buf.length);
         short[] tmpPcm = new short[FRAME_SAMPLES];
+        Dsp.CvrxHeader hdr = new Dsp.CvrxHeader();
+        long lastRxDiagMs = 0L;
+
         while (running) {
             DatagramSocket s = udpSock;
             if (s == null) break;
@@ -717,34 +1041,48 @@ public final class Se64VoiceEngine implements Closeable {
                 dp.setLength(buf.length);
                 s.receive(dp);
                 int len = dp.getLength();
-                if (len < 24) continue;
-                if (buf[0] != MAGIC_RX[0] || buf[1] != MAGIC_RX[1]
-                        || buf[2] != MAGIC_RX[2] || buf[3] != MAGIC_RX[3]) {
+                if (!Dsp.decodeCvrxHeader(buf, len, hdr)) {
+                    rxBadPackets++;
                     continue;
                 }
-                int slot = (buf[4] & 0xFF) | ((buf[5] & 0xFF) << 8);
-                if (slot < 0 || slot >= MAX_SLOTS) continue;
-                int codec = buf[8] & 0xFF;
-                if (codec != 0) continue;
-                int flags = buf[9] & 0xFF;
-                int rms = buf[10] & 0xFF;
-                boolean sameCell = (buf[14] & 0xFF) != 0;
-                float distM = Float.intBitsToFloat(le32(buf, 16));
-                float pan = Float.intBitsToFloat(le32(buf, 20));
-                int decodedN = Dsp.decodeImaAdpcm(buf, 24, len - 24, tmpPcm);
-                if (decodedN <= 0) continue;
+                if (hdr.codec != 0) {
+                    rxBadPackets++;
+                    continue;
+                }
+                int decodedN = Dsp.decodeImaAdpcm(buf, hdr.payloadOffset, hdr.payloadLen, tmpPcm);
+                if (decodedN <= 0) {
+                    rxBadPackets++;
+                    continue;
+                }
+
+                long now = System.currentTimeMillis();
+                long rx = ++rxFrames;
+                if (rx == 1 || (now - lastRxDiagMs >= 5000L)) {
+                    lastRxDiagMs = now;
+                    Log.i(TAG, "RX ok frames=" + rx + " slot=" + hdr.slot + " seq=" + hdr.seq
+                            + " sameCell=" + hdr.sameCell
+                            + " distM=" + (hdr.distUnknown ? "unk(2.0)" : String.format(java.util.Locale.US, "%.1f", hdr.distMeters))
+                            + " pan=" + String.format(java.util.Locale.US, "%.2f", hdr.pan)
+                            + " rms=" + hdr.rms + " plen=" + hdr.payloadLen + " decoded=" + decodedN);
+                }
 
                 synchronized (slotLock) {
-                    RemoteVoiceSlot rs = slots[slot];
-                    rs.distMeters = Float.isFinite(distM) ? distM : 999f;
-                    rs.pan = Float.isFinite(pan) ? pan : 0f;
-                    rs.sameCell = sameCell;
-                    rs.flags = flags;
-                    rs.lastRms = rms;
-                    rs.lastRxMs = System.currentTimeMillis();
+                    RemoteVoiceSlot rs = slots[hdr.slot];
+                    /* Drop exact duplicate packets arriving back-to-back */
+                    if (rs.lastSeq == hdr.seq && (now - rs.lastRxMs) < 250L) {
+                        continue;
+                    }
+                    rs.lastSeq = hdr.seq;
+                    rs.distMeters = Float.isFinite(hdr.distMeters) ? hdr.distMeters : 999f;
+                    rs.distUnknown = hdr.distUnknown;
+                    rs.pan = Float.isFinite(hdr.pan) ? hdr.pan : 0f;
+                    rs.sameCell = hdr.sameCell;
+                    rs.flags = hdr.flags;
+                    rs.lastRms = hdr.rms;
+                    rs.lastRxMs = now;
                     int space = rs.queued.length - rs.queuedSamples;
                     if (decodedN > space) {
-                        /* Drop oldest samples to prevent jitter latency buildup */
+                        /* Drop oldest samples to bound latency if network bursts */
                         int drop = decodedN - space;
                         int keep = rs.queuedSamples - drop;
                         if (keep > 0) {
@@ -769,6 +1107,8 @@ public final class Se64VoiceEngine implements Closeable {
     private void mixLoop() {
         Process.setThreadPriority(Process.THREAD_PRIORITY_AUDIO);
         AudioTrack track = null;
+        boolean trackPlaying = false;
+        int idleSilenceFrames = 0;
         float[] mixL = new float[FRAME_SAMPLES];
         float[] mixR = new float[FRAME_SAMPLES];
         short[] stereoOut = new short[FRAME_SAMPLES * 2];
@@ -780,11 +1120,45 @@ public final class Se64VoiceEngine implements Closeable {
                 Arrays.fill(mixL, 0f);
                 Arrays.fill(mixR, 0f);
                 float master = masterVolumePct / 100f;
+                long now = System.currentTimeMillis();
 
                 synchronized (slotLock) {
                     for (int i = 0; i < MAX_SLOTS; i++) {
                         RemoteVoiceSlot rs = slots[i];
-                        if (rs.queuedSamples <= 0) continue;
+                        if (!rs.primed) {
+                            /* Pre-buffer 2 frames (80 ms) to absorb LAN/Wi-Fi jitter;
+                             * also flush a short 1-frame utterance after 65 ms so single words play. */
+                            boolean ready = rs.queuedSamples >= JITTER_PREBUF_SAMPLES
+                                    || (rs.queuedSamples >= FRAME_SAMPLES && (now - rs.lastRxMs) >= 65L);
+                            if (!ready) continue;
+                            rs.primed = true;
+                            rs.fadeInPending = true;
+                            rs.emptyTicks = 0;
+                        }
+
+                        if (rs.queuedSamples <= 0) {
+                            rs.emptyTicks++;
+                            if (rs.emptyTicks == 1 && (Math.abs(rs.lastOutL) > 1f || Math.abs(rs.lastOutR) > 1f)) {
+                                /* Smooth 3 ms fade-out on a single missed frame (zero click) */
+                                anyAudio = true;
+                                for (int k = 0; k < DECLICK_SAMPLES; k++) {
+                                    float f = 1.0f - ((float) (k + 1) / DECLICK_SAMPLES);
+                                    mixL[k] += rs.lastOutL * f;
+                                    mixR[k] += rs.lastOutR * f;
+                                }
+                                rs.lastOutL = 0f;
+                                rs.lastOutR = 0f;
+                            }
+                            if (rs.emptyTicks >= 3) {
+                                /* 120 ms empty -> talkspurt ended; re-prime on next burst */
+                                rs.primed = false;
+                                rs.emptyTicks = 0;
+                                rs.lpState = 0f;
+                            }
+                            continue;
+                        }
+
+                        rs.emptyTicks = 0;
                         int take = Math.min(FRAME_SAMPLES, rs.queuedSamples);
                         System.arraycopy(rs.queued, 0, rs.decoded, 0, take);
                         int rem = rs.queuedSamples - take;
@@ -793,46 +1167,80 @@ public final class Se64VoiceEngine implements Closeable {
                         }
                         rs.queuedSamples = rem;
 
-                        if (rs.muted || rs.volumePct <= 0 || master <= 0.001f) continue;
+                        if (rs.muted || rs.volumePct <= 0 || master <= 0.001f) {
+                            rs.lastOutL = 0f;
+                            rs.lastOutR = 0f;
+                            continue;
+                        }
                         Dsp.computeSpatialGain(
                                 rs.distMeters, rs.pan, rs.sameCell, rs.flags,
                                 master, rs.volumePct / 100f, sg);
-                        if (sg.gainL <= 0.0005f && sg.gainR <= 0.0005f) continue;
+                        if (sg.gainL <= 0.0005f && sg.gainR <= 0.0005f) {
+                            rs.lastOutL = 0f;
+                            rs.lastOutR = 0f;
+                            continue;
+                        }
 
                         anyAudio = true;
                         float lp = rs.lpState;
                         float alpha = sg.lowpassAlpha;
+                        boolean doFadeIn = rs.fadeInPending;
+                        rs.fadeInPending = false;
+                        float lastL = 0f;
+                        float lastR = 0f;
                         for (int k = 0; k < take; k++) {
                             float s = rs.decoded[k];
                             lp += alpha * (s - lp);
-                            mixL[k] += lp * sg.gainL;
-                            mixR[k] += lp * sg.gainR;
+                            float env = (doFadeIn && k < DECLICK_SAMPLES)
+                                    ? ((float) (k + 1) / DECLICK_SAMPLES) : 1.0f;
+                            lastL = lp * sg.gainL * env;
+                            lastR = lp * sg.gainR * env;
+                            mixL[k] += lastL;
+                            mixR[k] += lastR;
                         }
                         rs.lpState = lp;
+                        rs.lastOutL = lastL;
+                        rs.lastOutR = lastR;
                     }
                 }
 
                 if (!anyAudio) {
-                    if (track != null) {
-                        try { Thread.sleep(35); } catch (InterruptedException e) { break; }
-                    } else {
-                        try { Thread.sleep(40); } catch (InterruptedException e) { break; }
+                    if (track != null && trackPlaying) {
+                        if (idleSilenceFrames < 5) {
+                            /* Write 200 ms trailing silence so AudioTrack finishes cleanly with zero underrun pop */
+                            Arrays.fill(stereoOut, (short) 0);
+                            try { track.write(stereoOut, 0, stereoOut.length); } catch (Throwable ignore) {}
+                            idleSilenceFrames++;
+                            continue;
+                        }
+                        try {
+                            track.pause();
+                            track.flush();
+                        } catch (Throwable ignore) {}
+                        trackPlaying = false;
                     }
+                    try { Thread.sleep(20); } catch (InterruptedException e) { break; }
                     continue;
                 }
 
+                idleSilenceFrames = 0;
                 if (track == null) {
                     track = openAudioTrack();
                     if (track == null) {
                         try { Thread.sleep(200); } catch (InterruptedException e) { break; }
                         continue;
                     }
+                }
+                if (!trackPlaying) {
                     try { track.play(); } catch (Throwable ignore) {}
+                    trackPlaying = true;
                 }
 
                 for (int k = 0; k < FRAME_SAMPLES; k++) {
-                    int l = Math.round(mixL[k]);
-                    int r = Math.round(mixR[k]);
+                    float fl = Dsp.MicConditioner.softLimit(mixL[k] / 32768.0f) * 32767.0f;
+                    float fr = Dsp.MicConditioner.softLimit(mixR[k] / 32768.0f) * 32767.0f;
+                    int l = Math.round(fl);
+                    int r = Math.round(fr);
                     if (l > 32767) l = 32767; else if (l < -32768) l = -32768;
                     if (r > 32767) r = 32767; else if (r < -32768) r = -32768;
                     stereoOut[k * 2] = (short) l;
@@ -854,7 +1262,7 @@ public final class Se64VoiceEngine implements Closeable {
         try {
             int minBuf = AudioTrack.getMinBufferSize(
                     SAMPLE_RATE, AudioFormat.CHANNEL_OUT_STEREO, AudioFormat.ENCODING_PCM_16BIT);
-            int bufSize = Math.max(minBuf * 2, FRAME_SAMPLES * 4 * 3);
+            int bufSize = Math.max(minBuf * 2, FRAME_SAMPLES * 4 * 4);
             AudioTrack at = new AudioTrack.Builder()
                     .setAudioAttributes(new AudioAttributes.Builder()
                             .setUsage(AudioAttributes.USAGE_GAME)
@@ -876,12 +1284,5 @@ public final class Se64VoiceEngine implements Closeable {
             Log.w(TAG, "AudioTrack open failed: " + t.getMessage());
         }
         return null;
-    }
-
-    private static int le32(byte[] b, int o) {
-        return (b[o] & 0xFF)
-                | ((b[o + 1] & 0xFF) << 8)
-                | ((b[o + 2] & 0xFF) << 16)
-                | ((b[o + 3] & 0xFF) << 24);
     }
 }
