@@ -2408,25 +2408,48 @@ public class Se64LauncherActivity extends Activity {
         }
         try {
             long len = logFile.length();
-            int window = (int) Math.min(len, 32 * 1024L);
+            int window = (int) Math.min(len, 256 * 1024L);
             byte[] buf = new byte[window];
             try (java.io.RandomAccessFile raf = new java.io.RandomAccessFile(logFile, "r")) {
                 raf.seek(len - window);
                 raf.readFully(buf);
             }
             String text = new String(buf, java.nio.charset.StandardCharsets.UTF_8);
-            String[] lines = text.split("\\r?\\n");
-            int start = Math.max(0, lines.length - 100);
+            String[] rawLines = text.split("\\r?\\n");
+            /* Collapse repetitive VirtualFree / DeleteCriticalSection shutdown spam so the real
+             * error/cause right before exit is always preserved in the copied 100-line tail. */
+            java.util.ArrayList<String> filtered = new java.util.ArrayList<>(Math.min(rawLines.length, 512));
+            int omittedBurst = 0;
+            int totalOmitted = 0;
+            for (int i = (len > window ? 1 : 0); i < rawLines.length; i++) {
+                String ln = rawLines[i];
+                boolean spam = ln.startsWith("original_VirtualFree ")
+                        || ln.startsWith("original_DeleteCriticalSection ");
+                if (spam) {
+                    omittedBurst++;
+                    totalOmitted++;
+                    continue;
+                }
+                if (omittedBurst > 0) {
+                    filtered.add("[... " + omittedBurst + " VirtualFree/DeleteCriticalSection teardown lines omitted ...]");
+                    omittedBurst = 0;
+                }
+                filtered.add(ln);
+            }
+            if (omittedBurst > 0) {
+                filtered.add("[... " + omittedBurst + " VirtualFree/DeleteCriticalSection teardown lines omitted ...]");
+            }
+            int start = Math.max(0, filtered.size() - 100);
             StringBuilder sb = new StringBuilder();
-            for (int i = start; i < lines.length; i++) {
+            for (int i = start; i < filtered.size(); i++) {
                 if (i > start) sb.append('\n');
-                sb.append(lines[i]);
+                sb.append(filtered.get(i));
             }
             ClipboardManager cm = (ClipboardManager) getSystemService(Context.CLIPBOARD_SERVICE);
             if (cm != null) {
                 cm.setPrimaryClip(ClipData.newPlainText("SE64 driver.log tail", sb.toString()));
             }
-            int count = lines.length - start;
+            int count = filtered.size() - start;
             double kb = len / 1024.0;
             setStatus(String.format(Locale.US,
                     tr("Letzte %d Log-Zeilen kopiert (%.0f KB gesamt).",
