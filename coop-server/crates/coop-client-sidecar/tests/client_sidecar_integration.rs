@@ -1695,3 +1695,139 @@ async fn two_client_sidecars_shared_containers_and_load_door_join_offer() {
     h.shutdown().await;
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// Live 2-sidecar end-to-end Wave 18-20 test over real QUIC + Unix IPC:
+/// 1. Authority uploads a snapshot checkpoint (C2S 0x1F SnapshotUpload -> SnapshotUploadBegin
+///    -> SnapshotUploadAck -> Channel::Bulk stream -> SnapshotCommitted -> S2C 0x9E SnapshotStatus rev=1).
+/// 2. Peer 2 joins with can_be_authority=true.
+/// 3. Authority leaves cleanly -> server migrates Authority lease to Peer 2
+///    (AuthorityGrant + AuthorityChanged -> Peer 2 receives MemberUpdate role=Authority).
+/// 4. New Authority (Peer 2) uploads checkpoint rev=2 -> S2C 0x9E SnapshotStatus rev=2!
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn two_client_sidecars_snapshot_upload_and_host_migration() {
+    let dir = tmpdir("snap-migrate-2sc");
+    let h = start(srv_cfg(&dir)).await.unwrap();
+    let inv1_uri = h.invite_uri("default", 1, 3600);
+    let inv2_uri = h.invite_uri("default", 1, 3600);
+
+    let sock1 = dir.join("c1.sock");
+    let sock2 = dir.join("c2.sock");
+    let (sh1_tx, sh1_rx) = watch::channel(false);
+    let (sh2_tx, sh2_rx) = watch::channel(false);
+
+    let sc1 = tokio::spawn(run_client_sidecar(
+        ClientSidecarConfig {
+            socket: sock1.clone(),
+            invite: Some(parse_invite_uri(&inv1_uri).unwrap()),
+            server_override: None,
+            world_override: None,
+            name_override: None,
+            compat_hash_override: None,
+            can_be_authority_override: Some(true),
+            state_dir: dir.join("state1"),
+            health_file: None,
+            voice_dir: None,
+        },
+        sh1_rx,
+    ));
+
+    let (mut rd1, mut wr1) = connect_ipc(&sock1).await.into_split();
+    write_client_msg(&mut wr1, &hello_msg("AuthOne", "")).await.unwrap();
+    let SidecarMsg::Welcome { player_id: pid1, .. } =
+        wait_s2c(&mut rd1, |m| matches!(m, SidecarMsg::Welcome { .. }), 5).await
+    else {
+        unreachable!()
+    };
+    write_client_msg(&mut wr1, &ClientMsg::JoinReady { loaded_snapshot_rev: 0 }).await.unwrap();
+    let _ = wait_s2c(
+        &mut rd1,
+        |m| matches!(m, SidecarMsg::MemberUpdate { player_id, role: coop_client_sidecar::ipc::MemberRole::Authority, .. } if *player_id == pid1),
+        5,
+    )
+    .await;
+
+    // 1. Authority 1 uploads checkpoint rev 1 via C2S 0x1F SnapshotUpload.
+    let ckpt1 = dir.join("se64_coop_ckpt1.bin");
+    std::fs::write(&ckpt1, vec![0x55u8; 4096]).unwrap();
+    write_client_msg(
+        &mut wr1,
+        &ClientMsg::SnapshotUpload {
+            game_hour: 13.25,
+            days_passed: 5,
+            path: ckpt1.to_string_lossy().to_string(),
+        },
+    )
+    .await
+    .unwrap();
+    let st1 = wait_s2c(&mut rd1, |m| matches!(m, SidecarMsg::SnapshotStatus { .. }), 5).await;
+    assert!(matches!(st1, SidecarMsg::SnapshotStatus { rev: 1, flags: 1, .. }));
+
+    // 2. Peer 2 joins with can_be_authority=true.
+    let sc2 = tokio::spawn(run_client_sidecar(
+        ClientSidecarConfig {
+            socket: sock2.clone(),
+            invite: Some(parse_invite_uri(&inv2_uri).unwrap()),
+            server_override: None,
+            world_override: None,
+            name_override: None,
+            compat_hash_override: None,
+            can_be_authority_override: Some(true),
+            state_dir: dir.join("state2"),
+            health_file: None,
+            voice_dir: None,
+        },
+        sh2_rx,
+    ));
+    let (mut rd2, mut wr2) = connect_ipc(&sock2).await.into_split();
+    write_client_msg(&mut wr2, &hello_msg("BackupHost", "")).await.unwrap();
+    let SidecarMsg::Welcome { player_id: pid2, authority_id, .. } =
+        wait_s2c(&mut rd2, |m| matches!(m, SidecarMsg::Welcome { .. }), 5).await
+    else {
+        unreachable!()
+    };
+    assert_eq!(authority_id, pid1);
+    write_client_msg(&mut wr2, &ClientMsg::JoinReady { loaded_snapshot_rev: 1 }).await.unwrap();
+    tokio::time::sleep(Duration::from_millis(150)).await;
+
+    // 3. Authority 1 leaves -> server migrates authority lease to Peer 2!
+    write_client_msg(&mut wr1, &ClientMsg::Leave { reason: 0 }).await.unwrap();
+    let promoted = wait_s2c(
+        &mut rd2,
+        |m| matches!(m, SidecarMsg::MemberUpdate { player_id, role: coop_client_sidecar::ipc::MemberRole::Authority, .. } if *player_id == pid2),
+        5,
+    )
+    .await;
+    assert!(matches!(
+        promoted,
+        SidecarMsg::MemberUpdate { player_id, role: coop_client_sidecar::ipc::MemberRole::Authority, .. }
+            if player_id == pid2
+    ));
+
+    // 4. New Authority (Peer 2) uploads checkpoint rev 2 -> committed!
+    let ckpt2 = dir.join("se64_coop_ckpt2.bin");
+    std::fs::write(&ckpt2, vec![0xAAu8; 8192]).unwrap();
+    write_client_msg(
+        &mut wr2,
+        &ClientMsg::SnapshotUpload {
+            game_hour: 15.5,
+            days_passed: 6,
+            path: ckpt2.to_string_lossy().to_string(),
+        },
+    )
+    .await
+    .unwrap();
+    let st2 = wait_s2c(
+        &mut rd2,
+        |m| matches!(m, SidecarMsg::SnapshotStatus { rev: 2, flags: 1, .. }),
+        5,
+    )
+    .await;
+    assert!(matches!(st2, SidecarMsg::SnapshotStatus { rev: 2, flags: 1, .. }));
+
+    let _ = sh1_tx.send(true);
+    let _ = sh2_tx.send(true);
+    tokio::time::timeout(Duration::from_secs(5), sc1).await.unwrap().unwrap().unwrap();
+    tokio::time::timeout(Duration::from_secs(5), sc2).await.unwrap().unwrap().unwrap();
+    h.shutdown().await;
+    let _ = std::fs::remove_dir_all(&dir);
+}

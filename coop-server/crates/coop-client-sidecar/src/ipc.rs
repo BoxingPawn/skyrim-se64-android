@@ -93,6 +93,7 @@ pub enum C2sKind {
     ContainerOpen = 0x1c,
     ContainerDelta = 0x1d,
     ContainerClose = 0x1e,
+    SnapshotUpload = 0x1f,
 }
 
 impl C2sKind {
@@ -128,6 +129,7 @@ impl C2sKind {
             0x1c => Self::ContainerOpen,
             0x1d => Self::ContainerDelta,
             0x1e => Self::ContainerClose,
+            0x1f => Self::SnapshotUpload,
             _ => return Err(IpcError::UnknownKind(v)),
         })
     }
@@ -165,6 +167,7 @@ pub enum S2cKind {
     ContainerDelta = 0x9b,
     JoinGroupOffer = 0x9c,
     ContainerLease = 0x9d,
+    SnapshotStatus = 0x9e,
 }
 
 impl S2cKind {
@@ -199,6 +202,7 @@ impl S2cKind {
             0x9b => Self::ContainerDelta,
             0x9c => Self::JoinGroupOffer,
             0x9d => Self::ContainerLease,
+            0x9e => Self::SnapshotStatus,
             _ => return Err(IpcError::UnknownKind(v)),
         })
     }
@@ -526,6 +530,11 @@ pub enum ClientMsg {
         container_form_id: u32,
         container_plugin_index: u32,
     },
+    SnapshotUpload {
+        game_hour: f32,
+        days_passed: u32,
+        path: String,
+    },
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -754,6 +763,12 @@ pub enum SidecarMsg {
         holder_player_id: u32,
         granted: bool,
     },
+    SnapshotStatus {
+        rev: u64,
+        covers_delta_seq: u64,
+        flags: u8,
+        path: String,
+    },
 }
 
 // --------------------------------------------------------------------------- low-level helpers
@@ -894,6 +909,7 @@ impl ClientMsg {
             ClientMsg::ContainerOpen { .. } => C2sKind::ContainerOpen,
             ClientMsg::ContainerDelta { .. } => C2sKind::ContainerDelta,
             ClientMsg::ContainerClose { .. } => C2sKind::ContainerClose,
+            ClientMsg::SnapshotUpload { .. } => C2sKind::SnapshotUpload,
         }
     }
 
@@ -1378,6 +1394,21 @@ impl ClientMsg {
             } => {
                 out.extend_from_slice(&container_form_id.to_le_bytes());
                 out.extend_from_slice(&container_plugin_index.to_le_bytes());
+            }
+            ClientMsg::SnapshotUpload {
+                game_hour,
+                days_passed,
+                path,
+            } => {
+                if !game_hour.is_finite() || *game_hour < 0.0 || *game_hour > 24.0 {
+                    return Err(IpcError::BadFloat);
+                }
+                if path.is_empty() || path.len() > CIPC_MAX_PATH {
+                    return Err(IpcError::TooLarge(path.len()));
+                }
+                out.extend_from_slice(&game_hour.to_le_bytes());
+                out.extend_from_slice(&days_passed.to_le_bytes());
+                put_str_u16(&mut out, path, CIPC_MAX_PATH);
             }
         }
         if out.len() > CIPC_MAX_PAYLOAD {
@@ -1887,6 +1918,22 @@ impl ClientMsg {
                     container_plugin_index,
                 }
             }
+            C2sKind::SnapshotUpload => {
+                let game_hour = r.f32()?;
+                let days_passed = r.u32()?;
+                if !game_hour.is_finite() || game_hour < 0.0 || game_hour > 24.0 {
+                    return Err(IpcError::BadFloat);
+                }
+                let path = r.str_u16(CIPC_MAX_PATH)?;
+                if path.is_empty() {
+                    return Err(IpcError::BadCount(0));
+                }
+                ClientMsg::SnapshotUpload {
+                    game_hour,
+                    days_passed,
+                    path,
+                }
+            }
         };
         r.finish()?;
         Ok(msg)
@@ -1927,6 +1974,7 @@ impl SidecarMsg {
             SidecarMsg::ContainerDelta { .. } => S2cKind::ContainerDelta,
             SidecarMsg::JoinGroupOffer { .. } => S2cKind::JoinGroupOffer,
             SidecarMsg::ContainerLease { .. } => S2cKind::ContainerLease,
+            SidecarMsg::SnapshotStatus { .. } => S2cKind::SnapshotStatus,
         }
     }
 
@@ -2424,6 +2472,17 @@ impl SidecarMsg {
                 out.extend_from_slice(&container_plugin_index.to_le_bytes());
                 out.extend_from_slice(&holder_player_id.to_le_bytes());
                 out.push(if *granted { 1 } else { 0 });
+            }
+            SidecarMsg::SnapshotStatus {
+                rev,
+                covers_delta_seq,
+                flags,
+                path,
+            } => {
+                out.extend_from_slice(&rev.to_le_bytes());
+                out.extend_from_slice(&covers_delta_seq.to_le_bytes());
+                out.push(*flags);
+                put_str_u16(&mut out, path, CIPC_MAX_PATH);
             }
         }
         if out.len() > CIPC_MAX_PAYLOAD {
@@ -2938,6 +2997,18 @@ impl SidecarMsg {
                     container_plugin_index,
                     holder_player_id,
                     granted,
+                }
+            }
+            S2cKind::SnapshotStatus => {
+                let rev = r.u64()?;
+                let covers_delta_seq = r.u64()?;
+                let flags = r.u8()?;
+                let path = r.str_u16(CIPC_MAX_PATH)?;
+                SidecarMsg::SnapshotStatus {
+                    rev,
+                    covers_delta_seq,
+                    flags,
+                    path,
                 }
             }
         };

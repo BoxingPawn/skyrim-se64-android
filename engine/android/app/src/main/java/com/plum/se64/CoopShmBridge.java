@@ -47,6 +47,8 @@ public final class CoopShmBridge implements Closeable {
     public static final int CMD_GIVE_UP = 4;
     public static final int CMD_LEAVE_COOP = 5;
     public static final int CMD_GIVE_ITEM = 6;
+    public static final int CMD_FOLLOW_GROUP = 7;
+    public static final int CMD_SAVE_CHECKPOINT = 8;
 
     public static final int MAX_MEMBERS = 4;
     public static final int WORLD_CAP = 64;
@@ -119,6 +121,12 @@ public final class CoopShmBridge implements Closeable {
     static final int OFF_CHAT_COUNT = HUD_OFF_PAYLOAD + 2332;
     static final int OFF_CHAT_RING = HUD_OFF_PAYLOAD + 2336;
     static final int CHAT_STRIDE = 196;
+
+    /* Backward-compatible tail extension inside Se64CoopHudShm (offsets 3936..4095) */
+    static final int OFF_JOIN_OFFER_ACTIVE = 3936;
+    static final int OFF_JOIN_OFFER_CELL_ID = 3940;
+    static final int OFF_JOIN_OFFER_LEAD_NAME = 3944;
+    static final int OFF_SNAPSHOT_REV = 3972;
 
     /* Byte offsets inside Se64CoopCmdShm */
     static final int CMD_OFF_MAGIC = 0;
@@ -205,6 +213,15 @@ public final class CoopShmBridge implements Closeable {
         public long chatTotalSeq;
         public int chatCount;
         public final ChatMessage[] chatRing = new ChatMessage[CHAT_RING];
+
+        public boolean joinOfferActive;
+        public long joinOfferCellId;
+        public String joinOfferLeadName = "";
+        public long snapshotRev;
+
+        public boolean isLocalAuthority() {
+            return localPlayerId != 0L && authorityId == localPlayerId;
+        }
 
         public HudSnapshot() {
             for (int i = 0; i < MAX_MEMBERS; i++) members[i] = new Member();
@@ -373,6 +390,11 @@ public final class CoopShmBridge implements Closeable {
                 cm.text = readCString(b, base + 36, CHAT_TEXT_CAP);
             }
 
+            boolean joinOfferActive = b.get(OFF_JOIN_OFFER_ACTIVE) != 0;
+            long joinOfferCellId = u32(b.getInt(OFF_JOIN_OFFER_CELL_ID));
+            String joinOfferLeadName = readCString(b, OFF_JOIN_OFFER_LEAD_NAME, NAME_CAP);
+            long snapshotRev = u32(b.getInt(OFF_SNAPSHOT_REV));
+
             fenceRead = memFence; /* acquire barrier before re-reading seq */
             int s2 = b.getInt(HUD_OFF_SEQ);
             if (s1 == s2 && (s2 & 1) == 0) {
@@ -404,6 +426,10 @@ public final class CoopShmBridge implements Closeable {
                 out.dlgSubtitle = dlgSubtitle;
                 out.chatTotalSeq = chatTotalSeq;
                 out.chatCount = chatCount;
+                out.joinOfferActive = joinOfferActive;
+                out.joinOfferCellId = joinOfferCellId;
+                out.joinOfferLeadName = joinOfferLeadName;
+                out.snapshotRev = snapshotRev;
                 return true;
             }
         }
@@ -473,6 +499,14 @@ public final class CoopShmBridge implements Closeable {
         if (targetPlayerId <= 0L || formId == 0 || count <= 0) return false;
         return pushCommand(CMD_GIVE_ITEM, count, formId, (int) targetPlayerId,
                 itemName != null ? itemName : "");
+    }
+
+    public boolean sendFollowGroup() {
+        return pushCommand(CMD_FOLLOW_GROUP, 0, 0, null);
+    }
+
+    public boolean sendSaveCheckpoint() {
+        return pushCommand(CMD_SAVE_CHECKPOINT, 0, 0, null);
     }
 
     private String readCString(MappedByteBuffer b, int offset, int cap) {

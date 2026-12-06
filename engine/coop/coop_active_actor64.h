@@ -67,6 +67,7 @@ typedef struct Se64CoopPendingSpellCast64 {
     uint32_t spell_fid;
     uint32_t hand;
     uint32_t phase;
+    uint32_t target_id;
 } Se64CoopPendingSpellCast64;
 
 #define SE64_COOP_ACTIVE_ANCHOR_MAX_STEP_U   512.0f
@@ -212,6 +213,9 @@ typedef struct Se64CoopActiveStats64 {
     uint64_t containers_synced;
     uint64_t container_items_applied;
     uint64_t group_follows_applied;
+    uint64_t spells_cast_applied;
+    uint64_t arrows_fired_applied;
+    uint64_t checkpoints_saved;
     uint64_t call_errors;
 } Se64CoopActiveStats64;
 
@@ -493,7 +497,8 @@ static inline void se64_coop_active_trigger_spell_cast64(
     uint16_t slot,
     uint32_t spell_fid,
     uint32_t hand,
-    uint32_t phase
+    uint32_t phase,
+    uint32_t target_id
 ) {
     if (!act || slot >= SE64_COOP_MAX_REMOTE_PLAYERS || hand > 3u || phase > 2u) return;
     uint8_t n = act->slot_cast_count[slot];
@@ -501,6 +506,7 @@ static inline void se64_coop_active_trigger_spell_cast64(
         act->slot_cast_q[slot][n].spell_fid = spell_fid;
         act->slot_cast_q[slot][n].hand      = hand;
         act->slot_cast_q[slot][n].phase     = phase;
+        act->slot_cast_q[slot][n].target_id = target_id;
         act->slot_cast_count[slot]          = (uint8_t)(n + 1u);
     }
 }
@@ -1028,7 +1034,14 @@ static inline int se64_coop_active_sync_puppets64(
 
             for (uint8_t ci = 0u; ci < act->slot_cast_count[s]; ++ci) {
                 const Se64CoopPendingSpellCast64 *sc = &act->slot_cast_q[s][ci];
-                (void)se64_coop_pvis_apply_spell_cast64(c, p->refr_va, sc->spell_fid, sc->hand, sc->phase);
+                int sc_rc = se64_coop_pvis_apply_spell_cast64(
+                    c, p->refr_va, sc->spell_fid, sc->hand, sc->phase,
+                    sc->target_id, p->applied_eq.right_form_id
+                );
+                if (sc_rc == SE64_WH_OK && sc->phase == 1u) {
+                    if (sc->hand == 2u) ++act->stats.arrows_fired_applied;
+                    else ++act->stats.spells_cast_applied;
+                }
                 ++p->anim.events_fired;
             }
             act->slot_cast_count[s] = 0u;

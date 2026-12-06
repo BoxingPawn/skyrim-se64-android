@@ -481,6 +481,16 @@ typedef struct Se64CoopClientLoop64 {
     uint64_t cont_deltas_rx;
     uint64_t join_offers_rx;
 
+    /* Wave 18-20: Snapshot Checkpoints, Host Migration & Ranged/Magic telemetry. */
+    uint64_t snapshot_rev;
+    uint64_t snapshot_covers_seq;
+    uint8_t  checkpoint_save_requested;
+    uint8_t  snapshot_load_required;
+    uint64_t checkpoints_uploaded;
+    uint64_t snapshot_status_rx;
+    uint64_t spells_sent;
+    uint64_t arrows_sent;
+
     /* Pending player-to-player outgoing trades + inventory JSON export state. */
     Se64CoopPendingTrade64 trade_ring[SE64_COOP_PENDING_TRADES_CAP];
     uint32_t               trade_head;
@@ -957,10 +967,16 @@ static inline void se64_cloop_handle_event_(Se64CoopClientLoop64 *loop,
             se64_cloop_copy_str_(m->name, sizeof(m->name), ev->u.member.name);
             se64_cloop_copy_str_(m->platform, sizeof(m->platform), ev->u.member.platform);
             /* Track live authority election & lease handover (AuthorityChanged -> MemberUpdate). */
+            uint8_t prev_is_auth = loop->hud.is_authority;
             if (ev->u.member.role == SE64_COOP_CIPC_ROLE_AUTHORITY && ev->u.member.player_id != 0u) {
                 loop->hud.authority_player_id = ev->u.member.player_id;
                 loop->hud.is_authority = (loop->hud.local_player_id != 0u &&
                                           ev->u.member.player_id == loop->hud.local_player_id) ? 1u : 0u;
+                if (!prev_is_auth && loop->hud.is_authority) {
+                    loop->auth_quest_seeded = 0u;
+                    se64_cloop_push_chat_hud_(&loop->hud, 0u, now_us, "Host",
+                                              "Host-Wechsel: Du bist jetzt Welt-Host");
+                }
             } else if (ev->u.member.player_id != 0u &&
                        ev->u.member.player_id == loop->hud.local_player_id) {
                 loop->hud.is_authority = 0u;
@@ -1277,7 +1293,8 @@ static inline void se64_cloop_handle_event_(Se64CoopClientLoop64 *loop,
                 &loop->active, slot,
                 ev->u.spell_cast.spell_fid,
                 ev->u.spell_cast.hand,
-                ev->u.spell_cast.phase
+                ev->u.spell_cast.phase,
+                ev->u.spell_cast.target_id
             );
         }
         break;
@@ -1401,6 +1418,30 @@ static inline void se64_cloop_handle_event_(Se64CoopClientLoop64 *loop,
                                       now_us, "Beute", msg);
         }
         break;
+
+    case SE64_COOP_CIPC_S2C_SNAPSHOT_STATUS: {
+        ++loop->snapshot_status_rx;
+        if (ev->u.snapshot_status.rev > loop->snapshot_rev) {
+            loop->snapshot_rev = ev->u.snapshot_status.rev;
+        }
+        loop->snapshot_covers_seq = ev->u.snapshot_status.covers_delta_seq;
+        if (ev->u.snapshot_status.path[0] != '\0') {
+            se64_cloop_copy_str_(loop->snapshot_path, sizeof(loop->snapshot_path),
+                                 ev->u.snapshot_status.path);
+        }
+        char msg[SE64_COOP_HUD_CHAT_TEXT_CAP];
+        if ((ev->u.snapshot_status.flags & 2u) != 0u) {
+            loop->snapshot_load_required = 1u;
+            snprintf(msg, sizeof(msg), "Neuer Welt-Checkpoint Rev %llu bereit",
+                     (unsigned long long)ev->u.snapshot_status.rev);
+            se64_cloop_push_chat_hud_(&loop->hud, 0u, now_us, "Welt", msg);
+        } else if ((ev->u.snapshot_status.flags & 1u) != 0u) {
+            snprintf(msg, sizeof(msg), "Checkpoint Rev %llu gespeichert",
+                     (unsigned long long)ev->u.snapshot_status.rev);
+            se64_cloop_push_chat_hud_(&loop->hud, 0u, now_us, "Welt", msg);
+        }
+        break;
+    }
 
     default:
         return;
@@ -1876,7 +1917,16 @@ static inline void se64_cloop_shm_publish_(Se64CoopClientLoop64 *loop, uint64_t 
                                 loop->hud.chat_lines[i].text);
     }
 
-    if (se64_coop_hud_shm_write(loop->hud_shm, &p, now_ns / UINT64_C(1000000))) {
+    uint8_t  jo_active = (loop->join_offer.pending || loop->hud.leash_active) ? 1u : 0u;
+    uint32_t jo_cell   = loop->join_offer.pending ? loop->join_offer.target_cell_fid
+                                                  : loop->hud.group_cell_form_id;
+    const char *jo_lead = NULL;
+    if (loop->join_offer.pending && loop->join_offer.lead_player_id != 0u) {
+        (void)se64_cloop_find_slot_for_pid_(loop, loop->join_offer.lead_player_id, &jo_lead);
+    }
+    if (se64_coop_hud_shm_write_ext(loop->hud_shm, &p, now_ns / UINT64_C(1000000),
+                                    jo_active, jo_cell, jo_lead ? jo_lead : "",
+                                    (uint32_t)loop->snapshot_rev)) {
         loop->last_shm_pub_ns    = now_ns;
         loop->shm_dirty          = 0u;
         ++loop->shm_hud_writes;
@@ -2300,6 +2350,15 @@ static inline void se64_cloop_shm_drain_cmds_(Se64CoopClientLoop64 *loop) {
                 loop->join_offer.target_cell_fid  = loop->hud.group_cell_form_id;
                 memcpy(loop->join_offer.target_pos, loop->hud.group_pos, sizeof(float) * 3u);
                 loop->join_offer.follow_requested = 1u;
+            }
+            loop->shm_dirty = 1u;
+            break;
+        case SE64_COOP_CMD_SAVE_CHECKPOINT:
+            if (loop->hud.is_authority) {
+                loop->checkpoint_save_requested = 1u;
+            } else {
+                se64_cloop_push_chat_hud_(&loop->hud, 0u, 0u, "Welt",
+                                          "Nur der Welt-Host kann Checkpoints speichern");
             }
             loop->shm_dirty = 1u;
             break;
@@ -3661,6 +3720,100 @@ static inline void se64_cloop_container_menu_tick_(
     }
 }
 
+/* Find the best-aimed living NPC within 3000 units in a tight forward cone (dot > 0.90). */
+static inline uint32_t se64_cloop_find_aimed_npc_fid_(
+    const Se64CoopClientLoop64 *loop, SeCpu *c, const Se64WhPlayerPose64 *pose
+) {
+    if (!loop || !c || !pose) return 0u;
+    Se64WhActorSnap64 snaps[48];
+    uint32_t n_snaps = 0u;
+    if (se64_wh_read_active_actors64(c, snaps, 48u, &n_snaps, 0) != SE64_WH_OK || n_snaps == 0u) {
+        return 0u;
+    }
+    float fx = sinf(pose->angle[2]);
+    float fy = cosf(pose->angle[2]);
+    float best_score = 0.90f;
+    uint32_t best_fid = 0u;
+    for (uint32_t i = 0u; i < n_snaps; ++i) {
+        const Se64WhActorSnap64 *s = &snaps[i];
+        if (!s->actor_va || s->form_id == 0u || s->form_id == UINT32_C(0x14)) continue;
+        if (s->actor_va == pose->player_va) continue;
+        if (se64_act_is_own_puppet_(&loop->active, s->actor_va, s->form_id)) continue;
+        uint8_t ls = (uint8_t)((s->actor_state1 & SE64_WH_AS1_LIFESTATE_MASK) >> 21);
+        if (ls == SE64_COOP_LIFE_DEAD || ls == SE64_COOP_LIFE_DYING) continue;
+        float dx = s->pos[0] - pose->pos[0];
+        float dy = s->pos[1] - pose->pos[1];
+        float dz = s->pos[2] - pose->pos[2];
+        float d2 = dx * dx + dy * dy + dz * dz;
+        if (d2 < 100.0f || d2 > 3000.0f * 3000.0f) continue;
+        float hlen = sqrtf(dx * dx + dy * dy);
+        if (hlen < 1.0f) continue;
+        float dot = (dx * fx + dy * fy) / hlen;
+        if (dot > best_score) {
+            best_score = dot;
+            best_fid   = s->form_id;
+        }
+    }
+    return best_fid;
+}
+
+/* Authority: cleanly despawn puppets, trigger native BGSSaveLoadManager::Save_Impl, and upload .ess. */
+static inline void se64_cloop_checkpoint_save_tick_(Se64CoopClientLoop64 *loop, SeCpu *c) {
+    if (!loop || !c || !loop->hud.is_authority || !loop->checkpoint_save_requested) return;
+    loop->checkpoint_save_requested = 0u;
+    if (!se64_coop_cipc_is_connected64(&loop->ipc)) return;
+    if (!loop->active.pins_ok && se64_coop_active_verify_pins64(&loop->active, c) != SE64_COOP_ACT_OK) {
+        return;
+    }
+
+    /* 1. Despawn all remote puppets first so the saved .ess never contains puppet copies! */
+    (void)se64_coop_active_despawn_all_for_save64(&loop->active, c);
+
+    /* 2. Invoke native Skyrim SE Save_Impl("se64_coop_ckpt"). */
+    uint8_t save_ok = 0u;
+    int rc = se64_coop_call_save_game(c, "se64_coop_ckpt", &save_ok);
+    if (rc != SE64_WH_OK || !save_ok) {
+        se64_cloop_push_chat_hud_(&loop->hud, 0u, 0u, "Welt",
+                                  "Checkpoint konnte gerade nicht gespeichert werden");
+        loop->shm_dirty = 1u;
+        return;
+    }
+    ++loop->active.stats.checkpoints_saved;
+
+    /* 3. Resolve saved .ess file path under SE64_SAVES_DIR (or standard GOG saves fallback). */
+    const char *sdir = getenv("SE64_SAVES_DIR");
+    if (!sdir || sdir[0] == '\0') {
+        sdir = "./Documents/My Games/Skyrim Special Edition GOG/Saves";
+    }
+    char full_path[SE64_COOP_CIPC_MAX_PATH];
+    int plen = snprintf(full_path, sizeof(full_path), "%s/se64_coop_ckpt.ess", sdir);
+    if (plen <= 0 || (size_t)plen >= sizeof(full_path)) return;
+
+    struct stat st;
+    if (stat(full_path, &st) != 0 || st.st_size < 64) {
+        se64_cloop_push_chat_hud_(&loop->hud, 0u, 0u, "Welt",
+                                  "Checkpoint-Datei nicht gefunden");
+        loop->shm_dirty = 1u;
+        return;
+    }
+
+    float ghour = 12.0f;
+    uint32_t gdays = 0u;
+    Se64WhCalendar64 cal;
+    if (se64_wh_read_calendar64(c, &cal) == SE64_WH_OK &&
+        isfinite(cal.game_hour) && cal.game_hour >= 0.0f && cal.game_hour <= 24.0f) {
+        ghour = cal.game_hour;
+        gdays = (isfinite(cal.days_passed) && cal.days_passed >= 0.0f)
+                    ? (uint32_t)cal.days_passed : 0u;
+    }
+    if (se64_coop_cipc_send_snapshot_upload64(&loop->ipc, ghour, gdays, full_path) == SE64_COOP_CIPC_OK) {
+        ++loop->checkpoints_uploaded;
+        se64_cloop_push_chat_hud_(&loop->hud, 0u, 0u, "Welt",
+                                  "Checkpoint wird zum Server hochgeladen...");
+        loop->shm_dirty = 1u;
+    }
+}
+
 /* Main Present-tick entry point (runs under main guest turn; 0 syscalls when disabled). */
 static inline int se64_coop_client_on_present64(Se64CoopClientLoop64 *loop,
                                                 SeCpu *c,
@@ -3842,23 +3995,58 @@ static inline int se64_coop_client_on_present64(Se64CoopClientLoop64 *loop,
                             );
                         }
                         if (loop->hud.welcomed && loop->has_local_eq) {
-                            if ((asmp.bool_mask & SE64_COOP_ABOOL_CAST_LEFT) !=
-                                (prev_bmask & SE64_COOP_ABOOL_CAST_LEFT)) {
+                            int chg_l  = ((asmp.bool_mask & SE64_COOP_ABOOL_CAST_LEFT) !=
+                                          (prev_bmask & SE64_COOP_ABOOL_CAST_LEFT));
+                            int chg_r  = ((asmp.bool_mask & SE64_COOP_ABOOL_CAST_RIGHT) !=
+                                          (prev_bmask & SE64_COOP_ABOOL_CAST_RIGHT));
+                            int chg_sh = ((asmp.bool_mask & SE64_COOP_ABOOL_SHOUTING) !=
+                                          (prev_bmask & SE64_COOP_ABOOL_SHOUTING)) &&
+                                         loop->local_eq.shout_form_id != 0u;
+                            int is_bow = (asmp.right_hand_type == 7u || asmp.right_hand_type == 12u);
+                            int chg_bw = is_bow && ((asmp.bool_mask & SE64_COOP_ABOOL_ATTACKING) !=
+                                                    (prev_bmask & SE64_COOP_ABOOL_ATTACKING));
+                            uint32_t aimed_tid = (chg_l || chg_r || chg_sh || chg_bw)
+                                                     ? se64_cloop_find_aimed_npc_fid_(loop, c, &pose)
+                                                     : 0u;
+                            if (chg_l) {
                                 uint32_t ph = (asmp.bool_mask & SE64_COOP_ABOOL_CAST_LEFT) ? 0u : 1u;
-                                (void)se64_coop_cipc_send_spell_cast64(
-                                    &loop->ipc, loop->hud.local_player_id,
-                                    loop->local_eq.left_form_id, 0u, ph,
-                                    pose.pos[0], pose.pos[1], pose.pos[2], 0u, ps.tick
-                                );
+                                if (se64_coop_cipc_send_spell_cast64(
+                                        &loop->ipc, loop->hud.local_player_id,
+                                        loop->local_eq.left_form_id, 0u, ph,
+                                        pose.pos[0], pose.pos[1], pose.pos[2], aimed_tid, ps.tick
+                                    ) == SE64_COOP_CIPC_OK && ph == 1u) {
+                                    ++loop->spells_sent;
+                                }
                             }
-                            if ((asmp.bool_mask & SE64_COOP_ABOOL_CAST_RIGHT) !=
-                                (prev_bmask & SE64_COOP_ABOOL_CAST_RIGHT)) {
+                            if (chg_r) {
                                 uint32_t ph = (asmp.bool_mask & SE64_COOP_ABOOL_CAST_RIGHT) ? 0u : 1u;
-                                (void)se64_coop_cipc_send_spell_cast64(
-                                    &loop->ipc, loop->hud.local_player_id,
-                                    loop->local_eq.right_form_id, 1u, ph,
-                                    pose.pos[0], pose.pos[1], pose.pos[2], 0u, ps.tick
-                                );
+                                if (se64_coop_cipc_send_spell_cast64(
+                                        &loop->ipc, loop->hud.local_player_id,
+                                        loop->local_eq.right_form_id, 1u, ph,
+                                        pose.pos[0], pose.pos[1], pose.pos[2], aimed_tid, ps.tick
+                                    ) == SE64_COOP_CIPC_OK && ph == 1u) {
+                                    ++loop->spells_sent;
+                                }
+                            }
+                            if (chg_sh) {
+                                uint32_t ph = (asmp.bool_mask & SE64_COOP_ABOOL_SHOUTING) ? 0u : 1u;
+                                if (se64_coop_cipc_send_spell_cast64(
+                                        &loop->ipc, loop->hud.local_player_id,
+                                        loop->local_eq.shout_form_id, 3u, ph,
+                                        pose.pos[0], pose.pos[1], pose.pos[2], aimed_tid, ps.tick
+                                    ) == SE64_COOP_CIPC_OK && ph == 1u) {
+                                    ++loop->spells_sent;
+                                }
+                            }
+                            if (chg_bw) {
+                                uint32_t ph = (asmp.bool_mask & SE64_COOP_ABOOL_ATTACKING) ? 0u : 1u;
+                                if (se64_coop_cipc_send_spell_cast64(
+                                        &loop->ipc, loop->hud.local_player_id,
+                                        loop->local_eq.ammo_form_id, 2u, ph,
+                                        pose.pos[0], pose.pos[1], pose.pos[2], aimed_tid, ps.tick
+                                    ) == SE64_COOP_CIPC_OK && ph == 1u) {
+                                    ++loop->arrows_sent;
+                                }
                             }
                         }
                     }
@@ -4024,6 +4212,7 @@ static inline int se64_coop_client_on_present64(Se64CoopClientLoop64 *loop,
                     }
                 }
                 se64_cloop_container_menu_tick_(loop, c, &loop->last_wh_pose, now_ns);
+                se64_cloop_checkpoint_save_tick_(loop, c);
             } else {
                 loop->hit_req_count    = 0u;
                 loop->act_req_count    = 0u;

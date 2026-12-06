@@ -94,7 +94,8 @@ enum Se64CoopCmdKind {
     SE64_COOP_CMD_GIVE_UP           = 4u, /* bleedout give-up request */
     SE64_COOP_CMD_LEAVE_COOP        = 5u, /* clean disconnect from co-op session */
     SE64_COOP_CMD_GIVE_ITEM         = 6u, /* arg0 = count (>0), arg1 = form_id, flags = target_player_id, text = item_name */
-    SE64_COOP_CMD_FOLLOW_GROUP      = 7u  /* follow party leader through load door / leash cell */
+    SE64_COOP_CMD_FOLLOW_GROUP      = 7u, /* follow party leader through load door / leash cell */
+    SE64_COOP_CMD_SAVE_CHECKPOINT   = 8u  /* authority: save clean checkpoint .ess & upload snapshot */
 };
 
 /* ------------------------------------------------------------------------- POD structs */
@@ -180,7 +181,14 @@ typedef struct Se64CoopHudShm {
     uint32_t          reserved0;
     uint64_t          updated_ms;
     Se64CoopHudPayload payload;
-    uint8_t           reserved_tail[160];
+    /* Backward-compatible extension inside former reserved_tail[160] (offsets 3936..4095). */
+    uint8_t           join_offer_active;                     /* @ 3936: 0 | 1 */
+    uint8_t           join_offer_pad0[3];                    /* @ 3937 */
+    uint32_t          join_offer_cell_id;                    /* @ 3940 */
+    char              join_offer_lead_name[SE64_COOP_HUD_NAME_CAP]; /* @ 3944 (25 B) */
+    uint8_t           join_offer_pad1[3];                    /* @ 3969 */
+    uint32_t          snapshot_rev;                          /* @ 3972 */
+    uint8_t           reserved_tail[120];                    /* @ 3976..4095 */
 } Se64CoopHudShm;
 
 typedef struct Se64CoopCmdEntry {
@@ -221,6 +229,10 @@ _Static_assert(sizeof(Se64CoopCmdShm)     == 4096u, "Se64CoopCmdShm ABI size");
 _Static_assert(offsetof(Se64CoopHudShm, seq)        == 16u, "HudShm.seq offset");
 _Static_assert(offsetof(Se64CoopHudShm, updated_ms) == 24u, "HudShm.updated_ms offset");
 _Static_assert(offsetof(Se64CoopHudShm, payload)    == 32u, "HudShm.payload offset");
+_Static_assert(offsetof(Se64CoopHudShm, join_offer_active)    == 3936u, "HudShm.join_offer_active offset");
+_Static_assert(offsetof(Se64CoopHudShm, join_offer_cell_id)   == 3940u, "HudShm.join_offer_cell_id offset");
+_Static_assert(offsetof(Se64CoopHudShm, join_offer_lead_name) == 3944u, "HudShm.join_offer_lead_name offset");
+_Static_assert(offsetof(Se64CoopHudShm, snapshot_rev)         == 3972u, "HudShm.snapshot_rev offset");
 
 _Static_assert(offsetof(Se64CoopHudPayload, world_name)        == 16u,   "world_name offset");
 _Static_assert(offsetof(Se64CoopHudPayload, error_text)        == 80u,   "error_text offset");
@@ -321,9 +333,11 @@ static inline int se64_coop_hud_shm_header_valid(const Se64CoopHudShm *shm) {
         && shm->struct_size == SE64_COOP_HUD_SHM_SIZE;
 }
 
-/* Single-writer seqlock publish. Returns 1 on success, 0 on bad args. */
-static inline int se64_coop_hud_shm_write(
-    Se64CoopHudShm *shm, const Se64CoopHudPayload *src, uint64_t now_ms
+/* Single-writer seqlock publish (with backward-compatible tail extension). Returns 1 on success, 0 on bad args. */
+static inline int se64_coop_hud_shm_write_ext(
+    Se64CoopHudShm *shm, const Se64CoopHudPayload *src, uint64_t now_ms,
+    uint8_t join_offer_active, uint32_t join_offer_cell_id,
+    const char *join_offer_lead_name, uint32_t snapshot_rev
 ) {
     if (!shm || !src) return 0;
     if (!se64_coop_hud_shm_header_valid(shm)) {
@@ -338,6 +352,11 @@ static inline int se64_coop_hud_shm_write(
 
     shm->updated_ms = now_ms;
     memcpy(&shm->payload, src, sizeof(Se64CoopHudPayload));
+    shm->join_offer_active  = join_offer_active ? 1u : 0u;
+    shm->join_offer_cell_id = join_offer_cell_id;
+    se64_coop_shm_copy_utf8(shm->join_offer_lead_name, sizeof(shm->join_offer_lead_name),
+                            join_offer_lead_name ? join_offer_lead_name : "");
+    shm->snapshot_rev       = snapshot_rev;
 
     /* Enforce hard NUL-termination & bounds inside the shared snapshot. */
     shm->payload.world_name[SE64_COOP_HUD_WORLD_CAP - 1u] = '\0';
@@ -374,6 +393,12 @@ static inline int se64_coop_hud_shm_write(
     atomic_thread_fence(memory_order_release);
     atomic_store_explicit(&shm->seq, s + 2u, memory_order_release);
     return 1;
+}
+
+static inline int se64_coop_hud_shm_write(
+    Se64CoopHudShm *shm, const Se64CoopHudPayload *src, uint64_t now_ms
+) {
+    return se64_coop_hud_shm_write_ext(shm, src, now_ms, 0u, 0u, NULL, 0u);
 }
 
 /* Lock-free seqlock snapshot reader.
@@ -544,6 +569,13 @@ static inline Se64CoopCmdEntry se64_coop_cmd_make_follow_group(void) {
     Se64CoopCmdEntry e;
     memset(&e, 0, sizeof(e));
     e.kind = SE64_COOP_CMD_FOLLOW_GROUP;
+    return e;
+}
+
+static inline Se64CoopCmdEntry se64_coop_cmd_make_save_checkpoint(void) {
+    Se64CoopCmdEntry e;
+    memset(&e, 0, sizeof(e));
+    e.kind = SE64_COOP_CMD_SAVE_CHECKPOINT;
     return e;
 }
 

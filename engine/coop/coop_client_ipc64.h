@@ -114,10 +114,11 @@ enum Se64CoopCipcC2sKind64 {
     SE64_COOP_CIPC_C2S_PICKUP_REQUEST    = 0x1Bu,
     SE64_COOP_CIPC_C2S_CONTAINER_OPEN    = 0x1Cu,
     SE64_COOP_CIPC_C2S_CONTAINER_DELTA   = 0x1Du,
-    SE64_COOP_CIPC_C2S_CONTAINER_CLOSE   = 0x1Eu
+    SE64_COOP_CIPC_C2S_CONTAINER_CLOSE   = 0x1Eu,
+    SE64_COOP_CIPC_C2S_SNAPSHOT_UPLOAD   = 0x1Fu
 };
 
-/* Sidecar -> Client frame kinds (0x81..0x9D). */
+/* Sidecar -> Client frame kinds (0x81..0x9E). */
 enum Se64CoopCipcS2cKind64 {
     SE64_COOP_CIPC_S2C_WELCOME             = 0x81u,
     SE64_COOP_CIPC_S2C_REMOTE_PLAYER_STATE = 0x82u,
@@ -147,7 +148,8 @@ enum Se64CoopCipcS2cKind64 {
     SE64_COOP_CIPC_S2C_PICKUP_REQUEST      = 0x9Au,
     SE64_COOP_CIPC_S2C_CONTAINER_DELTA     = 0x9Bu,
     SE64_COOP_CIPC_S2C_JOIN_GROUP_OFFER    = 0x9Cu,
-    SE64_COOP_CIPC_S2C_CONTAINER_LEASE     = 0x9Du
+    SE64_COOP_CIPC_S2C_CONTAINER_LEASE     = 0x9Du,
+    SE64_COOP_CIPC_S2C_SNAPSHOT_STATUS     = 0x9Eu
 };
 
 #define SE64_COOP_CIPC_MAX_CONT_DELTAS 32u
@@ -514,6 +516,12 @@ typedef struct Se64CoopClientEvent64 {
             uint32_t holder_player_id;
             uint8_t  granted;
         } container_lease;
+        struct {
+            uint64_t rev;
+            uint64_t covers_delta_seq;
+            uint8_t  flags; /* bit0 = committed, bit1 = load_required */
+            char     path[SE64_COOP_CIPC_MAX_PATH];
+        } snapshot_status;
     } u;
 } Se64CoopClientEvent64;
 
@@ -927,12 +935,12 @@ static inline void se64_coop_u0_to_interp_sample64(const Se64CoopU0PlayerState64
 
 static inline int se64_coop_cipc_is_s2c_kind64(uint8_t k) {
     return k >= (uint8_t)SE64_COOP_CIPC_S2C_WELCOME &&
-           k <= (uint8_t)SE64_COOP_CIPC_S2C_CONTAINER_LEASE;
+           k <= (uint8_t)SE64_COOP_CIPC_S2C_SNAPSHOT_STATUS;
 }
 
 static inline int se64_coop_cipc_is_c2s_kind64(uint8_t k) {
     return k >= (uint8_t)SE64_COOP_CIPC_C2S_HELLO &&
-           k <= (uint8_t)SE64_COOP_CIPC_C2S_CONTAINER_CLOSE;
+           k <= (uint8_t)SE64_COOP_CIPC_C2S_SNAPSHOT_UPLOAD;
 }
 
 static inline int se64_coop_cipc_encode_hdr64(uint8_t hdr[SE64_COOP_CIPC_HDR_LEN],
@@ -1387,6 +1395,15 @@ static inline int se64_coop_cipc_decode_s2c_payload64(uint8_t kind,
         if ((rc = se64_cipc_rd_u32_(&r, &ev->u.container_lease.container_plugin_index)) != 0) return rc;
         if ((rc = se64_cipc_rd_u32_(&r, &ev->u.container_lease.holder_player_id)) != 0) return rc;
         if ((rc = se64_cipc_rd_u8_(&r, &ev->u.container_lease.granted)) != 0) return rc;
+        break;
+
+    case SE64_COOP_CIPC_S2C_SNAPSHOT_STATUS:
+        if ((rc = se64_cipc_rd_u64_(&r, &ev->u.snapshot_status.rev)) != 0) return rc;
+        if ((rc = se64_cipc_rd_u64_(&r, &ev->u.snapshot_status.covers_delta_seq)) != 0) return rc;
+        if ((rc = se64_cipc_rd_u8_(&r, &ev->u.snapshot_status.flags)) != 0) return rc;
+        if ((rc = se64_cipc_rd_str_into_(&r, ev->u.snapshot_status.path,
+                                         sizeof(ev->u.snapshot_status.path),
+                                         SE64_COOP_CIPC_MAX_PATH - 1u, 1)) != 0) return rc;
         break;
 
     default:
@@ -2486,6 +2503,27 @@ static inline int se64_coop_cipc_send_container_close64(Se64CoopClientIpc64 *c,
     se64_cipc_put_le32_(p + 4u, container_plugin_index);
     se64_coop_cipc_encode_hdr64(buf, 8u, (uint8_t)SE64_COOP_CIPC_C2S_CONTAINER_CLOSE);
     return se64_cipc_queue_frame_(c, buf, sizeof(buf), 1);
+}
+
+/* 0x1F SnapshotUpload (8 B game_time + path string, authority -> sidecar bulk .ess upload). */
+static inline int se64_coop_cipc_send_snapshot_upload64(Se64CoopClientIpc64 *c,
+                                                        float game_hour,
+                                                        uint32_t days_passed,
+                                                        const char *path) {
+    if (!c || !path || path[0] == '\0') return SE64_COOP_CIPC_ERR_ARG;
+    if (!isfinite(game_hour) || game_hour < 0.0f || game_hour > 24.0f) {
+        return SE64_COOP_CIPC_ERR_BAD_FLOAT;
+    }
+    if (!c->enabled) return SE64_COOP_CIPC_OK;
+    uint8_t buf[SE64_COOP_CIPC_HDR_LEN + 8u + 2u + SE64_COOP_CIPC_MAX_PATH];
+    size_t pos = SE64_COOP_CIPC_HDR_LEN;
+    se64_cipc_put_f32_(buf + pos, game_hour);   pos += 4u;
+    se64_cipc_put_le32_(buf + pos, days_passed); pos += 4u;
+    int rc = se64_cipc_put_str_(buf, sizeof(buf), &pos, path, SE64_COOP_CIPC_MAX_PATH - 1u);
+    if (rc != 0) return rc;
+    se64_coop_cipc_encode_hdr64(buf, (uint32_t)(pos - SE64_COOP_CIPC_HDR_LEN),
+                                (uint8_t)SE64_COOP_CIPC_C2S_SNAPSHOT_UPLOAD);
+    return se64_cipc_queue_frame_(c, buf, pos, 1);
 }
 
 #ifdef __cplusplus

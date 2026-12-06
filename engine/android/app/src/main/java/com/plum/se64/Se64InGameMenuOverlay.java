@@ -120,6 +120,8 @@ final class Se64InGameMenuOverlay extends FrameLayout implements Closeable {
     /* Tab 0: GRUPPE */
     private TextView coopStatusText;
     private LinearLayout coopPartyBox;
+    private Button coopSaveCkptBtn;
+    private Button coopFollowBtn;
     private Button chatToggleBtn;
     private LinearLayout coopLiveChatSection;
     private LinearLayout coopChatLines;
@@ -445,6 +447,28 @@ final class Se64InGameMenuOverlay extends FrameLayout implements Closeable {
         coopPartyBox.setOrientation(LinearLayout.VERTICAL);
         coopPartyBox.setPadding(0, dp(5), 0, dp(2));
         col.addView(coopPartyBox, matchWrap());
+
+        coopFollowBtn = Se64SkyrimTheme.makePrimaryButton(ctx, density, tr("\u21AA GRUPPE FOLGEN", "\u21AA FOLLOW GROUP"));
+        coopFollowBtn.setMinimumHeight(dp(32));
+        coopFollowBtn.setMinHeight(dp(32));
+        coopFollowBtn.setTextSize(TypedValue.COMPLEX_UNIT_SP, 10.5f);
+        coopFollowBtn.setVisibility(View.GONE);
+        coopFollowBtn.setOnClickListener(v -> {
+            if (shm.sendFollowGroup()) {
+                coopFollowBtn.setText(tr("FOLGE GRUPPE...", "FOLLOWING..."));
+            }
+        });
+        col.addView(coopFollowBtn, topLp(5));
+
+        coopSaveCkptBtn = makeCompactBtn(ctx, tr("WELT-CHECKPOINT SPEICHERN", "SAVE WORLD CHECKPOINT"));
+        coopSaveCkptBtn.setTextSize(TypedValue.COMPLEX_UNIT_SP, 10.5f);
+        coopSaveCkptBtn.setVisibility(View.GONE);
+        coopSaveCkptBtn.setOnClickListener(v -> {
+            if (shm.sendSaveCheckpoint()) {
+                coopSaveCkptBtn.setText(tr("SPEICHERE CHECKPOINT...", "SAVING CHECKPOINT..."));
+            }
+        });
+        col.addView(coopSaveCkptBtn, topLp(5));
 
         /* Collapsible Chat */
         chatToggleBtn = makeCollapsibleHeader(ctx, tr("\u25B8 GRUPPEN-CHAT", "\u25B8 PARTY CHAT"));
@@ -1358,10 +1382,29 @@ final class Se64InGameMenuOverlay extends FrameLayout implements Closeable {
             if (snap.localSlot >= 0 && snap.localSlot < CoopShmBridge.MAX_MEMBERS) {
                 statusSb.append("  \u00B7  P").append(snap.localSlot + 1);
             }
+            if (snap.snapshotRev > 0) {
+                statusSb.append("  \u00B7  Rev ").append(snap.snapshotRev);
+            }
         }
         if (snap.pendingGrants > 0) statusSb.append(tr("\nBeute: +", "\nLoot: +")).append(snap.pendingGrants);
         if (!snap.errorText.isEmpty()) statusSb.append("\n").append(snap.errorText);
         coopStatusText.setText(statusSb.toString());
+        if (coopFollowBtn != null) {
+            boolean showFollow = (snap.joinOfferActive || snap.leashActive) && !snap.isLocalAuthority();
+            coopFollowBtn.setVisibility(showFollow ? View.VISIBLE : View.GONE);
+            if (showFollow) {
+                coopFollowBtn.setText(!snap.joinOfferLeadName.isEmpty()
+                        ? ("\u21AA " + snap.joinOfferLeadName.toUpperCase(Locale.US) + tr(" FOLGEN", " — FOLLOW"))
+                        : tr("\u21AA GRUPPE FOLGEN", "\u21AA FOLLOW GROUP"));
+            }
+        }
+        if (coopSaveCkptBtn != null) {
+            boolean showCkpt = snap.connState == CoopShmBridge.CONN_CONNECTED && snap.isLocalAuthority();
+            coopSaveCkptBtn.setVisibility(showCkpt ? View.VISIBLE : View.GONE);
+            if (showCkpt) {
+                coopSaveCkptBtn.setText(tr("WELT-CHECKPOINT SPEICHERN", "SAVE WORLD CHECKPOINT"));
+            }
+        }
 
         /* Build compact signature so we only rebuild player cards when telemetry/voice changes */
         StringBuilder sig = new StringBuilder();

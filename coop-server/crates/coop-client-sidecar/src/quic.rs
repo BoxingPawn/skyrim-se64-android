@@ -19,7 +19,7 @@ use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
-use tokio::io::AsyncWriteExt;
+use tokio::io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt};
 use tokio::sync::mpsc;
 
 const CHUNK: usize = 32 * 1024;
@@ -378,6 +378,53 @@ impl QuicSession {
             body: Body::ClockPing { client_send_us },
         };
         let _ = self.conn.send_datagram(Bytes::from(d.encode()));
+    }
+
+    pub async fn upload_snapshot_bulk(
+        &self,
+        upload_id: u64,
+        offset: u64,
+        size: u64,
+        sha256: [u8; 32],
+        path: &Path,
+    ) -> Result<()> {
+        let mut s = self.conn.open_uni().await.context("open snapshot bulk stream")?;
+        s.write_all(&[Channel::Bulk as u8]).await.context("write bulk channel tag")?;
+        let hdr: Msg = pb::BulkHeader {
+            kind: pb::BulkKind::Snapshot as i32,
+            sha256: sha256.to_vec(),
+            size,
+            chunk_size: CHUNK as u32,
+            upload_id,
+            offset,
+            rev: 0,
+        }
+        .into();
+        s.write_all(&encode_frame(&hdr.to_envelope(1)))
+            .await
+            .context("write snapshot BulkHeader")?;
+
+        let mut f = tokio::fs::File::open(path)
+            .await
+            .with_context(|| format!("open snapshot {}", path.display()))?;
+        if offset > 0 {
+            f.seek(std::io::SeekFrom::Start(offset))
+                .await
+                .context("seek snapshot offset")?;
+        }
+        let mut left = size.saturating_sub(offset);
+        let mut buf = vec![0u8; CHUNK];
+        while left > 0 {
+            let want = (left as usize).min(CHUNK);
+            let n = f.read(&mut buf[..want]).await.context("read snapshot chunk")?;
+            if n == 0 {
+                anyhow::bail!("unexpected EOF reading snapshot {}", path.display());
+            }
+            s.write_all(&buf[..n]).await.context("write snapshot chunk")?;
+            left -= n as u64;
+        }
+        s.finish().context("finish snapshot bulk stream")?;
+        Ok(())
     }
 
     pub fn close_normal(&self, reason: &[u8]) {

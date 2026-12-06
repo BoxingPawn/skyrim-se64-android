@@ -319,7 +319,8 @@ enum Se64CoopAnimBoolBits64 {
     SE64_COOP_ABOOL_SWIMMING     = (1u << 10),
     SE64_COOP_ABOOL_MOUNTED      = (1u << 11),
     SE64_COOP_ABOOL_BLEEDING_OUT = (1u << 12),
-    SE64_COOP_ABOOL_DEAD         = (1u << 13)
+    SE64_COOP_ABOOL_DEAD         = (1u << 13),
+    SE64_COOP_ABOOL_SHOUTING     = (1u << 14)
 };
 
 enum Se64CoopAnimEventId64 {
@@ -718,6 +719,8 @@ static inline int se64_coop_pvis_sample_local_anim64(
             bmask |= SE64_COOP_ABOOL_CAST_LEFT;
         if (se64_coop_call_get_graph_var_bool(c, actor_va, "bWantCastRight", &bv, &ok_b) == SE64_WH_OK && ok_b && bv)
             bmask |= SE64_COOP_ABOOL_CAST_RIGHT;
+        if (se64_coop_call_get_graph_var_bool(c, actor_va, "bWantCastVoice", &bv, &ok_b) == SE64_WH_OK && ok_b && bv)
+            bmask |= SE64_COOP_ABOOL_SHOUTING;
     }
 
     if (spd < 0.0f || !isfinite(spd)) spd = 0.0f;
@@ -2299,14 +2302,48 @@ static inline void se64_coop_pvis_unpack_face_morphs64(
 
 /* Trigger remote SpellCast visual animation on puppet (hand: 0=L, 1=R, 2=Both, 3=Voice; phase: 0=Start, 1=Release, 2=Cancel). */
 static inline int se64_coop_pvis_apply_spell_cast64(
-    SeCpu *c, uint64_t puppet_va, uint32_t spell_fid, uint32_t hand, uint32_t phase
+    SeCpu *c, uint64_t puppet_va, uint32_t spell_fid, uint32_t hand, uint32_t phase,
+    uint32_t target_id, uint32_t equipped_weap_fid
 ) {
     if (!c || !puppet_va || !c->dispatch) return SE64_WH_ERR_ARG;
-    if (spell_fid != 0u && phase == 0u) {
-        uint64_t sva = 0u;
-        uint8_t ft = 0u;
-        if (se64_wh_lookup_form64(c, spell_fid, &sva) == SE64_WH_OK && sva &&
-            se64_wh_try_load_u8(c, sva + SE64_WH_OFF_FORM_TYPE, &ft)) {
+
+    /* hand == 2: Ranged Bow / Crossbow projectile release via TESObjectWEAP::Fire! */
+    if (hand == 2u) {
+        uint8_t ok = 0u;
+        if (phase == 0u) {
+            return se64_coop_call_notify_anim_graph(c, puppet_va, "bowDraw", &ok);
+        }
+        (void)se64_coop_call_notify_anim_graph(c, puppet_va, "arrowRelease", &ok);
+        uint64_t weap_va = 0u, ammo_va = 0u;
+        if (equipped_weap_fid != 0u) {
+            uint64_t w = 0u;
+            uint8_t wft = 0u;
+            if (se64_wh_lookup_form64(c, equipped_weap_fid, &w) == SE64_WH_OK && w &&
+                se64_wh_try_load_u8(c, w + SE64_WH_OFF_FORM_TYPE, &wft) && wft == SE64_PVIS_FT_WEAP) {
+                weap_va = w;
+            }
+        }
+        if (spell_fid != 0u) {
+            uint64_t a = 0u;
+            uint8_t aft = 0u;
+            if (se64_wh_lookup_form64(c, spell_fid, &a) == SE64_WH_OK && a &&
+                se64_wh_try_load_u8(c, a + SE64_WH_OFF_FORM_TYPE, &aft)) {
+                if (aft == SE64_PVIS_FT_AMMO) ammo_va = a;
+                else if (aft == SE64_PVIS_FT_WEAP && !weap_va) weap_va = a;
+            }
+        }
+        if (weap_va != 0u) {
+            return se64_coop_call_weapon_fire(c, weap_va, puppet_va, ammo_va);
+        }
+        return SE64_WH_OK;
+    }
+
+    uint64_t sva = 0u;
+    uint8_t ft = 0u;
+    if (spell_fid != 0u &&
+        se64_wh_lookup_form64(c, spell_fid, &sva) == SE64_WH_OK && sva &&
+        se64_wh_try_load_u8(c, sva + SE64_WH_OFF_FORM_TYPE, &ft)) {
+        if (phase == 0u) {
             if (ft == SE64_PVIS_FT_SPEL) {
                 uint32_t h = (hand == 0u) ? 0u : ((hand == 3u) ? 2u : 1u);
                 (void)se64_coop_call_equip_spell(c, puppet_va, sva, h);
@@ -2315,6 +2352,7 @@ static inline int se64_coop_pvis_apply_spell_cast64(
             }
         }
     }
+
     uint8_t ok = 0u;
     if (phase == 0u) {
         const char *ev = (hand == 0u) ? "MLh_SpellAimedStart"
@@ -2325,7 +2363,27 @@ static inline int se64_coop_pvis_apply_spell_cast64(
         const char *ev = (hand == 0u) ? "MLh_SpellRelease_Event"
                        : (hand == 3u) ? "ShoutRelease"
                                       : "MRh_SpellRelease_Event";
-        return se64_coop_call_notify_anim_graph(c, puppet_va, ev, &ok);
+        (void)se64_coop_call_notify_anim_graph(c, puppet_va, ev, &ok);
+        /* Spawn the real 3D magic projectile / shout effect via MagicCaster::CastSpellImmediate! */
+        uint64_t cast_spell_va = 0u;
+        if (sva && ft == SE64_PVIS_FT_SPEL) {
+            cast_spell_va = sva;
+        } else if (sva && ft == SE64_PVIS_FT_SHOU) {
+            uint64_t w0 = 0u;
+            uint8_t w0ft = 0u;
+            if (se64_wh_try_load_u64(c, sva + SE64_COOP_OFF_SHOUT_VAR0_SPELL, &w0) && w0 &&
+                se64_wh_try_load_u8(c, w0 + SE64_WH_OFF_FORM_TYPE, &w0ft) && w0ft == SE64_PVIS_FT_SPEL) {
+                cast_spell_va = w0;
+            }
+        }
+        if (cast_spell_va != 0u) {
+            uint64_t target_va = 0u;
+            if (target_id != 0u && target_id != UINT32_C(0x00000014)) {
+                (void)se64_wh_lookup_form64(c, target_id, &target_va);
+            }
+            return se64_coop_call_cast_spell_immediate(c, puppet_va, cast_spell_va, target_va);
+        }
+        return SE64_WH_OK;
     } else {
         return se64_coop_call_notify_anim_graph(c, puppet_va, "CastStop", &ok);
     }

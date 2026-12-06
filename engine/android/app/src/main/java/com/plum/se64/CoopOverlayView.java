@@ -92,6 +92,7 @@ final class CoopOverlayView extends FrameLayout {
     private final TextView rosterPill;
     private final TextView chatToggleBtn;
     private final TextView dlgQuickJoinPill;
+    private final TextView followGroupPill;
     private final LinearLayout downedRow;
     private final TextView downedPill;
     private final TextView giveUpBtn;
@@ -100,6 +101,7 @@ final class CoopOverlayView extends FrameLayout {
     private final LinearLayout menuPopover;
     private final TextView menuSummaryText;
     private final LinearLayout menuMembersBox;
+    private final TextView saveCheckpointBtn;
 
     /* Top-center leash warning pill & trade toast pill */
     private final TextView leashPill;
@@ -257,6 +259,27 @@ final class CoopOverlayView extends FrameLayout {
         quickJoinLp.topMargin = dp(6);
         topRightBox.addView(dlgQuickJoinPill, quickJoinLp);
 
+        /* Load-Door / Leash "Gruppe folgen" Action Pill (shown on JoinGroupOffer or Leash) */
+        followGroupPill = new TextView(context);
+        followGroupPill.setTextColor(0xFFFFF3CC);
+        followGroupPill.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f);
+        followGroupPill.setTypeface(Typeface.create("sans-serif-medium", Typeface.BOLD));
+        followGroupPill.setGravity(Gravity.CENTER);
+        followGroupPill.setMinHeight(dp(34));
+        followGroupPill.setPadding(dp(12), dp(6), dp(12), dp(6));
+        followGroupPill.setBackground(pillBg(0xEE223B26, 0xFFE6C882, 10));
+        followGroupPill.setVisibility(View.GONE);
+        followGroupPill.setOnClickListener(v -> {
+            if (shm.sendFollowGroup()) {
+                followGroupPill.setText(tr("Folge Gruppe...", "Following Group..."));
+            }
+        });
+        LinearLayout.LayoutParams followLp = new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT);
+        followLp.gravity = Gravity.END;
+        followLp.topMargin = dp(6);
+        topRightBox.addView(followGroupPill, followLp);
+
         /* Downed / Bleedout row (GONE unless local player is downed) */
         downedRow = new LinearLayout(context);
         downedRow.setOrientation(LinearLayout.HORIZONTAL);
@@ -372,6 +395,26 @@ final class CoopOverlayView extends FrameLayout {
                 LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT);
         inviteActLp.topMargin = dp(4);
         menuActionsRow.addView(inviteActionBtn, inviteActLp);
+
+        saveCheckpointBtn = new TextView(context);
+        saveCheckpointBtn.setText(tr("Welt-Checkpoint speichern", "Save World Checkpoint"));
+        saveCheckpointBtn.setTextColor(0xFFFFF3CC);
+        saveCheckpointBtn.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f);
+        saveCheckpointBtn.setTypeface(Typeface.create("sans-serif-medium", Typeface.BOLD));
+        saveCheckpointBtn.setGravity(Gravity.CENTER);
+        saveCheckpointBtn.setMinHeight(dp(36));
+        saveCheckpointBtn.setPadding(dp(10), dp(7), dp(10), dp(7));
+        saveCheckpointBtn.setBackground(pillBg(0xDD1F3424, COL_BORDER_GOLD, 8));
+        saveCheckpointBtn.setVisibility(View.GONE);
+        saveCheckpointBtn.setOnClickListener(v -> {
+            if (shm.sendSaveCheckpoint()) {
+                saveCheckpointBtn.setText(tr("Speichere Checkpoint...", "Saving Checkpoint..."));
+            }
+        });
+        LinearLayout.LayoutParams ckptActLp = new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT);
+        ckptActLp.topMargin = dp(6);
+        menuActionsRow.addView(saveCheckpointBtn, ckptActLp);
 
         TextView leaveActionBtn = new TextView(context);
         leaveActionBtn.setText(tr("Co-op verlassen", "Leave Co-op"));
@@ -795,10 +838,18 @@ final class CoopOverlayView extends FrameLayout {
         if (s.pendingGrants > 0) {
             sum.append(tr("\nAusstehende Beute: +", "\nPending Loot: +")).append(s.pendingGrants);
         }
+        if (s.snapshotRev > 0) {
+            sum.append("\nCheckpoint Rev ").append(s.snapshotRev);
+        }
         if (!s.errorText.isEmpty()) {
             sum.append(tr("\nHinweis: ", "\nNote: ")).append(s.errorText);
         }
         menuSummaryText.setText(sum.toString());
+        boolean canSaveCkpt = s.connState == CoopShmBridge.CONN_CONNECTED && s.isLocalAuthority();
+        saveCheckpointBtn.setVisibility(canSaveCkpt ? View.VISIBLE : View.GONE);
+        if (canSaveCkpt) {
+            saveCheckpointBtn.setText(tr("Welt-Checkpoint speichern", "Save World Checkpoint"));
+        }
 
         menuMembersBox.removeAllViews();
         int shown = 0;
@@ -877,14 +928,25 @@ final class CoopOverlayView extends FrameLayout {
     private void renderLeash(CoopShmBridge.HudSnapshot s) {
         if (!s.leashActive) {
             leashPill.setVisibility(View.GONE);
-            return;
-        }
-        leashPill.setVisibility(View.VISIBLE);
-        if (s.leashFrozenView) {
-            leashPill.setText(tr("Ansicht eingefroren \u2014 warte auf Gruppe",
-                    "View frozen \u2014 waiting for party"));
         } else {
-            leashPill.setText(tr("Au\u00DFerhalb der Gruppe: ", "Outside party range: ") + s.leashWarningSeconds + "s");
+            leashPill.setVisibility(View.VISIBLE);
+            if (s.leashFrozenView) {
+                leashPill.setText(tr("Ansicht eingefroren \u2014 warte auf Gruppe",
+                        "View frozen \u2014 waiting for party"));
+            } else {
+                leashPill.setText(tr("Au\u00DFerhalb der Gruppe: ", "Outside party range: ") + s.leashWarningSeconds + "s");
+            }
+        }
+        boolean showFollow = (s.joinOfferActive || s.leashActive) && !s.isLocalAuthority();
+        if (!showFollow) {
+            followGroupPill.setVisibility(View.GONE);
+        } else {
+            followGroupPill.setVisibility(View.VISIBLE);
+            if (!s.joinOfferLeadName.isEmpty()) {
+                followGroupPill.setText("\u21AA " + s.joinOfferLeadName + tr(" folgen", " — Follow"));
+            } else {
+                followGroupPill.setText(tr("\u21AA Gruppe folgen", "\u21AA Follow Group"));
+            }
         }
     }
 

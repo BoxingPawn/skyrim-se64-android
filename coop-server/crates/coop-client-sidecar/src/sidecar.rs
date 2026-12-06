@@ -14,6 +14,7 @@ use anyhow::Result;
 use coop_proto::datagram::{flags as ps_flags, Body as DgBody, Datagram, Header as DgHeader, PlayerState, Tag as DgTag};
 use coop_proto::msg::Msg;
 use coop_proto::pb;
+use sha2::{Digest, Sha256};
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
@@ -78,6 +79,13 @@ struct SessionStats {
     leash_updates_rx: u64,
 }
 
+#[derive(Clone, Debug)]
+struct PendingSnapshotUpload {
+    path: PathBuf,
+    size: u64,
+    sha256: [u8; 32],
+}
+
 #[derive(Default)]
 struct SessionState {
     local_player_id: u32,
@@ -88,6 +96,10 @@ struct SessionState {
     has_character: bool,
     world_name: String,
     snapshot_path: String,
+    latest_snapshot_rev: u64,
+    latest_delta_seq: u64,
+    pending_upload: Option<PendingSnapshotUpload>,
+    pending_load_snapshot: bool,
     join_ready_sent: bool,
     slot_to_pid: HashMap<u16, u32>,
     members: HashMap<u32, MemberInfo>,
@@ -112,6 +124,8 @@ impl SessionState {
             st.world_name = info.name.clone();
             st.authority_id = info.authority_player_id;
             st.lease_epoch = info.lease_epoch;
+            st.latest_snapshot_rev = info.snapshot_rev;
+            st.latest_delta_seq = info.delta_seq;
             for m in &info.online {
                 let mi = member_from_pb(m);
                 st.slot_to_pid.insert(mi.slot, mi.player_id);
@@ -584,8 +598,20 @@ pub async fn run_client_sidecar(cfg: ClientSidecarConfig, mut shutdown: watch::R
                             touch_health(&cfg.health_file);
                         }
                         QuicEvent::SnapshotDownloaded { rev, path, .. } => {
+                            st.latest_snapshot_rev = st.latest_snapshot_rev.max(rev);
                             st.snapshot_path = path.to_string_lossy().to_string();
-                            tracing::info!(rev, path = %st.snapshot_path, "world snapshot cached");
+                            let flags = if st.pending_load_snapshot { 2u8 } else { 0u8 };
+                            st.pending_load_snapshot = false;
+                            tracing::info!(rev, flags, path = %st.snapshot_path, "world snapshot cached");
+                            send_ipc(
+                                &client_tx,
+                                SidecarMsg::SnapshotStatus {
+                                    rev,
+                                    covers_delta_seq: st.latest_delta_seq,
+                                    flags,
+                                    path: st.snapshot_path.clone(),
+                                },
+                            );
                         }
                         QuicEvent::Msg { env, msg, .. } => {
                             handle_server_msg(&session, &client_tx, &mut st, &mut total_stats, env, msg).await;
@@ -1294,6 +1320,49 @@ async fn handle_client_msg(
                 let _ = session.send_world(m, 0).await;
             }
         }
+        ClientMsg::SnapshotUpload {
+            game_hour,
+            days_passed,
+            path,
+        } => {
+            let is_auth = st.authority_id == st.local_player_id && st.local_player_id != 0;
+            if !is_auth {
+                tracing::warn!("SnapshotUpload ignored: local player is not authority");
+            } else {
+                let pb_path = PathBuf::from(&path);
+                match tokio::fs::read(&pb_path).await {
+                    Ok(bytes) if !bytes.is_empty() => {
+                        let size = bytes.len() as u64;
+                        let sha256: [u8; 32] = Sha256::digest(&bytes).into();
+                        st.pending_upload = Some(PendingSnapshotUpload {
+                            path: pb_path,
+                            size,
+                            sha256,
+                        });
+                        let begin: Msg = pb::SnapshotUploadBegin {
+                            base_rev: st.latest_snapshot_rev,
+                            lease_epoch: st.lease_epoch,
+                            covers_delta_seq: st.latest_delta_seq,
+                            size,
+                            sha: sha256.to_vec(),
+                            game_time: Some(pb::GameTime { game_hour, days_passed }),
+                            net_ids: Vec::new(),
+                        }
+                        .into();
+                        if let Err(e) = session.send_control(begin).await {
+                            tracing::warn!(error = %e, "send SnapshotUploadBegin failed");
+                            st.pending_upload = None;
+                        }
+                    }
+                    Ok(_) => {
+                        tracing::warn!(path = %path, "SnapshotUpload ignored: empty file");
+                    }
+                    Err(e) => {
+                        tracing::warn!(path = %path, error = %e, "SnapshotUpload read failed");
+                    }
+                }
+            }
+        }
     }
     ClientAction::Continue
 }
@@ -1306,11 +1375,16 @@ async fn handle_server_msg(
     env: pb::Envelope,
     msg: Msg,
 ) {
+    if env.delta_seq > st.latest_delta_seq {
+        st.latest_delta_seq = env.delta_seq;
+    }
     match msg {
         Msg::WorldInfo(info) => {
             st.world_name = info.name.clone();
             st.authority_id = info.authority_player_id;
             st.lease_epoch = info.lease_epoch;
+            st.latest_snapshot_rev = st.latest_snapshot_rev.max(info.snapshot_rev);
+            st.latest_delta_seq = st.latest_delta_seq.max(info.delta_seq);
             st.slot_to_pid.clear();
             let mut next_members = HashMap::new();
             for m in &info.online {
@@ -1357,12 +1431,41 @@ async fn handle_server_msg(
         Msg::AuthorityGrant(g) => {
             st.authority_id = st.local_player_id;
             st.lease_epoch = g.lease_epoch;
+            st.latest_delta_seq = st.latest_delta_seq.max(g.last_delta_seq);
+            tracing::info!(
+                epoch = g.lease_epoch,
+                last_delta_seq = g.last_delta_seq,
+                load_snapshot_first = g.load_snapshot_first,
+                "AuthorityGrant received"
+            );
             if let Some(m) = st.members.get_mut(&st.local_player_id) {
                 if m.role != MemberRole::Authority {
                     m.role = MemberRole::Authority;
                     let mc = m.clone();
                     send_ipc(client_tx, member_update_msg(MemberEventKind::Update, &mc));
                 }
+            } else if st.local_player_id != 0 {
+                let mi = MemberInfo {
+                    player_id: st.local_player_id,
+                    slot: st.local_slot,
+                    role: MemberRole::Authority,
+                    downed: false,
+                    rtt_ms: 0,
+                    name: String::new(),
+                    platform: String::new(),
+                };
+                st.members.insert(st.local_player_id, mi.clone());
+                send_ipc(client_tx, member_update_msg(MemberEventKind::Update, &mi));
+            }
+            if g.load_snapshot_first {
+                st.pending_load_snapshot = true;
+                let req: Msg = pb::SnapshotRequest {
+                    have_rev: 0,
+                    have_sha: Vec::new(),
+                    offset: 0,
+                }
+                .into();
+                let _ = session.send_control(req).await;
             }
         }
         Msg::AuthorityChanged(c) => {
@@ -1409,6 +1512,9 @@ async fn handle_server_msg(
         }
         Msg::DeltaTail(tail) => {
             for d_env in tail.deltas {
+                if d_env.delta_seq > st.latest_delta_seq {
+                    st.latest_delta_seq = d_env.delta_seq;
+                }
                 if let Ok(inner) = Msg::from_envelope(&d_env) {
                     if forward_world_delta(client_tx, d_env.delta_seq, inner) {
                         st.stats.world_deltas_rx += 1;
@@ -1853,6 +1959,58 @@ async fn handle_server_msg(
                     },
                 );
             }
+        }
+        Msg::SnapshotOffer(o) => {
+            st.latest_snapshot_rev = st.latest_snapshot_rev.max(o.rev);
+            st.latest_delta_seq = st.latest_delta_seq.max(o.covers_delta_seq);
+            if o.up_to_date && !st.snapshot_path.is_empty() && st.pending_load_snapshot {
+                st.pending_load_snapshot = false;
+                send_ipc(
+                    client_tx,
+                    SidecarMsg::SnapshotStatus {
+                        rev: o.rev,
+                        covers_delta_seq: o.covers_delta_seq,
+                        flags: 2,
+                        path: st.snapshot_path.clone(),
+                    },
+                );
+            }
+        }
+        Msg::SnapshotUploadAck(ack) => {
+            if let Some(up) = st.pending_upload.clone() {
+                tracing::info!(
+                    upload_id = ack.upload_id,
+                    next_offset = ack.next_offset,
+                    size = up.size,
+                    "SnapshotUploadAck received; streaming snapshot bulk"
+                );
+                if let Err(e) = session
+                    .upload_snapshot_bulk(ack.upload_id, ack.next_offset, up.size, up.sha256, &up.path)
+                    .await
+                {
+                    tracing::warn!(upload_id = ack.upload_id, error = %e, "snapshot bulk upload failed");
+                    st.pending_upload = None;
+                }
+            }
+        }
+        Msg::SnapshotCommitted(c) => {
+            st.latest_snapshot_rev = st.latest_snapshot_rev.max(c.rev);
+            st.latest_delta_seq = st.latest_delta_seq.max(c.covers_delta_seq);
+            st.pending_upload = None;
+            tracing::info!(rev = c.rev, size = c.size, covers_delta_seq = c.covers_delta_seq, "SnapshotCommitted");
+            send_ipc(
+                client_tx,
+                SidecarMsg::SnapshotStatus {
+                    rev: c.rev,
+                    covers_delta_seq: c.covers_delta_seq,
+                    flags: 1,
+                    path: String::new(),
+                },
+            );
+        }
+        Msg::SnapshotBad(b) => {
+            tracing::warn!(rev = b.rev, detail = %b.detail, "SnapshotBad from server");
+            st.pending_upload = None;
         }
         Msg::Notice(n) => {
             tracing::warn!(code = n.code, detail = %n.detail, ref_type = n.ref_type, "server notice");

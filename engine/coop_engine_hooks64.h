@@ -88,6 +88,9 @@ enum Se64CoopLifeState64 {
 #define SE64_COOP_VT_OFF_SET_DELETE        0x118u /* TESObjectREFR/Actor::SetDelete(this, bool deleted) */
 #define SE64_COOP_VT_OFF_REMOVE_ITEM       0x2b0u /* TESObjectREFR/Actor::RemoveItem(...) */
 #define SE64_COOP_VT_OFF_ADD_TO_CONTAINER  0x2d0u /* TESObjectREFR/Actor::AddObjectToContainer(...) */
+#define SE64_COOP_VT_OFF_GET_MAGIC_CASTER  0x2e0u /* Actor::GetMagicCaster(this, uint32_t castingSource) */
+#define SE64_COOP_VT_OFF_CAST_SPELL_IMMED  0x008u /* MagicCaster::CastSpellImmediate(...) */
+#define SE64_COOP_OFF_SHOUT_VAR0_SPELL     0x068u /* TESShout::variations[0].spell (SpellItem*) */
 #define SE64_COOP_VT_OFF_DISABLE           0x448u /* TESObjectREFR/Actor::Disable(this) */
 #define SE64_COOP_VT_OFF_ACTOR_SET_POS     0x548u /* Actor::SetPosition(const NiPoint3&, bool updateCharController) */
 #define SE64_COOP_VT_OFF_UPDATE_ALPHA      0x700u /* Actor/PlayerCharacter::UpdateAlpha(this) */
@@ -182,6 +185,8 @@ enum Se64CoopLifeState64 {
 #define SE64_COOP_RVA_FN_REFR_GET_LOCK              UINT32_C(0x002fab90) /* REFR_LOCK* (TESObjectREFR*) */
 #define SE64_COOP_RVA_PAP_REFR_LOCK                 UINT32_C(0x00a2f3a0) /* void (0, 0, TESObjectREFR*, bool lock, bool asOwner) */
 #define SE64_COOP_RVA_FN_REFR_ACTIVATE              UINT32_C(0x002eaa50) /* bool (REFR*, REFR* act, 0, 0, 1, bool defaultOnly) */
+#define SE64_COOP_RVA_FN_MAGIC_SET_DUAL             UINT32_C(0x005be420) /* void (MagicCaster*, bool dual) */
+#define SE64_COOP_RVA_FN_WEAPON_FIRE                UINT32_C(0x00286ac0) /* void (TESObjectWEAP*, REFR* src, TESAmmo*, Ench*, Alch*) */
 
 /* 3.4 Bonus: Animation Graph & SaveLoadManager */
 #define SE64_COOP_RVA_PAP_DEBUG_SEND_ANIM_EVENT     UINT32_C(0x00a08ec0)
@@ -282,6 +287,10 @@ static const Se64WhCodePin64 SE64_COOP_HOOK_PINS64[] = {
     { UINT64_C(0x140a2f3a0),  32u, "e075c0b1bd8d73e114ec54710412d1ce9851cbebdc61784c51f81bd9fe179875", "Papyrus_REFR_Lock_prolog" },
     { UINT64_C(0x1402eaa50),  32u, "658f5df4fee51bc58bb00f1fb2910421068df1425366fb9447324a41e540d9ef", "TESObjectREFR_ActivateRef_prolog" },
     { UINT64_C(0x1408fc085),  32u, "73c3985d1a68ba36eefac7a3c9dfdb990155bb5dd54aa63f911ab12b4bbad41e", "ContainerMenu_LookupTargetRef" },
+    { UINT64_C(0x140a1bb02), 156u, "cdaf62d2b07e4dc727ffcc5ade42347bf24d2ec0d3be0b653bfec6aae176a486", "CastSpellTask_CastSpellImmediate" },
+    { UINT64_C(0x1405be420),  32u, "8364792491fd254702b85f569a839d37490f06187e6c370f63b26b1fbaf55ea5", "MagicCaster_SetDualCasting_prolog" },
+    { UINT64_C(0x140286ac0),  32u, "4115ddf025e397015fd63ceb5754bbb54430a2dd96ac1aa2e478e897b1f415cd", "TESObjectWEAP_Fire_prolog" },
+    { UINT64_C(0x140380d20),  32u, "94ce657721594591093e7654a9f1255002323be25aee8f1d977450e4f531fc5c", "TESShout_InitItem_prolog" },
 
     /* 4. Bonus: Singletons, Animation Graph & SaveLoadManager (12 pins) */
     { UINT64_C(0x140a0e680),   8u, "827b20d7a13f1329472c0d09b0bec6c469d4a66ee751e4a5139eba1e1bb01454", "Papyrus_Game_GetPlayer" },
@@ -367,6 +376,8 @@ static const Se64CoopCallDesc64 SE64_COOP_CALL_DESCS64[] = {
     { SE64_COOP_VA(SE64_COOP_RVA_FN_REFR_GET_LOCK),          1u, 0x0u, 1u, SE64_COOP_CAT_PUPPET_SYNC,   "TESObjectREFR::GetLock",           "REFR_LOCK* RAX(RCX=REFR*)" },
     { SE64_COOP_VA(SE64_COOP_RVA_PAP_REFR_LOCK),             5u, 0x0u, 0u, SE64_COOP_CAT_PUPPET_SYNC,   "Papyrus::REFR::Lock",              "void(RCX=0, RDX=0, R8=REFR*, R9B=bool lock, +20=bool asOwner)" },
     { SE64_COOP_VA(SE64_COOP_RVA_FN_REFR_ACTIVATE),          6u, 0x0u, 1u, SE64_COOP_CAT_PUPPET_SYNC,   "TESObjectREFR::ActivateRef",       "bool AL(RCX=REFR*, RDX=act*, R8=0, R9=0, +20=1, +28=defaultOnly)" },
+    { SE64_COOP_VA(SE64_COOP_RVA_FN_MAGIC_SET_DUAL),         2u, 0x0u, 0u, SE64_COOP_CAT_PUPPET_SYNC,   "MagicCaster::SetDualCasting",      "void(RCX=MagicCaster*, DL=bool dual)" },
+    { SE64_COOP_VA(SE64_COOP_RVA_FN_WEAPON_FIRE),            5u, 0x0u, 0u, SE64_COOP_CAT_PUPPET_SYNC,   "TESObjectWEAP::Fire",              "void(RCX=WEAP*, RDX=src*, R8=AMMO*, R9=0, +20=0)" },
     { SE64_COOP_VA(SE64_COOP_RVA_FN_NOTIFY_ANIM_GRAPH),      2u, 0x0u, 1u, SE64_COOP_CAT_ANIM_SAVELOAD, "IAnimGraphMgrHolder::NotifyGraph", "bool AL(RCX=REFR+0x38, RDX=const BSFixedString*)" },
     { SE64_COOP_VA(SE64_COOP_RVA_FN_SET_GRAPH_VAR_FLOAT),    3u, 0x4u, 1u, SE64_COOP_CAT_ANIM_SAVELOAD, "IAnimGraphMgrHolder::SetVarFloat", "bool AL(RCX=REFR+0x38, RDX=const BSFixedString*, XMM2=float)" },
     { SE64_COOP_VA(SE64_COOP_RVA_FN_SET_GRAPH_VAR_INT),      3u, 0x0u, 1u, SE64_COOP_CAT_ANIM_SAVELOAD, "IAnimGraphMgrHolder::SetVarInt",   "bool AL(RCX=REFR+0x38, RDX=const BSFixedString*, R8D=int32_t)" },
@@ -1380,6 +1391,110 @@ static inline int se64_coop_call_activate_ref(
     call.iargs[4]  = 1u; /* count = 1 */
     call.iargs[5]  = default_only ? 1u : 0u;
     return se64_coop_guest_call64(c, &call, NULL);
+}
+
+/* VM-free MagicCaster::CastSpellImmediate (exact equivalent of CastSpellTask::Run 0x140a1bb02):
+ * spawns real 3D spell projectile/effect from actor's kInstant MagicCaster toward target_va (or forward if 0). */
+static inline int se64_coop_call_cast_spell_immediate(
+    SeCpu *c, uint64_t actor_va, uint64_t spell_va, uint64_t target_va
+) {
+    int vrc = se64_coop_validate_actor64(c, actor_va);
+    if (vrc != SE64_WH_OK) return vrc;
+    if (!spell_va) return SE64_WH_ERR_ARG;
+
+    uint64_t avt = 0u, get_mc_fn = 0u;
+    if (!se64_wh_try_load_u64(c, actor_va, &avt) || !avt ||
+        !se64_wh_try_load_u64(c, avt + SE64_COOP_VT_OFF_GET_MAGIC_CASTER, &get_mc_fn) || !get_mc_fn) {
+        return SE64_WH_ERR_MEMORY;
+    }
+    Se64CoopWin64Call64 c1;
+    memset(&c1, 0, sizeof(c1));
+    c1.va        = get_mc_fn;
+    c1.arg_count = 2u;
+    c1.iargs[0]  = actor_va;
+    c1.iargs[1]  = 3u; /* CastingSource::kInstant */
+    uint64_t caster_va = 0u;
+    int rc = se64_coop_guest_call64(c, &c1, &caster_va);
+    if (rc != SE64_WH_OK || !caster_va) return rc != SE64_WH_OK ? rc : SE64_WH_ERR_NULL_SINGLETON;
+
+    Se64CoopWin64Call64 c2;
+    memset(&c2, 0, sizeof(c2));
+    c2.va        = SE64_COOP_VA(SE64_COOP_RVA_FN_MAGIC_SET_DUAL);
+    c2.arg_count = 2u;
+    c2.iargs[0]  = caster_va;
+    c2.iargs[1]  = 0u;
+    (void)se64_coop_guest_call64(c, &c2, NULL);
+
+    uint64_t mvt = 0u, cast_fn = 0u;
+    if (!se64_wh_try_load_u64(c, caster_va, &mvt) || !mvt ||
+        !se64_wh_try_load_u64(c, mvt + SE64_COOP_VT_OFF_CAST_SPELL_IMMED, &cast_fn) || !cast_fn) {
+        return SE64_WH_ERR_MEMORY;
+    }
+    Se64CoopWin64Call64 c3;
+    memset(&c3, 0, sizeof(c3));
+    c3.va        = cast_fn;
+    c3.arg_count = 8u;
+    c3.iargs[0]  = caster_va;
+    c3.iargs[1]  = spell_va;
+    c3.iargs[2]  = 0u; /* noHitEffectArt = false */
+    c3.iargs[3]  = target_va;
+    c3.iargs[4]  = UINT64_C(0x3f800000); /* float effectiveness = 1.0f */
+    c3.iargs[5]  = 0u; /* adjustOnlyHostileEffectiveness = false */
+    c3.iargs[6]  = 0u; /* float magnitudeOverride = 0.0f */
+    c3.iargs[7]  = actor_va; /* blameActor */
+    return se64_coop_guest_call64(c, &c3, NULL);
+}
+
+/* VM-free TESObjectWEAP::Fire (0x140286ac0): launches a real 3D arrow/bolt from source_va's bow/crossbow. */
+static inline int se64_coop_call_weapon_fire(
+    SeCpu *c, uint64_t weap_va, uint64_t source_va, uint64_t ammo_va
+) {
+    if (!c || !weap_va || !source_va) return SE64_WH_ERR_ARG;
+    Se64CoopWin64Call64 call;
+    memset(&call, 0, sizeof(call));
+    call.va        = SE64_COOP_VA(SE64_COOP_RVA_FN_WEAPON_FIRE);
+    call.arg_count = 5u;
+    call.iargs[0]  = weap_va;
+    call.iargs[1]  = source_va;
+    call.iargs[2]  = ammo_va;
+    call.iargs[3]  = 0u; /* EnchantmentItem* */
+    call.iargs[4]  = 0u; /* AlchemyItem* */
+    return se64_coop_guest_call64(c, &call, NULL);
+}
+
+/* BGSSaveLoadManager::Save_Impl (0x140611fa0): triggers a native checkpoint .ess save (caller must despawn puppets first!). */
+static inline int se64_coop_call_save_game(
+    SeCpu *c, const char *save_name, uint8_t *ok_out
+) {
+    if (ok_out) *ok_out = 0u;
+    if (!c || !save_name || !save_name[0] || c->r[4] < 0x1000u + SE64_COOP_SCRATCH_BYTES) {
+        return SE64_WH_ERR_ARG;
+    }
+    size_t slen = strlen(save_name);
+    if (slen >= 56u) return SE64_WH_ERR_ARG;
+    uint64_t slm_va = 0u;
+    if (!se64_wh_try_load_u64(c, SE64_WH_VA_SAVE_LOAD_MANAGER, &slm_va)) return SE64_WH_ERR_MEMORY;
+    if (!slm_va) return SE64_WH_ERR_NULL_SINGLETON;
+
+    uint64_t scratch = (c->r[4] - SE64_COOP_SCRATCH_BYTES) & ~UINT64_C(15);
+    for (size_t i = 0u; i <= slen; ++i) {
+        if (!se64_coop_try_store_u8(c, scratch + (uint64_t)i, (uint8_t)save_name[i])) {
+            return SE64_WH_ERR_MEMORY;
+        }
+    }
+    Se64CoopWin64Call64 call;
+    memset(&call, 0, sizeof(call));
+    call.va        = SE64_COOP_VA(SE64_WH_RVA_FN_SLM_SAVE_IMPL);
+    call.arg_count = 4u;
+    call.iargs[0]  = slm_va;
+    call.iargs[1]  = 0u; /* deviceID */
+    call.iargs[2]  = 0u; /* outputStats */
+    call.iargs[3]  = scratch;
+    uint64_t rax = 0u;
+    int rc = se64_coop_guest_call_with_scratch64(c, &call, SE64_COOP_SCRATCH_BYTES, &rax);
+    if (rc != SE64_WH_OK) return rc;
+    if (ok_out) *ok_out = (rax & 0xffu) ? 1u : 0u;
+    return SE64_WH_OK;
 }
 
 #ifdef __cplusplus
