@@ -581,7 +581,7 @@ PY
       --extra-image "d3dx9_42:$REDIST_DIR/d3dx9_42.dll:0x180000000" \
       --extra-image "x3daudio1_7:$REDIST_DIR/X3DAudio1_7.dll:0x400000" \
       --redist-nt --redist-guard --redist-subset \
-      --engfixes --mnfixes --ctdfixes \
+      --engfixes --ctdfixes \
       --jobs "$JOBS"
 
     NT_CDIR="$NTSRC/src"
