@@ -5867,7 +5867,12 @@ def generate(args):
             raise SystemExit(f'native_tier64: {e}')
         clash = sorted(set(mnfixes_main) & (set(engfixes_verified) | set(CTDFIXES_SPECS)))
         if clash:
-            raise SystemExit('native_tier64: --mnfixes target collision: ' + ', '.join(hex(x) for x in clash))
+            # Targets already wrapped by --engfixes/--ctdfixes keep that wrapper (the
+            # pre-9a43fc5 behaviour); --mnfixes wraps only the remaining targets.
+            print('native_tier64: --mnfixes skipping targets owned by --engfixes/--ctdfixes: '
+                  + ', '.join(hex(x) for x in clash), file=sys.stderr)
+            for mf_t in clash:
+                mnfixes_main.pop(mf_t, None)
         for mf_t in mnfixes_main:
             inl_summ.pop(mf_t, None)
     ctdfixes_pins = 0
