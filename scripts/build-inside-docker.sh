@@ -289,6 +289,11 @@ if [ "$MODE" = "lazy" ] && { want_stage "lift" || want_stage "driver" || [ "$STA
 
   cp "$DRV_OUT/libse64_driver_exec.so" "$WORK/jnilibs/arm64-v8a/"
   cp "$DRV_OUT/libmain.so"             "$WORK/jnilibs/arm64-v8a/"
+  if [ -d "$REPO/third_party/libadrenotools/src" ]; then
+    SE64_ANDROID_NDK="$NDK" SE64_ADRENOTOOLS_DIR="$REPO/third_party/libadrenotools" \
+    SE64_VK_LOADER_OUT="$WORK/vk-loader" run_lf_sh "$ENG/android/app/src/main/cpp/build-vk-loader.sh"
+    cp "$WORK/vk-loader/lib/"*.so "$WORK/jnilibs/arm64-v8a/"
+  fi
 elif [ "$MODE" = "expert" ] && { want_stage "lift" || want_stage "driver" || [ "$STAGE" = "all" ]; }; then
   # Extract required 64-bit DirectX redistributable DLLs from GOG __redist/DirectX/*.cab
   # (or loose 64-bit DLLs in /gog), validating the exact pinned SHA-256 so a stale cached
@@ -759,6 +764,11 @@ PY
 
   cp "$DRV_OUT/libse64_driver_exec.so" "$WORK/jnilibs/arm64-v8a/"
   cp "$DRV_OUT/libmain.so"             "$WORK/jnilibs/arm64-v8a/"
+  if [ -d "$REPO/third_party/libadrenotools/src" ]; then
+    SE64_ANDROID_NDK="$NDK" SE64_ADRENOTOOLS_DIR="$REPO/third_party/libadrenotools" \
+    SE64_VK_LOADER_OUT="$WORK/vk-loader" run_lf_sh "$ENG/android/app/src/main/cpp/build-vk-loader.sh"
+    cp "$WORK/vk-loader/lib/"*.so "$WORK/jnilibs/arm64-v8a/"
+  fi
   if [ -s "$DRV_OUT/lib/libse64_original_reverb.so" ]; then
     cp "$DRV_OUT/lib/libse64_original_reverb.so" "$WORK/jnilibs/arm64-v8a/"
   fi
@@ -772,9 +782,18 @@ if want_stage "java" || want_stage "apk" || [ "$STAGE" = "all" ]; then
   BT="$SDK/build-tools/34.0.0"
   JAR="$SDK/platforms/android-34/android.jar"
   APK_WORK="$WORK/apk-stage"
-  rm -rf "$APK_WORK" && mkdir -p "$APK_WORK/classes" "$APK_WORK/dex"
+  rm -rf "$APK_WORK" && mkdir -p "$APK_WORK/classes" "$APK_WORK/dex" "$APK_WORK/gen"
 
-  find "$ENG/android/app/src/main/java" -name '*.java' | sort > "$APK_WORK/sources.txt"
+  "$BT/aapt2" compile --dir "$ENG/android/app/src/main/res" -o "$APK_WORK/res.zip"
+  "$BT/aapt2" link -o "$APK_WORK/base.apk" -I "$JAR" \
+    "$APK_WORK/res.zip" \
+    --manifest "$ENG/android/app/src/main/AndroidManifest.xml" \
+    --java "$APK_WORK/gen" \
+    --min-sdk-version 29 --target-sdk-version 34 \
+    --version-code "$VERSION_CODE" --version-name "$VERSION_NAME" \
+    --auto-add-overlay
+
+  { find "$ENG/android/app/src/main/java" -name '*.java'; find "$APK_WORK/gen" -name '*.java'; } | sort > "$APK_WORK/sources.txt"
   echo "Compiling $(wc -l < "$APK_WORK/sources.txt") Java sources..."
   javac -source 11 -target 11 -encoding UTF-8 -nowarn -cp "$JAR" -d "$APK_WORK/classes" @"$APK_WORK/sources.txt"
   "$BT/d8" --release --min-api 29 --lib "$JAR" --output "$APK_WORK/dex" $(find "$APK_WORK/classes" -name '*.class')
@@ -783,13 +802,6 @@ if want_stage "java" || want_stage "apk" || [ "$STAGE" = "all" ]; then
 
   if want_stage "apk" || [ "$STAGE" = "all" ]; then
     SE64_LLVM_NM="$NM" run_lf_sh "$ENG/android/check-jni-natives.sh" "$APK_WORK/classes" "$WORK/jnilibs/arm64-v8a"
-    "$BT/aapt2" compile --dir "$ENG/android/app/src/main/res" -o "$APK_WORK/res.zip"
-    "$BT/aapt2" link -o "$APK_WORK/base.apk" -I "$JAR" \
-      "$APK_WORK/res.zip" \
-      --manifest "$ENG/android/app/src/main/AndroidManifest.xml" \
-      --min-sdk-version 29 --target-sdk-version 34 \
-      --version-code "$VERSION_CODE" --version-name "$VERSION_NAME" \
-      --auto-add-overlay
 
     "$PY" - "$APK_WORK/base.apk" "$APK_WORK/dex/classes.dex" "$WORK/jnilibs" "$APK_WORK/unsigned.apk" "$WORK/libse64_coop_sidecar.so" "$WORK/SE64Coop.esp" <<'PY'
 import os, shutil, struct, sys, zipfile
@@ -878,7 +890,7 @@ PY
     else
       FINAL_APK="$OUT/skyrim-se64-android.apk"
     fi
-    "$BT/apksigner" sign --ks "$KS" --ks-key-alias "$KEY_ALIAS" \
+    "$BT/apksigner" sign --ks "$KS" --ks-key-alias "$KEY_ALIAS" --v1-signing-enabled false --v2-signing-enabled true --v3-signing-enabled true --v4-signing-enabled false \
       --ks-pass "$KS_PASS" --key-pass "$KEY_PASS" \
       --out "$FINAL_APK" "$APK_WORK/unsigned.apk"
     "$BT/apksigner" verify --print-certs --verbose "$FINAL_APK" > "$OUT/apksigner_verify.txt"

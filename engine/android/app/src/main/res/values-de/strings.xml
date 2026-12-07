@@ -1,0 +1,30 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">Skyrim SE64</string>
+
+    <!-- Custom Vulkan Driver UI (DE) -->
+    <string name="se64_vk_section">Vulkan-Treiber</string>
+    <string name="se64_vk_mode_auto">Auto</string>
+    <string name="se64_vk_mode_turnip">Turnip</string>
+    <string name="se64_vk_mode_system">System</string>
+    <string name="se64_vk_mode_custom">Custom</string>
+    <string name="se64_vk_btn_import">Treiber importieren (.zip / .so)</string>
+    <string name="se64_vk_btn_reset">Entfernen / Reset</string>
+    <string name="se64_vk_btn_choose">Wechseln…</string>
+    <string name="se64_vk_status_auto">Aktiv: Auto (System-Vulkan; Turnip automatisch auf Adreno 6xx falls gebündelt)</string>
+    <string name="se64_vk_status_turnip">Aktiv: Gebündelter Mesa Turnip (automatischer Fallback auf System bei Fehler)</string>
+    <string name="se64_vk_status_system">Aktiv: System-Vulkan (Geräte-Standard)</string>
+    <string name="se64_vk_status_custom">Aktiv: Custom — %1$s (%2$s)</string>
+    <string name="se64_vk_status_custom_none">Noch kein Custom-Vulkan-Treiber importiert — tippe auf Import (.zip / .so)</string>
+    <string name="se64_vk_importing">Importiere Vulkan-Treiber…</string>
+    <string name="se64_vk_import_ok">Vulkan-Treiber importiert &amp; aktiviert: %1$s (%2$s)</string>
+    <string name="se64_vk_import_err_read">Treiber-Datei konnte nicht gelesen werden: %1$s</string>
+    <string name="se64_vk_import_err_no_so">Kein gültiger ARM64-Vulkan-Treiber (.so) im Archiv gefunden.</string>
+    <string name="se64_vk_import_err_not_arm64">Gewählter Treiber ist keine 64-Bit-ARM64-ELF-Bibliothek.</string>
+    <string name="se64_vk_import_err_zipslip">Unsicherer Pfad im Treiber-Archiv blockiert.</string>
+    <string name="se64_vk_removed">Custom-Vulkan-Treiber entfernt — auf Auto zurückgesetzt.</string>
+    <string name="se64_vk_reset_done">Vulkan-Treiber auf Auto zurückgesetzt.</string>
+    <string name="se64_vk_picker_title">Custom-Vulkan-Treiber wählen</string>
+    <string name="se64_vk_picker_cancel">Abbrechen</string>
+    <string name="se64_vk_picker_err">Dateiauswahl konnte nicht geöffnet werden: %1$s</string>
+</resources>

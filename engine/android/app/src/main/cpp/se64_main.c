@@ -1307,6 +1307,48 @@ static int se64_driver_run(void)
             se64_present_ahb_stop();
             return 1;
         }
+        /* Custom Vulkan driver loader setup (libse64_vk_loader.so via LD_PRELOAD in child only). */
+        char vk_preload_path[PATH_MAX];
+        char vk_status_path[PATH_MAX];
+        char vk_tmp_dir[PATH_MAX];
+        int vk_use_preload = 0;
+        vk_preload_path[0] = '\0';
+        snprintf(vk_status_path, sizeof vk_status_path, "%s/logs/vk_driver_active.txt", se64_files_dir);
+        snprintf(vk_tmp_dir, sizeof vk_tmp_dir, "%s/vk_tmp", se64_files_dir);
+        (void)mkdir(vk_tmp_dir, 0755);
+        (void)setenv("SE64_VK_HOOK_DIR", se64_native_lib_dir, 1);
+        (void)setenv("SE64_VK_TMP_DIR", vk_tmp_dir, 1);
+        (void)setenv("SE64_VK_STATUS_FILE", vk_status_path, 1);
+        {
+            const char *vk_mode = getenv("SE64_VK_DRIVER");
+            const char *vk_name = getenv("SE64_VK_DRIVER_NAME");
+            const char *vk_dir  = getenv("SE64_VK_DRIVER_DIR");
+            const char *vk_lib  = getenv("SE64_VK_DRIVER_LIB");
+            if (!vk_mode || !vk_mode[0]) vk_mode = "auto";
+            char turnip_so[PATH_MAX];
+            snprintf(turnip_so, sizeof turnip_so, "%s/libvulkan_turnip.so", se64_native_lib_dir);
+            snprintf(vk_preload_path, sizeof vk_preload_path, "%s/libse64_vk_loader.so", se64_native_lib_dir);
+            int has_loader = (access(vk_preload_path, R_OK) == 0);
+            int has_turnip = (access(turnip_so, R_OK) == 0);
+            if (has_loader && (strcmp(vk_mode, "custom") == 0 ||
+                               strcmp(vk_mode, "turnip") == 0 ||
+                               (strcmp(vk_mode, "auto") == 0 && has_turnip))) {
+                vk_use_preload = 1;
+            }
+            if (!vk_use_preload) {
+                FILE *sfp = fopen(vk_status_path, "wb");
+                if (sfp) {
+                    fprintf(sfp, "Vulkan driver: System (mode=%s)\n", vk_mode);
+                    fclose(sfp);
+                }
+            }
+            __android_log_print(ANDROID_LOG_INFO, "se64drv",
+                "vulkan_driver mode=%s preload=%d name=%s dir=%s lib=%s",
+                vk_mode, vk_use_preload,
+                (vk_name && vk_name[0]) ? vk_name : "-",
+                (vk_dir  && vk_dir[0])  ? vk_dir  : "-",
+                (vk_lib  && vk_lib[0])  ? vk_lib  : "-");
+        }
         snprintf(log_path, sizeof log_path, "%s/logs/driver.log", se64_files_dir);
         se64_watch.capture.log_bytes = 0;
         se64_watch.capture.log_capped = 0;
@@ -1369,6 +1411,16 @@ static int se64_driver_run(void)
                         __atomic_store_n(&cp->affinity_applied_lo, (uint32_t)(applied & 0xffffffffu), __ATOMIC_RELAXED);
                         munmap(cp, sizeof *cp);
                     }
+                }
+            }
+            if (vk_use_preload && vk_preload_path[0]) {
+                const char *prev_ld = getenv("LD_PRELOAD");
+                if (prev_ld && prev_ld[0]) {
+                    char combined[PATH_MAX * 2];
+                    snprintf(combined, sizeof combined, "%s:%s", vk_preload_path, prev_ld);
+                    (void)setenv("LD_PRELOAD", combined, 1);
+                } else {
+                    (void)setenv("LD_PRELOAD", vk_preload_path, 1);
                 }
             }
             execv(executable, driver_argv);

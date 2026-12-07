@@ -69,6 +69,7 @@ public class Se64LauncherActivity extends Activity {
     private static final int REQUEST_STEAM_TREE = 0x6403;
     private static final int REQUEST_MOD_FOLDER = 0x6404;
     private static final int REQUEST_MODPACK_FOLDER = 0x6405;
+    private static final int REQUEST_VK_DRIVER = 0x6406;
 
     private static final int COL_BG_CARD = Se64SkyrimTheme.BG_PANEL_SOLID;
     private static final int COL_BG_ITEM = Se64SkyrimTheme.BG_INSET;
@@ -191,6 +192,10 @@ public class Se64LauncherActivity extends Activity {
     private Se64SkyrimTheme.ToggleRow thermalStepdownToggle;
     private Se64SkyrimTheme.ToggleRow perfBoostToggle;
     private Se64SkyrimTheme.ToggleRow fix1pToggle;
+    private Se64SkyrimTheme.SegmentedControl vkDriverSeg;
+    private String[] vkDriverModeOrder;
+    private TextView vkDriverStatusText;
+    private Button vkDriverImportBtn, vkDriverResetBtn, vkDriverSwitchBtn;
     private Se64SkyrimTheme.ToggleRow shadowCadenceToggle;
     private Se64SkyrimTheme.ToggleRow engineFixesToggle;
 
@@ -1298,6 +1303,59 @@ public class Se64LauncherActivity extends Activity {
             if (!suppressUiEvents) scheduleAutoSave();
         });
         right.addView(timedAutosaveSeg);
+
+        /* Custom Vulkan Driver Selector + SAF Import (.zip / .so) */
+        right.addView(makeFieldLabel(getString(R.string.se64_vk_section)), topMargin(10));
+        boolean hasTurnip = Se64VulkanDriverStore.hasBundledTurnip(this);
+        vkDriverModeOrder = hasTurnip
+                ? new String[]{
+                        Se64VulkanDriverStore.MODE_AUTO,
+                        Se64VulkanDriverStore.MODE_TURNIP,
+                        Se64VulkanDriverStore.MODE_SYSTEM,
+                        Se64VulkanDriverStore.MODE_CUSTOM}
+                : new String[]{
+                        Se64VulkanDriverStore.MODE_AUTO,
+                        Se64VulkanDriverStore.MODE_SYSTEM,
+                        Se64VulkanDriverStore.MODE_CUSTOM};
+        String[] vkLabels = hasTurnip
+                ? new String[]{
+                        getString(R.string.se64_vk_mode_auto),
+                        getString(R.string.se64_vk_mode_turnip),
+                        getString(R.string.se64_vk_mode_system),
+                        getString(R.string.se64_vk_mode_custom)}
+                : new String[]{
+                        getString(R.string.se64_vk_mode_auto),
+                        getString(R.string.se64_vk_mode_system),
+                        getString(R.string.se64_vk_mode_custom)};
+        vkDriverSeg = new Se64SkyrimTheme.SegmentedControl(this, density, vkLabels);
+        vkDriverSeg.setOnSelectListener(idx -> {
+            if (!suppressUiEvents) onVulkanDriverModeSelected(idx);
+        });
+        right.addView(vkDriverSeg);
+
+        vkDriverStatusText = new TextView(this);
+        vkDriverStatusText.setTextColor(COL_TEXT_MUTED);
+        vkDriverStatusText.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.0f);
+        vkDriverStatusText.setPadding(dp(2), dp(5), dp(2), dp(2));
+        right.addView(vkDriverStatusText);
+
+        LinearLayout vkBtnRow = new LinearLayout(this);
+        vkBtnRow.setOrientation(LinearLayout.HORIZONTAL);
+        vkDriverImportBtn = Se64SkyrimTheme.makeSecondaryButton(this, density, getString(R.string.se64_vk_btn_import));
+        vkDriverImportBtn.setTextSize(TypedValue.COMPLEX_UNIT_SP, 10.5f);
+        vkDriverImportBtn.setOnClickListener(v -> launchVulkanDriverPicker());
+        vkDriverSwitchBtn = Se64SkyrimTheme.makeSecondaryButton(this, density, getString(R.string.se64_vk_btn_choose));
+        vkDriverSwitchBtn.setTextSize(TypedValue.COMPLEX_UNIT_SP, 10.5f);
+        vkDriverSwitchBtn.setVisibility(View.GONE);
+        vkDriverSwitchBtn.setOnClickListener(v -> showInstalledVulkanDriverChooser());
+        vkDriverResetBtn = Se64SkyrimTheme.makeSecondaryButton(this, density, getString(R.string.se64_vk_btn_reset));
+        vkDriverResetBtn.setTextSize(TypedValue.COMPLEX_UNIT_SP, 10.5f);
+        vkDriverResetBtn.setOnClickListener(v -> resetOrRemoveVulkanDriver());
+        vkBtnRow.addView(vkDriverImportBtn, new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1.3f));
+        vkBtnRow.addView(vkDriverSwitchBtn, btnMarginLeft(6));
+        vkBtnRow.addView(vkDriverResetBtn, btnMarginLeft(6));
+        right.addView(vkBtnRow, topMargin(4));
+        refreshVulkanDriverUi();
 
         right.addView(makeFieldLabel(tr("Renderer- & Mod-Fixes", "Renderer & Stability Fixes")), topMargin(10));
         fix1pToggle = new Se64SkyrimTheme.ToggleRow(this, density,
@@ -2441,6 +2499,34 @@ public class Se64LauncherActivity extends Activity {
             }
             int start = Math.max(0, filtered.size() - 100);
             StringBuilder sb = new StringBuilder();
+            /* Prepend self-describing diagnostic header (APK, device, active Vulkan driver & preset). */
+            String verStr = "unknown";
+            try {
+                android.content.pm.PackageInfo pi = getPackageManager().getPackageInfo(getPackageName(), 0);
+                long vc = android.os.Build.VERSION.SDK_INT >= 28 ? pi.getLongVersionCode() : pi.versionCode;
+                verStr = pi.versionName + " (vc" + vc + ")";
+            } catch (Exception ignore) {}
+            Se64VulkanDriverStore.ResolvedDriver vkRes = Se64VulkanDriverStore.resolveActive(this, runDir);
+            String vkRuntime = Se64VulkanDriverStore.readActiveRuntimeStatus(runDir);
+            String vkCfgLine = vkRes.mode
+                    + (vkRes.displayName != null && !vkRes.displayName.isEmpty() ? (" | " + vkRes.displayName) : "")
+                    + (vkRes.driverDir != null && !vkRes.driverDir.isEmpty() ? (" | " + vkRes.driverDir + vkRes.libraryName) : "");
+            sb.append("=== Skyrim SE64 Diagnostics ===\n");
+            sb.append("APK: ").append(verStr).append(" | Engine: ")
+                    .append(isLazyJitBuild() ? "Lazy JIT" : "Expert AOT").append('\n');
+            sb.append("Device: ").append(android.os.Build.MANUFACTURER).append(' ').append(android.os.Build.MODEL)
+                    .append(" (Android ").append(android.os.Build.VERSION.RELEASE)
+                    .append(", SDK ").append(android.os.Build.VERSION.SDK_INT).append(")\n");
+            sb.append("Vulkan config: ").append(vkCfgLine).append('\n');
+            if (!vkRuntime.isEmpty()) {
+                sb.append("Vulkan runtime: ").append(vkRuntime).append('\n');
+            }
+            if (gfxConfig != null) {
+                sb.append("Graphics: scale=").append(gfxConfig.effectiveScalePct()).append("%")
+                        .append(" | quality=").append(gfxConfig.quality != null ? gfxConfig.quality.name() : "HIGH")
+                        .append(" | fps=").append(gfxConfig.fpsCap).append('\n');
+            }
+            sb.append("=== driver.log tail ===\n");
             for (int i = start; i < filtered.size(); i++) {
                 if (i > start) sb.append('\n');
                 sb.append(filtered.get(i));
@@ -2623,6 +2709,11 @@ public class Se64LauncherActivity extends Activity {
     @Override
     protected void onActivityResult(int requestCode, int resultCode, Intent data) {
         super.onActivityResult(requestCode, resultCode, data);
+        if (requestCode == REQUEST_VK_DRIVER) {
+            if (resultCode != Activity.RESULT_OK || data == null || data.getData() == null) return;
+            importVulkanDriverAsync(data.getData());
+            return;
+        }
         if (requestCode == REQUEST_GOG_TREE || requestCode == REQUEST_STEAM_TREE) {
             if (resultCode != Activity.RESULT_OK || data == null || data.getData() == null) return;
             Uri tree = data.getData();
@@ -2672,6 +2763,155 @@ public class Se64LauncherActivity extends Activity {
         if (uris.isEmpty()) return;
         if (modTabController != null) {
             modTabController.importSafFiles(uris);
+        }
+    }
+
+    /* ==================== Custom Vulkan Driver Management ==================== */
+
+    private void launchVulkanDriverPicker() {
+        try {
+            Intent pick = new Intent(Intent.ACTION_OPEN_DOCUMENT);
+            pick.addCategory(Intent.CATEGORY_OPENABLE);
+            pick.setType("*/*");
+            pick.putExtra(Intent.EXTRA_MIME_TYPES, new String[]{
+                    "application/zip",
+                    "application/x-zip-compressed",
+                    "application/octet-stream",
+                    "*/*"
+            });
+            startActivityForResult(pick, REQUEST_VK_DRIVER);
+        } catch (Exception e) {
+            setStatus(getString(R.string.se64_vk_picker_err, String.valueOf(e.getMessage())), COL_ERR);
+        }
+    }
+
+    private void importVulkanDriverAsync(final Uri uri) {
+        setStatus(getString(R.string.se64_vk_importing), COL_WARN);
+        new Thread(() -> {
+            try {
+                final Se64VulkanDriverStore.DriverEntry imported =
+                        Se64VulkanDriverStore.importFromUri(Se64LauncherActivity.this, runDir, uri);
+                runOnUiThread(() -> {
+                    refreshVulkanDriverUi();
+                    setStatus(getString(R.string.se64_vk_import_ok,
+                            imported.displayLabel(), imported.libraryName), COL_OK);
+                });
+            } catch (final Se64VulkanDriverStore.ImportException ie) {
+                runOnUiThread(() -> {
+                    String msg = (ie.stringResId == R.string.se64_vk_import_err_read)
+                            ? getString(ie.stringResId, ie.detail != null ? ie.detail : "")
+                            : getString(ie.stringResId);
+                    setStatus(msg, COL_ERR);
+                });
+            }
+        }, "se64-vk-import").start();
+    }
+
+    private void onVulkanDriverModeSelected(int idx) {
+        if (vkDriverModeOrder == null || idx < 0 || idx >= vkDriverModeOrder.length) return;
+        String chosen = vkDriverModeOrder[idx];
+        Se64VulkanDriverStore.Selection sel = Se64VulkanDriverStore.readSelection(runDir);
+        if (Se64VulkanDriverStore.MODE_CUSTOM.equals(chosen)) {
+            List<Se64VulkanDriverStore.DriverEntry> installed = Se64VulkanDriverStore.listInstalled(this);
+            if (installed.isEmpty()) {
+                refreshVulkanDriverUi();
+                launchVulkanDriverPicker();
+                return;
+            }
+            if (sel.customId == null || sel.customId.isEmpty()
+                    || Se64VulkanDriverStore.findInstalled(this, sel.customId) == null) {
+                sel.customId = installed.get(0).id;
+            }
+        }
+        sel.mode = chosen;
+        try {
+            Se64VulkanDriverStore.writeSelection(runDir, sel);
+        } catch (IOException e) {
+            setStatus(String.valueOf(e.getMessage()), COL_ERR);
+        }
+        refreshVulkanDriverUi();
+    }
+
+    private void showInstalledVulkanDriverChooser() {
+        final List<Se64VulkanDriverStore.DriverEntry> installed = Se64VulkanDriverStore.listInstalled(this);
+        if (installed.isEmpty()) {
+            launchVulkanDriverPicker();
+            return;
+        }
+        String[] labels = new String[installed.size()];
+        for (int i = 0; i < installed.size(); i++) {
+            labels[i] = installed.get(i).displayLabel() + " (" + installed.get(i).libraryName + ")";
+        }
+        new android.app.AlertDialog.Builder(this)
+                .setTitle(R.string.se64_vk_picker_title)
+                .setItems(labels, (d, which) -> {
+                    if (which >= 0 && which < installed.size()) {
+                        Se64VulkanDriverStore.Selection sel = Se64VulkanDriverStore.readSelection(runDir);
+                        sel.mode = Se64VulkanDriverStore.MODE_CUSTOM;
+                        sel.customId = installed.get(which).id;
+                        try { Se64VulkanDriverStore.writeSelection(runDir, sel); } catch (IOException ignore) {}
+                        refreshVulkanDriverUi();
+                    }
+                })
+                .setNegativeButton(R.string.se64_vk_picker_cancel, null)
+                .show();
+    }
+
+    private void resetOrRemoveVulkanDriver() {
+        Se64VulkanDriverStore.Selection sel = Se64VulkanDriverStore.readSelection(runDir);
+        boolean hadCustom = Se64VulkanDriverStore.MODE_CUSTOM.equals(sel.mode)
+                && sel.customId != null && !sel.customId.isEmpty();
+        if (hadCustom) {
+            Se64VulkanDriverStore.removeDriver(this, runDir, sel.customId);
+            setStatus(getString(R.string.se64_vk_removed), COL_OK);
+        } else {
+            sel.mode = Se64VulkanDriverStore.MODE_AUTO;
+            try { Se64VulkanDriverStore.writeSelection(runDir, sel); } catch (IOException ignore) {}
+            setStatus(getString(R.string.se64_vk_reset_done), COL_OK);
+        }
+        refreshVulkanDriverUi();
+    }
+
+    private void refreshVulkanDriverUi() {
+        if (vkDriverSeg == null || vkDriverModeOrder == null) return;
+        Se64VulkanDriverStore.Selection sel = Se64VulkanDriverStore.readSelection(runDir);
+        List<Se64VulkanDriverStore.DriverEntry> installed = Se64VulkanDriverStore.listInstalled(this);
+        Se64VulkanDriverStore.DriverEntry activeCustom = Se64VulkanDriverStore.findInstalled(this, sel.customId);
+        if (activeCustom == null && !installed.isEmpty()) activeCustom = installed.get(0);
+
+        int selIdx = 0;
+        for (int i = 0; i < vkDriverModeOrder.length; i++) {
+            if (vkDriverModeOrder[i].equals(sel.mode)) { selIdx = i; break; }
+        }
+        suppressUiEvents = true;
+        try {
+            vkDriverSeg.setSelectedIndex(selIdx, false);
+        } finally {
+            suppressUiEvents = false;
+        }
+        if (vkDriverSwitchBtn != null) {
+            vkDriverSwitchBtn.setVisibility(installed.size() > 1 ? View.VISIBLE : View.GONE);
+        }
+        if (vkDriverStatusText != null) {
+            if (Se64VulkanDriverStore.MODE_CUSTOM.equals(sel.mode)) {
+                if (activeCustom != null) {
+                    vkDriverStatusText.setText(getString(R.string.se64_vk_status_custom,
+                            activeCustom.displayLabel(), activeCustom.libraryName));
+                    vkDriverStatusText.setTextColor(COL_OK);
+                } else {
+                    vkDriverStatusText.setText(getString(R.string.se64_vk_status_custom_none));
+                    vkDriverStatusText.setTextColor(COL_WARN);
+                }
+            } else if (Se64VulkanDriverStore.MODE_TURNIP.equals(sel.mode)) {
+                vkDriverStatusText.setText(getString(R.string.se64_vk_status_turnip));
+                vkDriverStatusText.setTextColor(COL_OK);
+            } else if (Se64VulkanDriverStore.MODE_SYSTEM.equals(sel.mode)) {
+                vkDriverStatusText.setText(getString(R.string.se64_vk_status_system));
+                vkDriverStatusText.setTextColor(COL_TEXT_MUTED);
+            } else {
+                vkDriverStatusText.setText(getString(R.string.se64_vk_status_auto));
+                vkDriverStatusText.setTextColor(COL_TEXT_MUTED);
+            }
         }
     }
 

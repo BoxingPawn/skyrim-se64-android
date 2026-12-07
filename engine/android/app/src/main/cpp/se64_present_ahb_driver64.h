@@ -3412,9 +3412,12 @@ static int se64_ahb_arm(void* provider, pthread_mutex_t* bridge_lock) {
     ((void (*)(Se64AhbObj*, uint64_t*, uint32_t*))se64_ahb_vt(interop, SE64_AHB_IOP_GET_QUEUE))(interop, &se64_ahb.vkqueue, &se64_ahb.queue_family);
     if (!se64_ahb.vkinstance || !se64_ahb.vkphysdev || !se64_ahb.vkdevice || !se64_ahb.vkqueue) { se64_ahb_log("vk_handles_null", se64_ahb.vkqueue != 0, se64_ahb.queue_family, 0); goto arm_fail; }
 
-    se64_ahb.vklib = dlopen("libvulkan.so", RTLD_NOW | RTLD_LOCAL);
-    if (!se64_ahb.vklib) { se64_ahb_log("dlopen_libvulkan_failed", 0, 0, 0); goto arm_fail; }
-    gipa_sym = dlsym(se64_ahb.vklib, "vkGetInstanceProcAddr");
+    gipa_sym = dlsym(RTLD_DEFAULT, "vkGetInstanceProcAddr");
+    if (!gipa_sym) {
+        se64_ahb.vklib = dlopen("libvulkan.so", RTLD_NOW | RTLD_LOCAL);
+        if (!se64_ahb.vklib) { se64_ahb_log("dlopen_libvulkan_failed", 0, 0, 0); goto arm_fail; }
+        gipa_sym = dlsym(se64_ahb.vklib, "vkGetInstanceProcAddr");
+    }
     if (!gipa_sym) { se64_ahb_log("dlsym_gipa_failed", 0, 0, 0); goto arm_fail; }
     gipa = (Se64VkProcAddrFn)gipa_sym;
     gdpa = (Se64VkProcAddrFn)gipa(se64_ahb.vkinstance, "vkGetDeviceProcAddr");

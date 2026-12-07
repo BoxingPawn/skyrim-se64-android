@@ -166,6 +166,22 @@ static inline int se64_env_override_valid(const char *key, const char *value)
     if (!strcmp(key, "SE64_CARTPOSE_DIAG")) return !strcmp(value, "0") || !strcmp(value, "1");
     if (!strcmp(key, "SE64_ANDROID_AUDIO")) return !strcmp(value, "aaudio") || !strcmp(value, "null");
     if (!strcmp(key, "SE64_DXVK_COMPILER_THREADS")) return se64_env_decimal(value, 1, 8) && strlen(value) == 1;
+    if (!strcmp(key, "SE64_VK_DRIVER")) {
+        return !strcmp(value, "auto") || !strcmp(value, "turnip")
+            || !strcmp(value, "system") || !strcmp(value, "custom");
+    }
+    if (!strcmp(key, "SE64_VK_DRIVER_DIR")) {
+        size_t n = strlen(value);
+        return n >= 2 && n < 384 && value[0] == '/' && !strstr(value, "..");
+    }
+    if (!strcmp(key, "SE64_VK_DRIVER_LIB")) {
+        size_t n = strlen(value);
+        return n >= 4 && n < 128 && !strchr(value, '/') && !strstr(value, "..");
+    }
+    if (!strcmp(key, "SE64_VK_DRIVER_NAME")) {
+        size_t n = strlen(value);
+        return n >= 1 && n < 128 && !strchr(value, '\n') && !strchr(value, '\r');
+    }
     if (!strcmp(key, "DXVK_STATE_CACHE")) return !strcmp(value, "0") || !strcmp(value, "1");
     /* The existing fast-read gate is presence-based: only admit 1, never a
      * misleading FAST_FILE_READS=0. Page retirement itself accepts 0/1. */

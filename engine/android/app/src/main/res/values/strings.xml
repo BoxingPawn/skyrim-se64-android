@@ -1,3 +1,30 @@
+<?xml version="1.0" encoding="utf-8"?>
 <resources>
     <string name="app_name">Skyrim SE64</string>
+
+    <!-- Custom Vulkan Driver UI (EN default) -->
+    <string name="se64_vk_section">Vulkan Driver</string>
+    <string name="se64_vk_mode_auto">Auto</string>
+    <string name="se64_vk_mode_turnip">Turnip</string>
+    <string name="se64_vk_mode_system">System</string>
+    <string name="se64_vk_mode_custom">Custom</string>
+    <string name="se64_vk_btn_import">Import Driver (.zip / .so)</string>
+    <string name="se64_vk_btn_reset">Remove / Reset</string>
+    <string name="se64_vk_btn_choose">Switch…</string>
+    <string name="se64_vk_status_auto">Active: Auto (System Vulkan; Turnip auto on Adreno 6xx if bundled)</string>
+    <string name="se64_vk_status_turnip">Active: Bundled Mesa Turnip (auto fallback to System on error)</string>
+    <string name="se64_vk_status_system">Active: System Vulkan (device default)</string>
+    <string name="se64_vk_status_custom">Active: Custom — %1$s (%2$s)</string>
+    <string name="se64_vk_status_custom_none">No custom Vulkan driver imported yet — tap Import (.zip / .so)</string>
+    <string name="se64_vk_importing">Importing Vulkan driver…</string>
+    <string name="se64_vk_import_ok">Vulkan driver imported &amp; activated: %1$s (%2$s)</string>
+    <string name="se64_vk_import_err_read">Could not read selected driver file: %1$s</string>
+    <string name="se64_vk_import_err_no_so">No valid ARM64 Vulkan driver (.so) found in archive.</string>
+    <string name="se64_vk_import_err_not_arm64">Selected driver is not a 64-bit ARM64 ELF library.</string>
+    <string name="se64_vk_import_err_zipslip">Blocked unsafe path inside driver archive.</string>
+    <string name="se64_vk_removed">Custom Vulkan driver removed — reset to Auto.</string>
+    <string name="se64_vk_reset_done">Vulkan driver reset to Auto.</string>
+    <string name="se64_vk_picker_title">Select Custom Vulkan Driver</string>
+    <string name="se64_vk_picker_cancel">Cancel</string>
+    <string name="se64_vk_picker_err">Could not open file picker: %1$s</string>
 </resources>

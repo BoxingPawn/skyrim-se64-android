@@ -1196,6 +1196,18 @@ public class Se64Activity extends SDLActivity {
                 android.system.Os.setenv("SE64_LANG", lang, true);
             }
         } catch (Throwable ignore) {}
+        /* Export configured Custom / Bundled / System Vulkan driver into native child env. */
+        try {
+            Se64VulkanDriverStore.ResolvedDriver vk = Se64VulkanDriverStore.resolveActive(this, runDir);
+            android.system.Os.setenv("SE64_VK_DRIVER", vk.mode, true);
+            android.system.Os.setenv("SE64_VK_DRIVER_DIR", vk.driverDir != null ? vk.driverDir : "", true);
+            android.system.Os.setenv("SE64_VK_DRIVER_LIB", vk.libraryName != null ? vk.libraryName : "", true);
+            android.system.Os.setenv("SE64_VK_DRIVER_NAME", vk.displayName != null ? vk.displayName : "", true);
+            Log.i(TAG, "vulkan_driver configured mode=" + vk.mode + " name=" + vk.displayName
+                    + " path=" + vk.driverDir + vk.libraryName);
+        } catch (Throwable t) {
+            Log.w(TAG, "vulkan_driver env setup failed: " + t.getMessage());
+        }
         String nativeLibDir = getApplicationInfo().nativeLibraryDir;
         File output = new File(runDir, "native.bin");
         try {
