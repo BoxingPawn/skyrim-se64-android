@@ -107,6 +107,8 @@ jobs:
           fi
           echo "OK: Verified GOG 1.6.1179.0 Skyrim.ccc ($GOT_CCC)"
           test -s "$RUNNER_TEMP/gog/Skyrim_Default.ini" || { echo "::error::Skyrim_Default.ini missing next to SkyrimSE.exe"; exit 2; }
+          # The 5-file bundle has no Data folder; the prefix stage requires one (empty is fine).
+          mkdir -p "$RUNNER_TEMP/gog/Data"
 
       - name: Pull or build clean-room Docker builder image
         run: |
